@@ -17,6 +17,7 @@
 8. [在 Antigravity 和 Codex 中调用导出的模板 (`run_flow.py` + Skill)](#八在-antigravity-和-codex-中调用导出的模板-run_flowpy--skill)
 9. [本地数据存储、备份与分发打包](#九本地数据存储备份与分发打包)
 10. [常见问题排查（FAQ）](#十常见问题排查faq)
+11. [共享注册表、V3 审批和全局 MCP](#十一共享注册表v3-审批和全局-mcp)
 
 ---
 
@@ -248,9 +249,54 @@ python -B run_flow.py --template "起草与审阅" --workdir "/path/to/project" 
 * 用命令行指定其他端口启动即可，例如：`python -B run_workbench.py --port 8899`。
 
 **4. 修改前端源码后如何重新构建界面？**
-* 进入 `frontend/` 目录，首次构建前安装依赖（`npm install`），之后离线重新构建：
+* 进入已有 `node_modules` 的 `frontend/` 目录，离线构建：
   ```bash
   cd frontend
   node node_modules/vite/bin/vite.js build
   ```
   构建产物输出至 `frontend/dist/`，重启或强刷浏览器（`Ctrl + Shift + R`）即可生效。
+
+## 十一、共享注册表、V3 审批和全局 MCP
+
+### 1. 切换共享模型
+
+打开左侧的 **「模型总开关 & MCP」**。工作台显示注册表路径、模型卡、角色绑定、命名档案和项目覆盖。修改模型或推理强度后保存。使用 **「同步模型卡片」** 在 SQLite 模型库与共享注册表之间同步卡片。若要让 AgentBridge、ZoteroIntroLib 和 Workbench 读取同一组绑定，请把各项目的注册表路径指向同一个文件。
+
+- **全局角色** 为 `coordinator`、`executor`、`scientist`、`planner`、`extractor`、`screen`、`reviewer` 等角色提供默认值。
+- **项目覆盖** 按项目 ID 设置。例如填写 `zotero_intro_lib`，再修改该项目的 `extractor`。项目专用设置优先用于该项目。
+- **命名档案** 保存一组角色绑定。通过档案切换器显式激活。若外部程序要求为单次运行显式传入档案名称，也在对应程序中指定。
+- **凭据** 存在设定它的本地注册表或模型卡中。公共响应及 V3 会话记录会遮盖已登记的凭据。注册表仍是包含本地凭据的文件，迁移时请按本机凭据文件处理。
+
+### 2. 建立流程和处理闸门
+
+打开 **「快速上手 & 案例」**，可跟着案例设置模型、运行文献或科研流程、生成自定义流程和接入 MCP。案例 6–8 演示如何给新项目搭建或复用流程，以及如何配置 Codex、Antigravity 节点的目录和插件。**「流程库」** 支持按文献素材、科研课题、工程构建和自定义筛选。使用 **「白话生成流程」** 填写名称、目标和步骤，生成时默认保存到流程库，取消勾选即可预览草稿。
+
+用 **「新建项目绑定流程」** 为项目选择 V3 流程，并可同时指定项目级模型卡和推理强度。调用 API 或 MCP 启动会话时可仅传 `project_id`，使用该项目绑定的流程和角色设置。`GET /api/v3/project-flows` 直接返回包含 `project_id`、`flow_id` 和 `updated_at` 的记录数组。
+
+在 **「权限预设」** 为流程或节点选择只读、工作区编辑或本地工具权限。工具节点可声明 `requires_gates`，列出的人工闸门全部通过后才可调用该工具。
+
+「新建对话」、`GET /api/templates` 和 `run_flow.py --list-templates` 提供 V1/V2 模板。API 客户端可通过 `GET /api/templates?include_v3=1` 或 `GET /api/v3/flows` 查询带版本号的完整目录。通过 `POST /api/sessions` 启动 V3 模板。
+
+运行后，在会话控制区查看预览与 checkpoint。批准继续运行。拒绝结束本次会话。要求修改将会话标记为 `revision_requested` 并记录反馈，修改后可启动新会话。一个 checkpoint 只接受一次决定。只要继续使用同一个 SQLite 文件，重新打开 Workbench 或切换到 CLI / MCP 就能处理仍待审批的会话。暂停期间可切换共享角色或在恢复时按节点 ID / 角色传入模型和推理强度，已完成节点沿用原执行记录。若执行进程在领取 checkpoint 后中断，会话会保留 `running` 状态以防重复触发已经开始的工具调用。
+
+```bash
+python -B run_flow.py --v3-start zotero_v3_gated --prompt "预览这批文献的分类建议"
+python -B run_flow.py --v3-resume SESSION_ID --checkpoint-id CHECKPOINT_ID --decision approve
+python -B run_flow.py --v3-resume SESSION_ID --checkpoint-id NEXT_CHECKPOINT_ID --decision revise --prompt "先修改分类标准"
+```
+
+选填 `--model-override ROLE_OR_NODE=CARD:EFFORT`，可重复使用。`zotero_v3_gated` 始终提供离线审批演示。`zotero_obsidian_live` 读取 **「流程库」→「本地工具配置」** 中的模式和 ZoteroIntroLib 目录。默认模式为「演示」。使用「真实」前，将 ZoteroIntroLib 所需的依赖和业务配置准备好，填写含 `cli.py` 的目录，再保存。未保存过的设置可从 `ZOTERO_INTRO_LIB_DIR` 和 `AGENTBRIDGE_ZOTERO_MODE` 读取。
+
+在 `zotero_obsidian_live` 中先核对候选文献，再批准生成预览。检查证据审阅结果以及预览中的原文、页码和写入目标。通过 HTTP 或 MCP 批准第二道闸门时，传入该预览返回的 `checkpoint_id`。工具使用本次会话中批准的预览运行 ID 执行写入。科研流程中的验证回执标注执行模式。工具处于真实模式且会话或流程显式提供工作目录时，`run_verifier` 在该目录运行 `unittest`。
+
+### 3. 每个客户端注册一次 MCP
+
+在 **「模型总开关 & MCP」** 复制配置，或运行 `python -B run_flow.py --mcp-config`。将 `<WORKBENCH_DIR>` 替换为项目的绝对安装目录，使用客户端的全局 stdio MCP 配置部分。如客户端使用 TOML 或表单，填入同一个 command 和 args。若客户端的 Python 路径与终端不同，改用 Python 3.12+ 可执行文件的绝对路径。
+
+```json
+{"mcpServers":{"agentbridge-workbench":{"command":"python","args":["-B","<WORKBENCH_DIR>/mcp_server.py"]}}}
+```
+
+需要自定义数据库或注册表时，在 args 追加 `--db`、数据库路径、`--registry`、注册表路径，也可在各进程环境中统一设置 `AGENTBRIDGE_WORKBENCH_DB` 和 `AGENTBRIDGE_REGISTRY`。配置完成后用 `list_flows` 查看可运行流程，`run_flow` 启动会话。等待审批时，把展示的 checkpoint 和用户明确选择的决定传给 `resume_flow`。还可通过 `get_session` 查看状态、`list_models` 查看模型、`switch_model_binding` 切换角色、`activate_model_profile` 激活档案、`compile_intent_flow` 生成并保存流程、`bind_project_flow` 绑定项目。
+
+stdio 握手与工具调用覆盖在离线测试中。Antigravity、Codex、Claude Code 和 Cursor 的实际客户端安装与端到端验证仍待逐一执行。

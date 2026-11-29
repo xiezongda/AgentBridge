@@ -27,7 +27,7 @@ function EnvironmentStatus() {
   return (
     <section className="environment-status" aria-label="运行环境">
       <h2>运行环境</h2>
-      {error ? <p className="error-text" role="status">环境检测失败 · {error}</p> : environment ? (
+      {error ? <p className="error-text" role="alert">环境检测失败 · {error}</p> : environment ? (
         <>
           <p className="muted">{environment.platform} · Python {environment.python_version}</p>
           <ul className="environment-cli-list">
@@ -41,7 +41,7 @@ function EnvironmentStatus() {
           </ul>
           <p className="muted">支持 {environment.supported_providers.map((provider) => providers[provider] ?? provider).join('、')}</p>
         </>
-      ) : <p className="muted" role="status">正在检测 CLI…</p>}
+      ) : <p className="muted panel-status panel-loading" role="status">正在检测 CLI…</p>}
     </section>
   )
 }
@@ -71,11 +71,11 @@ export default function ModelLibrary({ models, refresh, onBack }) {
     try {
       const data = {
         name: draft.name.trim(), provider: draft.provider, model_id: draft.model_id.trim(),
-        timeout_s: Number(draft.timeout_s),
+        timeout_s: Number(draft.timeout_s), effort: draft.effort,
       }
       if (isCli) {
         Object.assign(data, {
-          executable: draft.executable?.trim() || null, effort: draft.effort,
+          executable: draft.executable?.trim() || null,
           sandbox_mode: draft.sandbox_mode, workdir: draft.workdir?.trim() || null,
         })
       } else {
@@ -89,7 +89,7 @@ export default function ModelLibrary({ models, refresh, onBack }) {
       const card = id ? await api.updateModel(id, data) : await api.createModel(data)
       await refresh()
       select(card)
-      setMessage({ ok: true, text: '模型卡片已保存' })
+      setMessage({ ok: true, text: '模型卡片已保存并同步到模型总开关' })
     } catch (error) { setMessage({ ok: false, text: error.message }) }
     finally { setBusy('') }
   }
@@ -126,14 +126,16 @@ export default function ModelLibrary({ models, refresh, onBack }) {
       <div className="library-layout">
         <aside className="library-list" aria-label="模型卡片">
           {models.map((card) => (
-            <button key={card.id} className={`library-card ${id === card.id ? 'active' : ''}`} onClick={() => select(card)} disabled={Boolean(busy)}>
-              <span className={`provider-icon ${card.provider}`}><Sparkles size={18} /></span>
-              <span><strong>{card.name}</strong><small>{card.model_id}</small></span>
+            <button key={card.id} className={`library-card ${id === card.id ? 'active' : ''}`} aria-current={id === card.id || undefined}
+              onClick={() => select(card)} disabled={Boolean(busy)}>
+              <span className={`provider-icon ${card.provider}`}><Sparkles size={18} aria-hidden="true" /></span>
+              <span><strong title={card.name}>{card.name}</strong><small title={card.model_id}>{card.model_id}</small></span>
             </button>
           ))}
+          {models.length === 0 && <p className="muted panel-status panel-empty">暂无模型卡片。</p>}
         </aside>
-        <form className="library-form" onSubmit={save}>
-          <div className="library-form-title"><span className={`provider-icon ${draft.provider}`}><Sparkles size={21} /></span><h2>{id ? draft.name : '新模型卡片'}</h2></div>
+        <form className="library-form" aria-busy={Boolean(busy)} onSubmit={save}>
+          <div className="library-form-title"><span className={`provider-icon ${draft.provider}`}><Sparkles size={21} aria-hidden="true" /></span><h2>{id ? draft.name : '新模型卡片'}</h2></div>
           <div className="form-pair">
             <label>显示名称<input required value={draft.name} onChange={(event) => change('name', event.target.value)} /></label>
             <label>提供方<select value={draft.provider} onChange={(event) => {
@@ -154,16 +156,17 @@ export default function ModelLibrary({ models, refresh, onBack }) {
             </div>
           </>}
           <div className="form-pair form-triple">
-            <label>超时 (s)<input required type="number" min="1" step="1" value={draft.timeout_s} onChange={(event) => change('timeout_s', event.target.value)} /></label>
+            <label>单次模型超时 (s)<input required type="number" min="1" step="1" value={draft.timeout_s} onChange={(event) => change('timeout_s', event.target.value)} /></label>
+            <label>默认推理等级<select value={draft.effort} onChange={(event) => change('effort', event.target.value)}>{effortOptions.map((effort) => <option key={effort}>{effort}</option>)}</select></label>
             {isCli ? <>
-              <label>推理强度<select value={draft.effort} onChange={(event) => change('effort', event.target.value)}>{effortOptions.map((effort) => <option key={effort}>{effort}</option>)}</select></label>
               <label>沙箱模式<select value={draft.sandbox_mode} onChange={(event) => change('sandbox_mode', event.target.value)}>{sandboxOptions.map((mode) => <option key={mode}>{mode}</option>)}</select></label>
             </> : <>
               <label>采样温度<input name="temperature" type="number" min="0" step="any" value={draft.temperature ?? ''} onChange={(event) => change('temperature', event.target.value)} placeholder="提供方默认值" /></label>
               <label>最大生成 token<input name="max_tokens" type="number" min="1" step="1" value={draft.max_tokens ?? ''} onChange={(event) => change('max_tokens', event.target.value)} placeholder="提供方默认值" /></label>
             </>}
           </div>
-          {message && <p role="status" className={`message-inline ${message.ok ? 'pass-text' : 'error-text'}`}>{message.ok && <Check size={15} />}{message.text}</p>}
+          <small className="muted">节点未指定单次超时时使用卡片超时，调用仍受单轮总超时约束。推理等级按本轮临时覆盖、画布节点自设、有效角色绑定、模型卡默认值的顺序取值。</small>
+          {message && <p role={message.ok ? 'status' : 'alert'} className={`message-inline ${message.ok ? 'pass-text' : 'error-text'}`}>{message.ok && <Check size={15} aria-hidden="true" />}{message.text}</p>}
           <div className="library-actions">
             {id && <><button className="icon-button danger" type="button" disabled={Boolean(busy)} onClick={remove} title="删除模型"><Trash2 size={17} /></button><button className="secondary-button" type="button" disabled={Boolean(busy)} onClick={test}><FlaskConical size={16} />{busy === 'test' ? '测试中' : '测试连接'}</button></>}
             <button className="primary-button" disabled={Boolean(busy) || !draft.name.trim() || !draft.model_id.trim()}><Save size={16} />{busy === 'save' ? '保存中' : '保存卡片'}</button>

@@ -18,6 +18,34 @@
 
 `allow_external_paths` 默认为 `false`。显式启用后，模板中的绝对路径可直接修改，配置内的相对路径以 `project.json` 所在目录为基准。项目、验收和运行目录互不重叠。只读输入可以是文件或目录，须与项目和运行目录分离。`project_dir` 使用 ASCII 路径并避开 cmd.exe 元字符。路径检查拦截受保护位置、链接、硬链接和 NTFS 重解析点。工作区内的 `--output-dir` 仍可作为启动覆盖项，外部运行目录由配置显式指定。
 
+## 共享模型注册表
+
+`models` 管理本地模型卡和角色绑定。省略 `--registry` 时，优先读取 `AGENTBRIDGE_REGISTRY`，其次使用 `~/.agentbridge/registry.json`。`init` 补齐内置模型卡及角色绑定，`list` 输出脱敏的模型卡。`profile NAME` 将命名配置中的角色绑定应用到全局绑定，随后可用 `bind` 继续修改。为 HTTP 后端配置凭据时，可用 `--api-key-env` 指定环境变量名。
+
+```powershell
+$registry = './config/registry.json'
+python -B run_agentbridge.py models init --registry $registry
+python -B run_agentbridge.py models list --registry $registry
+python -B run_agentbridge.py models add-card --registry $registry --id codex_review --name 'Codex Review' --provider codex_cli --model-id gpt-6.2-sol --effort high --timeout-s 300
+python -B run_agentbridge.py models bind --registry $registry --role coordinator --card codex_review --effort high --project example_research
+python -B run_agentbridge.py models profile --registry $registry legacy
+```
+
+在项目配置中启用 `registry` 策略。此例假设 `project.json` 与 `config` 目录同级，`profile` 选择注册表中已有的命名配置。
+
+```json
+{
+  "project_id": "example_research",
+  "agents": {
+    "policy_profile": "registry",
+    "registry_path": "config/registry.json",
+    "profile": "legacy"
+  }
+}
+```
+
+角色按显式覆盖、项目绑定、命名配置、全局绑定的优先级解析。推理强度可继承同一模型卡的绑定设置，或使用该卡的默认值。协调和科学评审角色使用只读模式，执行角色可以写工作区，三者均可使用 `agy_cli` 或 `codex_cli`。模型卡超时默认 300 秒，单次调用还受项目超时和剩余运行预算限制。省略 `policy_profile` 时沿用旧版默认策略和契约哈希。变更已锁定的有效模型策略后，可用 `revise` 开始新运行。
+
 ## 启动、查看与暂停
 
 在 `D:\AI\AgentBridge` 下执行。下面的 `start` 在独立基线完成后暂停，此时尚未调用模型。确认基线后，执行 `resume` 才继续调度。

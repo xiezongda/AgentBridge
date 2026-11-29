@@ -6,24 +6,54 @@ import mimetypes
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from threading import Lock
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .adapters import AdapterRegistry
 from .executor import WorkflowExecutor
 from .graph import validate_workflow
 from .models import environment_info, redact_model_card
-from .storage import ConflictError, WorkbenchStore
+from .registry_sync import SharedRegistryBridge
+from .session_runtime import SessionRuntime
+from .storage import ConflictError, WorkbenchStore, require_legacy_conversation_workflow
+from .workflow_v3 import compile_intent_to_v3, convert_v2_to_v3, validate_workflow_v3
 
 DEFAULT_STATIC_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
 
 class _WorkbenchServer(ThreadingHTTPServer):
-    def __init__(self, address, *, store, static_dir, adapter_registry):
+    def __init__(
+        self, address, *, store, static_dir, adapter_registry, registry, model_runner, tool_runner,
+        tool_plugins,
+    ):
         self.store = store
         self.static_dir = static_dir
         self.adapter_registry = adapter_registry
-        self.executor = WorkflowExecutor(store, adapter_registry)
+        self.registry = registry
+        self._model_library_lock = Lock()
+        self.executor = WorkflowExecutor(store, adapter_registry, sanitize=self.redact)
+        self.runtime = SessionRuntime(
+            store, registry, adapter_registry=adapter_registry,
+            model_runner=model_runner, tool_runner=tool_runner, tool_plugins=tool_plugins,
+        )
         super().__init__(address, _Handler)
+
+    def redact(self, value, captured_cards=(), *, redact_keys=True):
+        return self.registry.redact_secrets(
+            value, redact_keys=redact_keys, extra_cards=(*self.store.list_model_cards(), *captured_cards),
+        )
+
+    def create_model_card(self, card):
+        with self._model_library_lock:
+            return self.store.create_model_card(card, publish=self.registry.publish_workbench_card)
+
+    def update_model_card(self, card_id, card):
+        with self._model_library_lock:
+            return self.store.update_model_card(card_id, card, publish=self.registry.publish_workbench_card)
+
+    def sync_model_cards(self):
+        with self._model_library_lock:
+            return self.registry.sync_with_workbench_store(self.store)
 
     def server_close(self):
         try:
@@ -34,8 +64,15 @@ class _WorkbenchServer(ThreadingHTTPServer):
 
 class _Handler(BaseHTTPRequestHandler):
     def _json(self, value, status=HTTPStatus.OK):
-        body = json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        body = json.dumps(self.server.redact(value), ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._respond(status, body, "application/json; charset=utf-8")
+
+    def log_message(self, format, *args):
+        super().log_message("%s", self.server.redact(format % args))
+
+    def send_error(self, code, message=None, explain=None):
+        # The base parser can include untrusted request-line values in its errors.
+        super().send_error(code)
 
     def _respond(self, status, body, content_type):
         self.send_response(status)
@@ -57,6 +94,12 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("Request body must be a JSON object.")
         return data
 
+    def _same_origin(self):
+        origin = self.headers.get("Origin")
+        if self.headers.get("Sec-Fetch-Site") in {"same-site", "cross-site"}:
+            return False
+        return origin is None or origin == f"http://{self.headers.get('Host')}"
+
     @staticmethod
     def _found(record, record_id):
         if record is None:
@@ -68,6 +111,11 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("workflow must be an object.")
         if type(require_executable) is not bool:
             raise ValueError("require_executable must be a boolean.")
+        if workflow.get("format_version") == 3:
+            try:
+                return {"valid": True, "errors": [], "workflow": validate_workflow_v3(workflow)}
+            except ValueError as exc:
+                return {"valid": False, "errors": [str(exc)]}
         return validate_workflow(
             workflow, self.server.store.list_model_cards(), require_executable=require_executable
         )
@@ -78,18 +126,53 @@ class _Handler(BaseHTTPRequestHandler):
             raise ValueError("\n".join(result["errors"]))
         return workflow
 
+    def _editable_conversation_workflow(self, workflow):
+        return self._editable_workflow(require_legacy_conversation_workflow(workflow))
+
+    def _templates(self):
+        store = self.server.store
+        if parse_qs(urlsplit(self.path).query).get("include_v3") == ["1"]:
+            records = store.list_templates(include_v3=True)
+            groups = store.flow_group_map()
+            return [
+                self._template_groups(
+                    {**record, "format_version": record["workflow"].get("format_version", 2)}, groups,
+                )
+                for record in records
+            ]
+        return store.list_templates()
+
+    def _template_groups(self, record, groups=None):
+        if record["workflow"].get("format_version") != 3:
+            return record
+        if groups is None:
+            groups = self.server.store.flow_group_map()
+        return {**record, "group_ids": groups.get(record["id"], [])}
+
+    def _template_write_allowed(self, data, current=None):
+        workflow = data.get("workflow")
+        was_v3 = current is not None and current["workflow"].get("format_version") == 3
+        changes_groups = "group_ids" in data or (
+            isinstance(workflow, dict) and (workflow.get("format_version") == 3) != was_v3
+        )
+        return not changes_groups or self._same_origin()
+
     def _catalog(self, parts, *, kind, create, get, update, delete, list_records):
         def public_record(record):
-            return redact_model_card(record) if kind == "models" else record
+            return redact_model_card(record) if kind == "models" else self._template_groups(record)
 
         method = self.command
         if not parts:
             if method in ("GET", "HEAD"):
-                records = [public_record(record) for record in list_records()]
-                return self._json({"templates": records} if kind == "templates" else records)
+                records = list_records()
+                if kind == "templates":
+                    return self._json({"templates": records})
+                return self._json([public_record(record) for record in records])
             if method == "POST":
                 data = self._read_json()
                 if kind == "templates":
+                    if not self._template_write_allowed(data):
+                        return self._cross_origin_error()
                     self._editable_workflow(data.get("workflow"))
                 return self._json(public_record(create(data)), HTTPStatus.CREATED)
         if len(parts) == 1:
@@ -97,18 +180,240 @@ class _Handler(BaseHTTPRequestHandler):
             if method in ("GET", "HEAD"):
                 return self._json(public_record(self._found(get(record_id), record_id)))
             if method in ("PUT", "PATCH"):
-                self._found(get(record_id), record_id)
+                current = self._found(get(record_id), record_id)
                 data = self._read_json()
-                if kind == "templates" and "workflow" in data:
-                    self._editable_workflow(data["workflow"])
+                if kind == "templates":
+                    if not self._template_write_allowed(data, current):
+                        return self._cross_origin_error()
+                    if "workflow" in data:
+                        self._editable_workflow(data["workflow"])
                 return self._json(public_record(update(record_id, data)))
             if method == "DELETE":
+                if kind == "templates":
+                    current = self._found(get(record_id), record_id)
+                    if (
+                        isinstance(current.get("workflow"), dict)
+                        and current["workflow"].get("format_version") == 3
+                        and not self._same_origin()
+                    ):
+                        return self._cross_origin_error()
                 delete(record_id)
                 return self._json({"ok": True})
         if kind == "models" and len(parts) == 2 and parts[1] == "test" and method == "POST":
             self._read_json()
             card = self._found(get(parts[0]), parts[0])
             return self._json(self.server.adapter_registry.test_connection(card))
+        return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+
+    def _shared_registry(self, parts):
+        registry = self.server.registry
+        method = self.command
+        if not parts and method in ("GET", "HEAD"):
+            return self._json(registry.workbench_snapshot(self.server.store.list_model_cards()))
+        if parts == ["binding"] and method == "PUT":
+            data = self._read_json()
+            registry.bind_role(
+                data.get("role"), data.get("card_id"),
+                effort=data.get("effort"), project_id=data.get("project_id"),
+            )
+        elif parts == ["profile"] and method == "POST":
+            data = self._read_json()
+            name = data.get("name")
+            if "bindings" in data:
+                if not isinstance(data["bindings"], dict):
+                    raise ValueError("bindings must be an object.")
+                registry.activate_profile(name, bindings=data["bindings"])
+            else:
+                registry.activate_profile(name)
+        elif parts == ["sync-cards"] and method == "POST":
+            self._read_json()
+            self.server.sync_model_cards()
+        else:
+            return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+        return self._json(registry.workbench_snapshot(self.server.store.list_model_cards()))
+
+    def _flow_groups(self, parts):
+        store = self.server.store
+        method = self.command
+        if not parts:
+            if method in ("GET", "HEAD"):
+                return self._json({"groups": store.list_flow_groups()})
+            if method == "POST":
+                name = self._read_json().get("name")
+                if isinstance(name, str) and self.server.redact(name) != name:
+                    raise ValueError("Group names must not contain stored credentials.")
+                group = store.create_flow_group(name)
+                return self._json({"group": group}, HTTPStatus.CREATED)
+        if len(parts) == 1 and method == "DELETE":
+            store.delete_flow_group(parts[0])
+            return self._json({"ok": True})
+        if len(parts) == 2 and parts[1] == "flows" and method == "POST":
+            flow_id = self._read_json().get("flow_id")
+            return self._json({"group_ids": store.add_flow_to_group(parts[0], flow_id)})
+        if len(parts) == 3 and parts[1] == "flows" and method == "DELETE":
+            return self._json({"group_ids": store.remove_flow_from_group(parts[0], parts[2])})
+        return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+
+    def _workflow_v3(self, parts):
+        runtime = self.server.runtime
+        if parts[:1] == ["groups"]:
+            return self._flow_groups(parts[1:])
+        if parts[:1] == ["threads"]:
+            return self._threads(parts[1:])
+        if parts == ["metrics"]:
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            if self.command in ("GET", "HEAD"):
+                limit = 500
+                if "limit" in query:
+                    try:
+                        limit = int(query["limit"][0])
+                    except ValueError as exc:
+                        raise ValueError("limit must be an integer between 1 and 2000") from exc
+                return self._json(runtime.get_usage_metrics(
+                    session_id=query["session_id"][0] if "session_id" in query else None,
+                    flow_id=query["flow_id"][0] if "flow_id" in query else None,
+                    card_id=query["card_id"][0] if "card_id" in query else None,
+                    limit=limit,
+                ))
+            if self.command == "DELETE":
+                session_id = query["session_id"][0] if "session_id" in query else None
+                runtime.clear_usage_metrics(session_id=session_id)
+                return self._json({"ok": True})
+            return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+        if parts == ["flows"] and self.command in ("GET", "HEAD"):
+            return self._json({"flows": runtime.list_flows()})
+        if len(parts) == 3 and parts[0] == "flows" and parts[2] == "groups" and self.command == "PUT":
+            group_ids = self.server.store.set_flow_groups(parts[1], self._read_json().get("group_ids"))
+            return self._json({"group_ids": group_ids})
+        if parts == ["project-flows"] and self.command in ("GET", "HEAD"):
+            return self._json(runtime.list_project_flows())
+        if self.command == "POST":
+            if parts == ["project-flows"]:
+                data = self._read_json()
+                if "role_overrides" in data and not isinstance(data["role_overrides"], dict):
+                    raise ValueError("role_overrides must be an object.")
+                return self._json(runtime.bind_project_flow(
+                    data.get("project_id"), data.get("flow_id"), role_overrides=data.get("role_overrides"),
+                ))
+            if parts == ["clone-flow"]:
+                data = self._read_json()
+                if "group_ids" in data and not isinstance(data["group_ids"], list):
+                    raise ValueError("group_ids must be an array")
+                created = runtime.clone_flow(
+                    data.get("source_flow_id", data.get("flow_id")),
+                    name=data.get("name"),
+                    description=data.get("description"),
+                    category=data.get("category"),
+                    group_ids=data.get("group_ids"),
+                    template_id=data.get("template_id"),
+                )
+                return self._json({
+                    "template": created,
+                    "template_id": created["id"],
+                    "flow_id": created["id"],
+                    "workflow": created["workflow"],
+                }, HTTPStatus.CREATED)
+            if parts == ["compile-intent"]:
+                data = self._read_json()
+                save = data.get("save_as_template", True)
+                if type(save) is not bool:
+                    raise ValueError("save_as_template must be a boolean.")
+                intent = data.get("intent", {key: value for key, value in data.items()
+                                             if key != "save_as_template"})
+                workflow = compile_intent_to_v3(intent)
+                result = {"workflow": workflow}
+                if save:
+                    template_fields = {"id": data["template_id"]} if "template_id" in data else {}
+                    if self.server.redact(template_fields) != template_fields:
+                        raise ValueError("Template IDs must not contain stored credentials.")
+                    template = self.server.store.create_template({
+                        **template_fields, "name": self.server.redact(workflow["name"]),
+                        "workflow": self.server.redact(workflow),
+                    })
+                    result.update(template=self._template_groups(template), template_id=template["id"])
+                return self._json(result)
+            if parts == ["convert-v2"]:
+                data = self._read_json()
+                name = data.get("name", "Converted Flow")
+                return self._json({"workflow": convert_v2_to_v3(data.get("workflow", data), name=name)})
+            if parts == ["validate"]:
+                data = self._read_json()
+                return self._json({"valid": True, "workflow": validate_workflow_v3(data.get("workflow", data))})
+        return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+
+    def _threads(self, parts):
+        store = self.server.store
+        method = self.command
+        if not parts:
+            if method in ("GET", "HEAD"):
+                return self._json({"threads": store.list_threads()})
+            if method == "POST":
+                data = self._read_json()
+                fields = self.server.redact({
+                    field: data[field] for field in ("title", "project_id", "workdir") if field in data
+                }, redact_keys=False)
+                return self._json({"thread": store.create_thread(**fields)}, HTTPStatus.CREATED)
+        if len(parts) == 1:
+            thread_id = parts[0]
+            if method in ("GET", "HEAD"):
+                return self._json({"thread": self._found(store.get_thread(thread_id), thread_id)})
+            if method == "PATCH":
+                title = self.server.redact(self._read_json().get("title"))
+                return self._json({"thread": store.rename_thread(thread_id, title)})
+            if method == "DELETE":
+                store.delete_thread(thread_id)
+                return self._json({"ok": True})
+        if len(parts) == 2 and parts[1] == "entries" and method == "DELETE":
+            store.clear_thread_entries(parts[0])
+            return self._json({"ok": True})
+        return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+
+    def _tools(self, parts):
+        plugins = self.server.runtime.tool_plugins
+        if not parts and self.command in ("GET", "HEAD"):
+            return self._json({"tools": plugins.list_tools(), "settings": plugins.get_settings()})
+        if parts == ["settings"] and self.command == "PUT":
+            return self._json({"settings": plugins.update_settings(self._read_json())})
+        return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+
+    def _sessions(self, parts):
+        runtime = self.server.runtime
+        method = self.command
+        if not parts and method in ("GET", "HEAD"):
+            return self._json(runtime.list_sessions())
+        if not parts and method == "POST":
+            data = self._read_json()
+            flow_ref = data.get("flow_ref", data.get("flow_id", data.get("workflow")))
+            session = runtime.start_session(
+                flow_ref, data.get("user_input", data.get("input", "")),
+                model_overrides=data.get("model_overrides"), workdir=data.get("workdir"),
+                project_id=data.get("project_id"), thread_id=data.get("thread_id"), harness=data.get("harness"),
+            )
+            return self._json(session, HTTPStatus.CREATED)
+        if len(parts) == 1 and method in ("GET", "HEAD"):
+            return self._json(self._found(runtime.get_session(parts[0]), parts[0]))
+        if len(parts) == 2 and parts[1] == "resume" and method == "POST":
+            data = self._read_json()
+            if "decision" not in data:
+                raise ValueError("An explicit decision is required to resume a session.")
+            return self._json(runtime.resume_session(
+                parts[0], decision=data["decision"],
+                checkpoint_id=data.get("checkpoint_id"), user_input=data.get("user_input", ""),
+                model_overrides=data.get("model_overrides"),
+            ))
+        if len(parts) == 2 and parts[1] == "retry" and method == "POST":
+            data = self._read_json()
+            return self._json(runtime.retry_session(
+                parts[0],
+                model_overrides=data.get("model_overrides"),
+                user_input=data.get("user_input", ""),
+            ))
+        if len(parts) == 2 and parts[1] == "continue" and method == "POST":
+            data = self._read_json()
+            return self._json(runtime.continue_session(
+                parts[0], user_input=data.get("user_input", data.get("input")),
+                model_overrides=data.get("model_overrides"), harness=data.get("harness"),
+            ))
         return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
 
     def _conversations(self, parts):
@@ -120,7 +425,7 @@ class _Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 data = self._read_json()
                 if "workflow" in data:
-                    self._editable_workflow(data["workflow"])
+                    self._editable_conversation_workflow(data["workflow"])
                 if "template_id" in data and data["template_id"] is not None:
                     if not isinstance(data["template_id"], str) or not data["template_id"]:
                         raise ValueError("template_id must be a non-empty string.")
@@ -135,7 +440,7 @@ class _Handler(BaseHTTPRequestHandler):
             if method in ("PUT", "PATCH"):
                 data = self._read_json()
                 if "workflow" in data:
-                    self._editable_workflow(data["workflow"])
+                    self._editable_conversation_workflow(data["workflow"])
                 updated = store.update_conversation(conv_id, data)
                 return self._json({**updated, "turns": store.list_turns(conv_id)})
             if method == "DELETE":
@@ -145,7 +450,7 @@ class _Handler(BaseHTTPRequestHandler):
             conv_id, action = parts
             if action == "workflow" and method == "PUT":
                 data = self._read_json()
-                workflow = self._editable_workflow(data.get("workflow", data))
+                workflow = self._editable_conversation_workflow(data.get("workflow", data))
                 updated = store.update_conversation_workflow(
                     conv_id, workflow, workflow_version=data.get("workflow_version")
                 )
@@ -162,6 +467,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json({**restored, "turns": store.list_turns(conv_id)})
         return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
 
+    def _cross_origin_error(self):
+        return self._json({"error": "Cross-origin requests are disabled for this route."}, HTTPStatus.FORBIDDEN)
+
     def _api(self, parts):
         method = self.command
         store = self.server.store
@@ -169,17 +477,44 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True, "status": "ok"})
         if parts == ["environment"] and method in ("GET", "HEAD"):
             return self._json(environment_info())
+        resource = parts[0] if parts else None
+        read_request = method in ("GET", "HEAD")
+        protected_read = read_request and (
+            resource in {"sessions", "conversations"}
+            or parts[:2] in (["v3", "groups"], ["v3", "metrics"], ["v3", "threads"])
+        )
+        protected_write = not read_request and resource in {"models", "registry", "v3", "sessions", "tools"}
+        if (protected_read or protected_write) and not self._same_origin():
+            try:
+                remaining = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                remaining = 0
+            self.close_connection = True
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            return self._cross_origin_error()
+        if parts and parts[0] == "registry":
+            return self._shared_registry(parts[1:])
+        if parts and parts[0] == "v3":
+            return self._workflow_v3(parts[1:])
+        if parts and parts[0] == "sessions":
+            return self._sessions(parts[1:])
+        if parts and parts[0] == "tools":
+            return self._tools(parts[1:])
         if parts and parts[0] == "models":
             return self._catalog(
-                parts[1:], kind="models", create=store.create_model_card, get=store.get_model_card,
-                update=store.update_model_card, delete=store.delete_model_card,
+                parts[1:], kind="models", create=self.server.create_model_card, get=store.get_model_card,
+                update=self.server.update_model_card, delete=store.delete_model_card,
                 list_records=store.list_model_cards,
             )
         if parts and parts[0] == "templates":
             return self._catalog(
                 parts[1:], kind="templates", create=store.create_template, get=store.get_template,
                 update=store.update_template, delete=store.delete_template,
-                list_records=store.list_templates,
+                list_records=self._templates,
             )
         if parts and parts[0] == "conversations":
             return self._conversations(parts[1:])
@@ -232,12 +567,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self):
         try:
-            path = unquote(urlsplit(self.path).path)
+            path = urlsplit(self.path).path
             if path == "/api" or path.startswith("/api/"):
-                parts = path.strip("/").split("/")[1:]
+                parts = [unquote(part) for part in path.strip("/").split("/")[1:]]
                 self._api(parts)
             else:
-                self._static(path)
+                self._static(unquote(path))
         except ConflictError as exc:
             self._json({"error": str(exc)}, HTTPStatus.CONFLICT)
         except KeyError as exc:
@@ -246,23 +581,41 @@ class _Handler(BaseHTTPRequestHandler):
             self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         except ConnectionError:
             return
-        except Exception:
-            logging.getLogger(__name__).exception("Workbench request failed")
+        except Exception as exc:
+            logging.getLogger(__name__).error(
+                "Workbench request failed: %s", self.server.redact(str(exc)),
+            )
             self._json({"error": "Internal server error."}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = _dispatch
 
 
 def create_server(
-    db_path, host="127.0.0.1", port=8765, *, static_dir=None, adapter_registry=None
+    db_path=None, host="127.0.0.1", port=8765, *, static_dir=None, adapter_registry=None,
+    store=None, registry_path=None, registry=None, registry_bridge=None, model_runner=None, tool_runner=None,
+    tool_plugins=None,
 ):
     """Bind the HTTP server and initialize its store."""
-    store = WorkbenchStore(db_path)
+    if store is None:
+        if db_path is None:
+            raise TypeError("Provide db_path or store.")
+        store = WorkbenchStore(db_path)
+    elif db_path is not None:
+        # Also accept create_server(address, port, store=...).
+        if not isinstance(db_path, str) or not isinstance(host, int):
+            raise TypeError("Provide a host and port with the supplied store.")
+        host, port = db_path, host
     try:
         static_root = Path(static_dir if static_dir is not None else DEFAULT_STATIC_DIR).resolve()
-        registry = AdapterRegistry() if adapter_registry is None else adapter_registry
+        if adapter_registry is None:
+            adapter_registry = AdapterRegistry()
+        if registry is None:
+            registry = registry_bridge
+        if registry is None:
+            registry = SharedRegistryBridge(registry_path)
         return _WorkbenchServer(
-            (host, port), store=store, static_dir=static_root, adapter_registry=registry,
+            (host, port), store=store, static_dir=static_root, adapter_registry=adapter_registry,
+            registry=registry, model_runner=model_runner, tool_runner=tool_runner, tool_plugins=tool_plugins,
         )
     except BaseException:
         store.close()

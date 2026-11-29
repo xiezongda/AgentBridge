@@ -5,13 +5,14 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
-from .bridge import DEFAULT_OUTPUT, NEON_MODEL, SOL_MODEL, WORKDIR
+from .bridge import DEFAULT_AGY, DEFAULT_CODEX, DEFAULT_OUTPUT, NEON_MODEL, SOL_MODEL, WORKDIR
 from .iteration_evidence import required_text
 from .iteration_files import (
     FILE_POLICY, IntegrityError, checked_authorized_path, digests, file_sha256, json_text,
     overlap, stream_manifest, tracked_equal, tracked_snapshot,
 )
 from .protocol import _load_json
+from .registry import CLI_PROVIDERS, ModelRegistry, default_registry_path
 from .verifiers import integer, object_fields, string_list, validate_verifiers
 
 ASTRA_MODEL = "gpt-6.2-astra"
@@ -19,8 +20,14 @@ PLANNING_ORDERS = ("neon_first", "astra_first")
 DEFAULT_AGENTS = {
     "coordinator": NEON_MODEL, "executor": SOL_MODEL, "scientist": ASTRA_MODEL,
     "require_astra": False, "sol_effort": "high", "astra_effort": "high",
-    "planning_order": "neon_first",
+    "planning_order": "neon_first", "policy_profile": "legacy",
 }
+AGENT_ROLES = {"neon": "coordinator", "sol": "executor", "astra": "scientist"}
+EFFORT_FIELDS = {"neon": ("coordinator_effort",), "sol": ("executor_effort", "sol_effort"),
+                 "astra": ("scientist_effort", "astra_effort")}
+REGISTRY_AGENT_FIELDS = {"registry_path", "profile", *(f"{role}_card" for role in AGENT_ROLES.values()),
+                         *(fields[0] for fields in EFFORT_FIELDS.values())}
+POLICY_FIELDS = ("card_id", "provider", "model_id", "executable", "effort", "timeout_s")
 DEFAULT_LIMITS = {
     "max_sol_attempts": 3, "max_model_calls": 12, "max_astra_calls": 4,
     "max_plan_revisions": 2, "max_consecutive_failures": 2, "timeout_s": 240,
@@ -128,8 +135,11 @@ class ProjectSpec:
             if source_path.is_relative_to(project) or source_path.is_relative_to(output):
                 raise IntegrityError(f"configuration and goal must be outside writable directories: {source}")
         self.agents = self._agents(data.get("agents", {}))
+        self.policy_profile = self.agents.get("policy_profile", "legacy")
         self.constraints = self._constraints(data.get("constraints", {}))
         self.limits = self.validate_limits(data.get("limits", {}))
+        self._registry = None
+        self.effective_agents = self._effective_agents(base)
         self.file_policy = self._file_policy(data.get("file_policy", {}))
         self.readonly_inputs = [
             self.path(base / entry) for entry in string_list(data.get("readonly_inputs", []), "readonly_inputs")
@@ -183,20 +193,72 @@ class ProjectSpec:
 
     @staticmethod
     def _agents(agents):
-        agents = {**DEFAULT_AGENTS, **object_fields(agents, DEFAULT_AGENTS.keys(), "agents")}
-        for role in ("coordinator", "executor", "scientist"):
-            if agents[role] != DEFAULT_AGENTS[role]:
-                raise ValueError(f"unsupported {role} model: {agents[role]!r}")
+        if not isinstance(agents, dict) or agents.keys() - (DEFAULT_AGENTS.keys() | REGISTRY_AGENT_FIELDS):
+            raise ValueError("invalid agents fields")
+        profile = agents.get("policy_profile", "legacy")
+        if profile not in ("legacy", "registry"):
+            raise ValueError("policy_profile must be legacy or registry")
+        if profile == "legacy":
+            if agents.keys() & REGISTRY_AGENT_FIELDS:
+                raise ValueError("registry agent fields require policy_profile=registry")
+            agents = {**DEFAULT_AGENTS, **agents}
+            del agents["policy_profile"]  # Keep the original legacy serialization.
+            for role in AGENT_ROLES.values():
+                if agents[role] != DEFAULT_AGENTS[role]:
+                    raise ValueError(f"unsupported {role} model: {agents[role]!r}")
+        else:
+            # Registry cards replace the legacy model-name fields. Keep effort overrides explicit.
+            agents = {"require_astra": False, "planning_order": "neon_first", **agents}
+            for role in AGENT_ROLES.values():
+                agents.pop(role, None)
         if type(agents["require_astra"]) is not bool:
             raise ValueError("require_astra must be a boolean")
-        for field in ("sol_effort", "astra_effort"):
-            if not re.fullmatch(r"[a-z][a-z0-9_]*", required_text(agents, field)):
-                raise ValueError(f"{field} must be a lowercase ASCII identifier")
+        for fields in EFFORT_FIELDS.values():
+            for field in fields:
+                if field in agents and not re.fullmatch(r"[a-z][a-z0-9_]*", required_text(agents, field)):
+                    raise ValueError(f"{field} must be a lowercase ASCII identifier")
         if required_text(agents, "planning_order") not in PLANNING_ORDERS:
             raise ValueError(f"unsupported planning_order: {agents['planning_order']!r}")
         if agents["planning_order"] == "astra_first" and not agents["require_astra"]:
             raise ValueError("planning_order 'astra_first' requires require_astra=true")
         return agents
+
+    def _effective_agents(self, base):
+        agents = self.agents
+        if self.policy_profile == "legacy":
+            return {
+                role: {"card_id": role, "provider": "agy_cli" if role == "neon" else "codex_cli",
+                       "model_id": agents[name], "effort": agents.get(f"{role}_effort"),
+                       "executable": str(DEFAULT_AGY if role == "neon" else DEFAULT_CODEX),
+                       "timeout_s": self.limits["timeout_s"], "source": "legacy"}
+                for role, name in AGENT_ROLES.items()
+            }
+        path = (base / required_text(agents, "registry_path") if "registry_path" in agents
+                else default_registry_path())
+        path = checked_authorized_path(path.absolute(), "file", allow_external=True)
+        agents["registry_path"] = str(path)
+        profile = required_text(agents, "profile") if "profile" in agents else None
+        self._registry = ModelRegistry.load(path)
+        effective = {}
+        for role, name in AGENT_ROLES.items():
+            field = f"{name}_card"
+            card = required_text(agents, field) if field in agents else None
+            effort = next((agents[field] for field in EFFORT_FIELDS[role] if field in agents), None)
+            resolved = self._registry.resolve_role(name, project_id=self.project_id, profile=profile,
+                                                   card_override=card, effort_override=effort)
+            if resolved["provider"] not in CLI_PROVIDERS:
+                raise ValueError(f"unsupported provider for {name}: expected agy_cli or codex_cli")
+            if resolved["effort"] is not None and not re.fullmatch(r"[a-z][a-z0-9_]*", resolved["effort"]):
+                raise ValueError(f"{name} effort must be a lowercase ASCII identifier")
+            effective[role] = {key: resolved[key] for key in (*POLICY_FIELDS, "source")}
+        return effective
+
+    def redact_model_evidence(self, value, *, redact_keys=True):
+        return (self._registry.redact_secrets(value, redact_keys=redact_keys)
+                if self._registry is not None else value)
+
+    def contains_registered_secret(self, text):
+        return self._registry is not None and self._registry.contains_secret(text)
 
     @staticmethod
     def _constraints(constraints):
@@ -241,9 +303,13 @@ class ProjectSpec:
             del contract["limits"][key]
         if contract["agents"].get("planning_order") == "neon_first":
             del contract["agents"]["planning_order"]
-        verified = digests(verification_manifest)
-        return sha256(json_text({"spec": contract, "verification_manifest": verified})
-                      .encode("utf-8")).hexdigest()
+        payload = {"spec": contract, "verification_manifest": digests(verification_manifest)}
+        if self.policy_profile == "registry":
+            payload["effective_agents"] = {
+                role: {key: policy[key] for key in POLICY_FIELDS}
+                for role, policy in self.effective_agents.items()
+            }
+        return sha256(json_text(payload).encode("utf-8")).hexdigest()
 
     def guard_verification(self):
         self.path(self.verification_dir, "directory")

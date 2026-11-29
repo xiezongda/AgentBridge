@@ -15,6 +15,16 @@ def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
+def _unique_keys_allow_web_search_id(pairs: list[tuple[str, object]]) -> dict:
+    is_web_search = any(key == "type" and value == "web_search" for key, value in pairs)
+    result = {}
+    for key, value in pairs:
+        if key in result and not (is_web_search and key == "id"):
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
 def _reject_constant(value: str) -> None:
     raise ValueError(f"invalid JSON number {value!r}")
 
@@ -28,6 +38,11 @@ def _finite_float(value: str) -> float:
 
 _STRICT_JSON = json.JSONDecoder(
     object_pairs_hook=_unique_keys, parse_constant=_reject_constant, parse_float=_finite_float
+)
+_WEB_SEARCH_EVENT_JSON = json.JSONDecoder(
+    object_pairs_hook=_unique_keys_allow_web_search_id,
+    parse_constant=_reject_constant,
+    parse_float=_finite_float,
 )
 # The first decoder identifies object boundaries even when a value or key is invalid.
 _JSON_BOUNDARIES = json.JSONDecoder()
@@ -137,6 +152,27 @@ def parse_model_object(response: object) -> dict:
     raise ValueError("expected a JSON object in the response")
 
 
+def _load_codex_event(line: str) -> dict:
+    try:
+        event = _load_json(line)
+    except ValueError as exc:
+        if "duplicate JSON key 'id'" not in str(exc):
+            raise
+        line.encode("utf-8")
+        event = _WEB_SEARCH_EVENT_JSON.decode(line)
+        json.dumps(event, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if not (
+            isinstance(event, dict)
+            and event.get("type") in {"item.started", "item.completed", "item.updated"}
+            and isinstance(event.get("item"), dict)
+            and event["item"].get("type") == "web_search"
+        ):
+            raise
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        raise ValueError("expected a JSON event with a string type")
+    return event
+
+
 def parse_codex_jsonl(stdout) -> dict:
     thread_id = None
     thread_events = 0
@@ -151,9 +187,7 @@ def parse_codex_jsonl(stdout) -> dict:
         if not line.strip():
             continue
         try:
-            event = _load_json(line)
-            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                raise ValueError("expected a JSON event with a string type")
+            event = _load_codex_event(line)
         except (ValueError, RecursionError) as exc:
             if legacy or len(errors) < 20:
                 errors.append(f"line {line_number}: {exc}")

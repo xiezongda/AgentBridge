@@ -19,6 +19,8 @@ if str(PROJECT_DIR) not in sys.path:
 
 from workbench.adapters import AdapterRegistry
 from workbench.executor import WorkflowExecutor
+from workbench.registry_sync import SafeArgumentParser, SharedRegistryBridge, mcp_config_snippet
+from workbench.session_runtime import SessionRuntime
 from workbench.storage import WorkbenchStore
 
 
@@ -38,6 +40,18 @@ def _parse_mappings(items: list[str] | None) -> dict[str, str]:
             raise ValueError(f"Invalid --map entry {item!r}; both sides must be non-empty")
         mapping[source] = target
     return mapping
+
+
+def _parse_model_overrides(items: list[str]) -> dict:
+    overrides = {}
+    for item in items:
+        slot, separator, selection = item.partition("=")
+        card_id, effort_separator, effort = selection.partition(":")
+        slot, card_id, effort = slot.strip(), card_id.strip(), effort.strip()
+        if not separator or not slot or not card_id or (effort_separator and not effort):
+            raise ValueError("Invalid --model-override entry; expected NODE_OR_ROLE=CARD[:EFFORT]")
+        overrides[slot] = {"card_id": card_id, **({"effort": effort} if effort else {})}
+    return overrides
 
 
 def _read_prompt(args: argparse.Namespace) -> str:
@@ -63,7 +77,7 @@ def _resolve_workflow(
     bundle_path: Path | None,
     card_mapping: dict[str, str],
     workdir: str | None,
-) -> tuple[dict, str]:
+) -> tuple[dict, str, str | None]:
     if bool(template_ref) == bool(bundle_path):
         raise ValueError("Specify exactly one of --template or --bundle")
 
@@ -88,8 +102,9 @@ def _resolve_workflow(
             )
         workflow = imported["workflow"]
         label = bundle.get("name") or Path(bundle_path).stem
+        flow_id = None
     else:
-        templates = store.list_templates()
+        templates = store.list_templates(include_v3=False)
         match = next(
             (tpl for tpl in templates if tpl["id"] == template_ref or tpl["name"] == template_ref),
             None,
@@ -106,19 +121,21 @@ def _resolve_workflow(
                     if old_id in card_mapping:
                         cfg["model_card_id"] = card_mapping[old_id]
         label = match["name"]
+        flow_id = match["id"]
 
     if workdir:
         workspace = dict(workflow.get("workspace") or {})
         workspace["workdir"] = str(Path(workdir).resolve())
         workflow["workspace"] = workspace
-    return workflow, label
+    return workflow, label, flow_id
 
 
 def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = SafeArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=_default_db_path(), help="SQLite database path")
     parser.add_argument("--list-templates", action="store_true", help="List available local workflow templates")
     parser.add_argument("--list-models", action="store_true", help="List available local model cards")
+    parser.add_argument("--list-threads", action="store_true", help="List shared Workbench threads and their IDs")
     parser.add_argument("--template", help="Saved template ID or name to execute")
     parser.add_argument("--bundle", type=Path, help="Path to an exported v2 workflow JSON bundle")
     parser.add_argument(
@@ -131,16 +148,114 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
     parser.add_argument("--conversation-id", help="Run inside an existing conversation ID instead of a temporary run")
     parser.add_argument("--save-title", help="Persist the run as a new conversation with this title")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Print complete JSON turn result & trace")
+    parser.add_argument("--registry", type=Path, help="Shared model registry JSON file")
+    parser.add_argument("--v3-start", metavar="FLOW_ID", help="Start a persistent workflow session")
+    parser.add_argument("--v3-resume", metavar="SESSION_ID", help="Resume a paused workflow session")
+    parser.add_argument("--v3-retry", metavar="SESSION_ID", help="Retry a failed workflow session from its failed node")
+    parser.add_argument("--v3-continue", metavar="SESSION_ID", help="Send a new turn to a finished workflow session")
+    parser.add_argument("--thread", metavar="THREAD_ID", help="Attach a new run to an existing shared Workbench thread")
+    parser.add_argument("--harness", help="Source label for a new turn, such as Codex or Antigravity")
+    parser.add_argument("--decision", choices=("approve", "reject", "revise"), default="approve")
+    parser.add_argument("--checkpoint-id", help="Checkpoint ID for the decision")
+    parser.add_argument("--model-override", action="append", default=[],
+                        metavar="NODE_OR_ROLE=CARD[:EFFORT]", help="Override a session model binding (repeatable)")
+    parser.add_argument("--mcp-config", action="store_true", help="Print portable global MCP server registration JSON")
     args = parser.parse_args(argv)
+    session_actions = (args.v3_start, args.v3_resume, args.v3_retry, args.v3_continue)
+    info_actions = (args.mcp_config, args.list_threads, args.list_templates, args.list_models)
+    has_execution_args = any((
+        any(session_actions), args.thread is not None, bool(args.template), bool(args.bundle),
+        bool(args.conversation_id), bool(args.save_title), args.prompt is not None,
+        args.prompt_file is not None, args.harness is not None, bool(args.model_override),
+        bool(args.checkpoint_id), args.decision != "approve", bool(args.mappings),
+        args.workdir is not None,
+    ))
 
-    store = WorkbenchStore(args.db)
+    if sum(bool(flag) for flag in info_actions) > 1 or (any(info_actions) and has_execution_args):
+        print(
+            "Error: Listing/config flags (--list-threads, --list-templates, --list-models, --mcp-config) "
+            "cannot be combined with each other or with execution options",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.mcp_config:
+        print(json.dumps(mcp_config_snippet(), ensure_ascii=False, indent=2))
+        return 0
+
+    registry = SharedRegistryBridge(args.registry)
+    store = None
+
+    def redact(value, captured_cards=()):
+        local_cards = store.list_model_cards() if store is not None else ()
+        return registry.redact_secrets(value, extra_cards=(*local_cards, *captured_cards))
+
+    def print_json(value):
+        print(json.dumps(redact(value), ensure_ascii=False, indent=2, allow_nan=False))
+
     try:
+        store = WorkbenchStore(args.db, registry=registry)
+        if any(session_actions) or args.thread is not None:
+            if sum(bool(action) for action in session_actions) > 1:
+                raise ValueError("Specify only one of --v3-start, --v3-resume, --v3-retry, or --v3-continue")
+            if args.conversation_id or args.save_title:
+                raise ValueError("Persistent sessions use --thread for shared history")
+            if any(session_actions) and (args.template or args.bundle or args.mappings):
+                raise ValueError("V3 sessions take a flow ID and --model-override")
+            if args.thread is not None and (args.v3_resume or args.v3_retry or args.v3_continue):
+                raise ValueError("--thread attaches a new session. An existing session keeps its thread.")
+            if args.harness is not None and (args.v3_resume or args.v3_retry):
+                raise ValueError("--harness labels a new turn")
+            if args.v3_continue and args.workdir is not None:
+                raise ValueError("A continued session uses its existing workdir")
+            runtime = SessionRuntime(store, registry, adapter_registry=adapter_registry)
+            overrides = _parse_model_overrides(args.model_override)
+            harness = args.harness if args.harness is not None else "CLI"
+            if args.v3_start:
+                result = runtime.start_session(
+                    args.v3_start, _read_prompt(args), model_overrides=overrides, workdir=args.workdir,
+                    thread_id=args.thread, harness=harness if args.thread is not None else args.harness,
+                )
+            elif args.v3_continue:
+                result = runtime.continue_session(
+                    args.v3_continue, user_input=_read_prompt(args), model_overrides=overrides, harness=harness,
+                )
+            elif args.v3_retry:
+                user_input = "" if args.prompt is None and args.prompt_file is None else _read_prompt(args)
+                result = runtime.retry_session(
+                    args.v3_retry, model_overrides=overrides, user_input=user_input,
+                )
+            elif args.v3_resume:
+                user_input = "" if args.prompt is None and args.prompt_file is None else _read_prompt(args)
+                result = runtime.resume_session(
+                    args.v3_resume, decision=args.decision, checkpoint_id=args.checkpoint_id,
+                    user_input=user_input, model_overrides=overrides,
+                )
+            else:
+                user_input = _read_prompt(args)
+                workflow, flow_name, flow_id = _resolve_workflow(
+                    store, template_ref=args.template, bundle_path=args.bundle,
+                    card_mapping=_parse_mappings(args.mappings), workdir=None,
+                )
+                result = runtime.start_session(
+                    {"id": flow_id, "name": flow_name, "workflow": workflow}, user_input, model_overrides=overrides,
+                    workdir=args.workdir, thread_id=args.thread, harness=harness,
+                )
+            print_json(result)
+            return 1 if result["status"] == "failed" else 0
+        if args.harness is not None:
+            raise ValueError("--harness requires a persistent session")
+        if args.model_override or args.checkpoint_id or args.decision != "approve":
+            raise ValueError("Model overrides and checkpoint decisions require a V3 session")
+        if args.list_threads:
+            print_json(store.list_threads())
+            return 0
         if args.list_templates:
             items = [
                 {"id": t["id"], "name": t["name"], "description": t.get("description", "")}
-                for t in store.list_templates()
+                for t in store.list_templates(include_v3=False)
             ]
-            print(json.dumps(items, ensure_ascii=False, indent=2))
+            print_json(items)
             return 0
         if args.list_models:
             items = [
@@ -152,24 +267,24 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
                 }
                 for c in store.list_model_cards()
             ]
-            print(json.dumps(items, ensure_ascii=False, indent=2))
+            print_json(items)
             return 0
 
         prompt = _read_prompt(args)
         mapping = _parse_mappings(args.mappings)
-        executor = WorkflowExecutor(store, adapter_registry or AdapterRegistry())
+        executor = WorkflowExecutor(store, adapter_registry or AdapterRegistry(), sanitize=redact)
 
         temporary_conv_id = None
         if args.conversation_id:
             conv_id = args.conversation_id
             if args.template or args.bundle:
-                workflow, _ = _resolve_workflow(
+                workflow, _, _ = _resolve_workflow(
                     store, template_ref=args.template, bundle_path=args.bundle,
                     card_mapping=mapping, workdir=args.workdir,
                 )
                 store.update_conversation_workflow(conv_id, workflow)
         else:
-            workflow, label = _resolve_workflow(
+            workflow, label, _ = _resolve_workflow(
                 store, template_ref=args.template, bundle_path=args.bundle,
                 card_mapping=mapping, workdir=args.workdir,
             )
@@ -189,18 +304,20 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
                     pass
 
         if args.as_json:
-            print(json.dumps(turn, ensure_ascii=False, indent=2))
+            print_json(turn)
         else:
+            turn = redact(turn)
             if turn.get("final_response"):
                 print(turn["final_response"])
             if turn.get("error_message"):
                 print(f"[status={turn.get('status')}] {turn['error_message']}", file=sys.stderr)
         return 0 if turn.get("status") in {"completed", "partial"} else 1
     except Exception as exc:
-        print(f"run_flow error: {exc}", file=sys.stderr)
+        print(redact(f"run_flow error: {exc}"), file=sys.stderr)
         return 2
     finally:
-        store.close()
+        if store is not None:
+            store.close()
 
 
 def main() -> int:

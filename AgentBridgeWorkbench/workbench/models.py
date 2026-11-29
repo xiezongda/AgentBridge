@@ -175,6 +175,15 @@ def is_integer_at_least(value, minimum):
     return type(value) is int and value >= minimum
 
 
+def model_timeout_s(config, card_timeout, schedule):
+    """Resolve the node override and card timeout before applying the round deadline."""
+    if config.get("timeout_s_override") is not None:
+        return config["timeout_s_override"]
+    if card_timeout is not None:
+        return card_timeout
+    return schedule.get("default_node_timeout_s", DEFAULT_SCHEDULE["default_node_timeout_s"])
+
+
 def has_choice(value, choices):
     return isinstance(value, str) and value in choices
 

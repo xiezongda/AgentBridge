@@ -3,11 +3,15 @@
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from copy import deepcopy
+from datetime import datetime, timezone
 from subprocess import TimeoutExpired
 from time import monotonic
+from uuid import uuid4
 
-from .graph import build_node_prompt, validate_workflow
-from .models import WORKSPACE_DEFAULTS, normalize_workflow, redact_model_card
+from .adapters import AdapterRegistry, agy_prompt_fits
+from .graph import build_node_prompt, thread_model_nodes, validate_workflow
+from .models import WORKSPACE_DEFAULTS, model_timeout_s, normalize_workflow, redact_model_card
+from .telemetry import normalize_usage, sanitize_error_text
 
 
 def _incoming(workflow):
@@ -35,12 +39,23 @@ def _workspace_overrides(settings):
 
 
 class _TurnExecution:
-    def __init__(self, workflow, cards, user_message, history, registry, validation):
+    def __init__(
+        self, workflow, cards, user_message, history, registry, validation, *, on_metric=None,
+        flow_id=None, thread_context=None, continuation_context=None, effort_overrides=None,
+    ):
         self.workflow = workflow
+        self.effort_overrides = effort_overrides or {}
         self.cards = cards
         self.user_message = user_message
         self.history = history
         self.registry = registry
+        self.on_metric = on_metric
+        self.thread_context = thread_context
+        self.continuation_context = continuation_context
+        self.reference_targets = (
+            thread_model_nodes(flow_id, workflow) if (thread_context or continuation_context) else set()
+        )
+        self.first_model = None
         self.schedule = workflow["schedule"]
         self.deadline = monotonic() + self.schedule["turn_timeout_s"]
         self.incoming = _incoming(workflow)
@@ -68,6 +83,7 @@ class _TurnExecution:
         self.attempts = {}
         self.calls = 0
         self.lock = threading.Lock()
+        self.active_metrics = {}
         self.aborted = False
         self.stop_on_error = self.schedule["failure_policy"] == "stop_on_error"
 
@@ -105,84 +121,173 @@ class _TurnExecution:
             output = self._final_output(node_id)
         return self._run_record(node_id, "success", output=output)
 
-    def _reserve_call(self, timeout_s, attempts):
+    def _reserve_call(self, deadline, attempts, previous_start):
         with self.lock:
             if self.aborted:
-                return None, "Turn execution stopped."
-            remaining = self.deadline - monotonic()
+                raise RuntimeError("Turn execution stopped.")
+            remaining = deadline - monotonic()
             if remaining <= 0:
-                return None, "Turn timeout exceeded."
+                raise RuntimeError("Turn timeout exceeded." if deadline == self.deadline else "Node timeout exceeded.")
             if self.calls >= self.schedule["max_calls_per_turn"]:
-                return None, "Model call budget exhausted (max_calls_per_turn)."
-            effective_timeout = min(timeout_s, remaining)
+                raise RuntimeError("Model call budget exhausted (max_calls_per_turn).")
+            if attempts:
+                attempts[-1]["status"] = "retried"
+                attempts[-1].setdefault("latency_ms", _milliseconds(previous_start))
             self.calls += 1
             attempts.append({
                 "attempt": len(attempts) + 1,
                 "status": "running",
-                "timeout_s": effective_timeout,
+                "timeout_s": remaining,
             })
-            return effective_timeout, None
 
-    def _run_model(self, node_id, upstream):
+    def _publish_metric(self, node_id, metric):
+        # Serialize terminal publication with turn cancellation and discard late updates.
+        with self.lock:
+            if self.aborted:
+                return
+            if metric["status"] == "running":
+                self.active_metrics[node_id] = metric
+            else:
+                self.active_metrics.pop(node_id, None)
+            self._write_metric(metric)
+
+    def _write_metric(self, metric):
+        if self.on_metric is not None:
+            try:
+                self.on_metric(metric)
+            except Exception:
+                pass
+
+    def _run_model(self, node_id, upstream, include_reference):
         start = monotonic()
+        started_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         node = self.nodes[node_id]
         config = node["config"]
         card = self.model_settings[node_id]
         workspace = self.effective_workspaces[node_id]
-        effort = config.get("effort_override") or card["effort"]
-        schedule_timeout = self.schedule["default_node_timeout_s"]
-        timeout_s = config.get("timeout_s_override") or min(
-            schedule_timeout, card.get("timeout_s", schedule_timeout)
-        )
+        run_effort = self.effort_overrides.get(node_id)
+        node_effort = config.get("effort_override")
+        effort = run_effort or node_effort or card["effort"]
+        effort_source = "run_override" if run_effort else "node_override" if node_effort else "model_card"
+        timeout_s = model_timeout_s(config, card.get("timeout_s"), self.schedule)
+        deadline = min(self.deadline, start + timeout_s)
         sandbox = workspace["sandbox_mode"]
         retries = config.get("max_retries_override")
         if retries is None:
             retries = self.schedule["default_max_retries"]
         attempts = self.attempts[node_id]
-        error = None
+        last_usage = {}
         details = {
             "effective_effort": effort,
             "effort": effort,
+            "effort_source": effort_source,
             "sandbox_mode": sandbox,
             "timeout_s": timeout_s,
             "rendered_prompt": "",
         }
         try:
+            max_chars = self.schedule["max_context_chars"]
+            provider = card["provider"]
+
+            def fits(prompt):
+                return provider != "agy_cli" or agy_prompt_fits(
+                    card, prompt, effort=effort, timeout_s=timeout_s, max_chars=max_chars,
+                )
+
+            protect = self.thread_context is not None or self.continuation_context is not None
+            options = {"max_context_chars": max_chars, "provider": provider}
             prompt = build_node_prompt(
-                node, self.workflow, upstream, self.history,
-                max_context_chars=self.schedule["max_context_chars"], provider=card["provider"],
+                node, self.workflow, upstream, self.history, **options,
+                thread_context=self.thread_context if include_reference else None,
+                continuation_context=self.continuation_context if include_reference else None,
+                fits=fits if protect else None,
             )
+            if not protect and config.get("system_prompt"):
+                mandatory = f"[System prompt]\n{config['system_prompt']}"
+                if not prompt["prompt"].startswith(mandatory) or not fits(prompt["prompt"]):
+                    prompt = build_node_prompt(node, self.workflow, upstream, self.history, **options, fits=fits)
             details["rendered_prompt"] = prompt["prompt"]
-            for _ in range(retries + 1):
-                effective_timeout, budget_error = self._reserve_call(timeout_s, attempts)
-                if budget_error is not None:
-                    error = f"{error} {budget_error}" if error else budget_error
-                    break
-                call_start = monotonic()
-                try:
-                    result = self.registry.invoke(
-                        card, prompt["prompt"], effort=effort, timeout_s=effective_timeout,
-                        sandbox_mode=sandbox, workdir=workspace["workdir"], node_id=node_id,
-                    )
-                    output = result["output_text"]
-                except Exception as exc:
-                    error = _error_message(exc)
+            metric_id = uuid4().hex
+            attempt_started = None
+
+            def emit_metric(status, *, usage=None, out_chars=0, err=""):
+                nonlocal last_usage
+                if isinstance(usage, dict) and usage:
+                    last_usage = usage
+                self._publish_metric(node_id, {
+                    "id": metric_id,
+                    "node_id": node_id,
+                    "node_label": node.get("label") or node_id,
+                    "node_type": "model",
+                    "role": config.get("role") or "model",
+                    "card_id": config.get("model_card_id") or "",
+                    "model_id": card.get("model_id") or "",
+                    "provider": card.get("provider") or "",
+                    "effort": effort or "",
+                    "status": status,
+                    **normalize_usage(last_usage),
+                    "prompt_chars": len(prompt["prompt"]),
+                    "output_chars": out_chars,
+                    "latency_ms": _milliseconds(start),
+                    "error_message": sanitize_error_text(err) if err else "",
+                    "created_at": started_at,
+                })
+
+            def before_attempt():
+                nonlocal attempt_started
+                self._reserve_call(deadline, attempts, attempt_started)
+                attempt_started = monotonic()
+
+            def on_recovery(event):
+                kind = event["event"]
+                if kind == "attempt_failed":
                     with self.lock:
-                        attempts[-1].update(
-                            status="failed", latency_ms=_milliseconds(call_start), error_message=error
-                        )
+                        if attempt_started is not None and not self.aborted:
+                            attempts[-1].setdefault("latency_ms", _milliseconds(attempt_started))
+                            if event.get("reason"):
+                                attempts[-1].setdefault("reason", event["reason"])
+                elif kind in {"reconnect_wait", "retry_scheduled", "attempt_started"}:
+                    emit_metric("running")
+
+            emit_metric("running")
+            try:
+                recovery = {}
+                if isinstance(self.registry, AdapterRegistry):
+                    recovery = {
+                        "deadline": deadline, "max_attempts": retries + 1,
+                        "before_attempt": before_attempt, "on_recovery": on_recovery,
+                    }
                 else:
-                    with self.lock:
-                        attempts[-1].update(status="success", latency_ms=_milliseconds(call_start))
-                    return self._run_record(
-                        node_id, "success", start=start, output=output,
-                        session_id=result.get("session_id"), usage=result.get("usage"),
-                        **details,
-                    )
+                    before_attempt()
+                effective_timeout = deadline - monotonic()
+                if effective_timeout <= 0:
+                    raise TimeoutExpired(card.get("provider", "model"), timeout_s)
+                result = self.registry.invoke(
+                    card, prompt["prompt"], effort=effort, timeout_s=effective_timeout,
+                    sandbox_mode=sandbox, workdir=workspace["workdir"], node_id=node_id,
+                    on_usage=lambda usage: emit_metric("running", usage=usage), **recovery,
+                )
+                output = result["output_text"]
+            except Exception as exc:
+                error = _error_message(exc)
+                with self.lock:
+                    if attempts:
+                        attempts[-1].update(status="failed", error_message=error)
+                        attempts[-1].setdefault("latency_ms", _milliseconds(attempt_started))
+                emit_metric("failed", usage=getattr(exc, "usage", None), err=error)
+            else:
+                with self.lock:
+                    if attempts:
+                        attempts[-1].update(status="success", latency_ms=_milliseconds(attempt_started))
+                emit_metric("completed", usage=result.get("usage"), out_chars=len(output or ""))
+                return self._run_record(
+                    node_id, "success", start=start, output=output,
+                    session_id=result.get("session_id"), usage=last_usage, **details,
+                )
         except Exception as exc:
             error = _error_message(exc)
         return self._run_record(
-            node_id, "failed", start=start, error=error, **details,
+            node_id, "failed", start=start, error=error, usage=last_usage, **details,
         )
 
     def _record(self, node_id, run):
@@ -216,7 +321,12 @@ class _TurnExecution:
                         }
                         with self.lock:
                             self.attempts[node_id] = []
-                        running[pool.submit(self._run_model, node_id, upstream)] = (
+                        if self.first_model is None:
+                            self.first_model = node_id
+                        include_reference = node_id in self.reference_targets or (
+                            not self.reference_targets and node_id == self.first_model
+                        )
+                        running[pool.submit(self._run_model, node_id, upstream, include_reference)] = (
                             node_id, monotonic()
                         )
                     else:
@@ -246,10 +356,19 @@ class _TurnExecution:
                 self.aborted = True
                 attempts = deepcopy(self.attempts)
                 calls = self.calls
+                active_metrics = self.active_metrics.copy()
             pool.shutdown(wait=False, cancel_futures=True)
 
         if stopped_by is not None:
             for _, (node_id, started) in running.items():
+                metric = active_metrics.get(node_id)
+                if metric is not None:
+                    self._write_metric({
+                        **metric,
+                        "status": "failed",
+                        "latency_ms": _milliseconds(started),
+                        "error_message": sanitize_error_text(stopped_by),
+                    })
                 active_attempts = attempts.get(node_id, [])
                 for attempt in active_attempts:
                     if attempt["status"] == "running":
@@ -258,7 +377,8 @@ class _TurnExecution:
                             error_message=stopped_by,
                         )
                 self.runs[node_id] = self._run_record(
-                    node_id, "failed", start=started, error=stopped_by
+                    node_id, "failed", start=started, error=stopped_by,
+                    usage=normalize_usage(metric) if metric else {},
                 )
             for node_id in pending:
                 self.runs[node_id] = self._run_record(node_id, "skipped", error=stopped_by)
@@ -289,9 +409,10 @@ class _TurnExecution:
 
 
 class WorkflowExecutor:
-    def __init__(self, store, adapter_registry):
+    def __init__(self, store, adapter_registry, *, sanitize=None):
         self.store = store
         self.adapter_registry = adapter_registry
+        self.sanitize = sanitize
 
     def preview_prompt(self, conversation_id, workflow, node_id, sample_user_message):
         if not isinstance(sample_user_message, str):
@@ -329,7 +450,11 @@ class WorkflowExecutor:
             provider=card.get("provider"),
         )
 
-    def run_turn(self, conversation_id, user_message):
+    def run_turn(
+        self, conversation_id, user_message, *, flow_id=None, thread_context=None,
+        continuation_context=None, include_conversation_history=True,
+        metric_session_id=None, metric_flow_id=None, metric_flow_name=None, effort_overrides=None,
+    ):
         if not isinstance(user_message, str) or not user_message.strip():
             raise ValueError("A non-empty user message is required.")
         conversation, cards = self.store.capture_run_context(conversation_id)
@@ -343,14 +468,36 @@ class WorkflowExecutor:
             for node in workflow["nodes"] if node["type"] == "model"
         )
         run_cards = {card_id: cards[card_id] for card_id in model_ids if card_id in cards}
+        resolved_session_id = metric_session_id or conversation_id
+        resolved_flow_id = metric_flow_id or flow_id or workflow.get("name") or f"conversation:{conversation_id}"
+        resolved_flow_name = metric_flow_name or conversation.get("title") or workflow.get("name") or "对话流程"
+
+        def _record_legacy_metric(event):
+            if not hasattr(self.store, "record_node_metric"):
+                return
+            payload = {
+                **event,
+                "session_id": resolved_session_id,
+                "flow_id": resolved_flow_id,
+                "flow_name": resolved_flow_name,
+            }
+            if self.sanitize is not None:
+                payload = self.sanitize(payload, run_cards.values())
+            self.store.record_node_metric(payload)
+
         execution = _TurnExecution(
-            workflow, run_cards, user_message, conversation["turns"],
-            self.adapter_registry, validation,
+            workflow, run_cards, user_message, conversation["turns"] if include_conversation_history else [],
+            self.adapter_registry, validation, on_metric=_record_legacy_metric,
+            flow_id=flow_id, thread_context=thread_context, continuation_context=continuation_context,
+            effort_overrides=effort_overrides,
         )
-        return self.store.create_turn(conversation_id, {
+        record = {
             "user_message": user_message,
             "workflow_version": conversation["workflow_version"],
             "workflow_snapshot": workflow,
             "model_cards_snapshot": {card_id: redact_model_card(card) for card_id, card in run_cards.items()},
             **execution.run(),
-        })
+        }
+        if self.sanitize is not None:
+            record = self.sanitize(record, run_cards.values())
+        return self.store.create_turn(conversation_id, record)

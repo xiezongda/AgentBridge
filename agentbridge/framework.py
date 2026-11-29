@@ -4,6 +4,7 @@ import math
 import os
 import re
 import subprocess
+from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -13,7 +14,7 @@ from uuid import uuid4
 from .bridge import DEFAULT_AGY, DEFAULT_CODEX
 from .iteration import reject_nested
 from .iteration_evidence import (
-    NeonUnavailable, neon_command, parse_neon, process_problem, required_text, session_id,
+    NeonUnavailable, codex_command, neon_command, parse_neon, process_problem, required_text, session_id,
     sol_command, validate_sol,
 )
 from .iteration_files import (
@@ -21,8 +22,9 @@ from .iteration_files import (
     stream_manifest, tracked_equal, tracked_patch,
 )
 from .process import audit_excerpt, captured_process, run_process
-from .project_spec import ASTRA_MODEL, RESUME_LIMITS, ProjectSpec, output_path
+from .project_spec import ASTRA_MODEL, POLICY_FIELDS, RESUME_LIMITS, ProjectSpec, output_path
 from .protocol import _load_json, parse_codex_jsonl, parse_model_object
+from .registry import ModelRegistry
 from .verifiers import object_fields, run_verifiers
 
 PAUSE_STAGES = ("baseline_verify", "neon_plan", "astra_contract", "sol_exec", "round_verify",
@@ -61,6 +63,47 @@ def _audit_value(value, limit):
     return excerpt if isinstance(excerpt, dict) else value
 
 
+def _guard_artifact_paths(paths, contains_secret):
+    if any(contains_secret(path) for path in paths):
+        raise IntegrityError("verifier artifact path contains a registered credential")
+
+
+def _indexed_artifact_paths(index):
+    for name in index:
+        if name.startswith("artifacts/"):
+            yield name.removeprefix("artifacts/")
+
+
+def _reported_artifact_paths(report):
+    for result in report.get("results", ()):
+        if "path" in result:
+            yield result["path"]
+        yield from result.get("generated_files", {})
+
+
+def _checkpoint_artifact_paths(state):
+    yield from _indexed_artifact_paths(state.get("audit_index", {}))
+    for evidence in state.get("verification_evidence", {}).values():
+        yield from evidence.get("artifacts", {})
+    reports = (state.get("baseline"), state.get("verification"),
+               *(data.get("verification") for data in state.get("rounds", {}).values()))
+    for report in reports:
+        if report is not None:
+            yield from _reported_artifact_paths(report)
+
+
+def _redact_verifier_diagnostics(report, redact):
+    # Metrics and logs are copied for display after evaluation. Keep verdicts and
+    # verifier IDs intact for the independent veto and scientific claim checks.
+    report["metrics_snapshots"] = redact(report["metrics_snapshots"])
+    for result in report["results"]:
+        if "process" in result:
+            # An injected runner may retain raw stream bytes in this field.
+            result["process"]["invalid_utf8_base64"] = {}
+        for key in result.keys() - {"id", "type", "passed"}:
+            result[key] = redact(result[key], redact_keys=key == "generated_files")
+
+
 def _report_summary(report, audit_file):
     results = []
     for result in report["results"]:
@@ -73,14 +116,8 @@ def _report_summary(report, audit_file):
     return {**report, "audit_file": audit_file, "results": results}
 
 
-def astra_command(path, project, effort, thread):
-    model = ["-m", ASTRA_MODEL, "-c", f"model_reasoning_effort={effort}"]
-    scope = ["-s", "read-only", "-C", str(project)]
-    tail = ["--skip-git-repo-check", "--json"]
-    argv = [str(path), "exec"]
-    if thread:
-        return argv + scope + ["resume"] + model + tail + [thread, "-"]
-    return argv + model + scope + tail + ["-"]
+def astra_command(path, project, effort, thread, *, model=None, mode=None):
+    return codex_command(path, project, effort, thread, model=model or ASTRA_MODEL, mode=mode or "read-only")
 
 
 def _choice(payload, field, choices):
@@ -183,6 +220,14 @@ class _Framework:
                 or (locked is not None and state["contract_hash"] != locked)
                 or (locked_stage and locked is None)):
             raise IntegrityError("the verification contract hash changed or its lock is missing")
+        if self.spec.policy_profile == "registry":
+            recorded = state.get("effective_agents")
+            effective = self.spec.effective_agents
+            if (not isinstance(recorded, dict) or recorded.keys() != effective.keys()
+                    or any(not isinstance(recorded[role], dict) or any(
+                        key not in recorded[role] or recorded[role][key] != policy[key] for key in POLICY_FIELDS)
+                        for role, policy in effective.items())):
+                raise IntegrityError("the effective model policy differs from the run checkpoint")
         expected = state["project_manifest"]
         if check_project and expected is not None and not tracked_equal(
                 expected, self.spec.snapshot_project()[0]):
@@ -204,10 +249,21 @@ class _Framework:
                           if not any(name == part or name.startswith(part + "/") for part in skip)}
         if digests(actual) != digests(expected_index):
             raise IntegrityError("sealed audit or verification evidence changed")
+        if self.spec.policy_profile == "registry":
+            _guard_artifact_paths(_indexed_artifact_paths(actual), self.spec.contains_registered_secret)
         index.update(actual)
 
     def seal(self, name):
         self.state["audit_index"][name] = stream_entry(self.files.path(name))
+
+    def verifier_artifacts(self, directory):
+        if self.spec.policy_profile == "legacy":
+            return stream_manifest(directory)
+
+        def validate_name(name):
+            _guard_artifact_paths((f"{directory.name}/{name}",), self.spec.contains_registered_secret)
+
+        return stream_manifest(self.spec.path(directory, "directory"), validate_name=validate_name)
 
     def audit_manifest(self, *, new_artifacts=None, previous=None):
         skip = {"run.lock", "PAUSE"}
@@ -284,8 +340,9 @@ class _Framework:
                 self.save("enter_state")
                 handlers[self.state["current_state"]]()
         except (IntegrityError, PermissionError) as exc:
-            self.state.update(tamper_ok=False, override_reason=str(exc))
-            self.stop("STOPPED_PERMISSION_OR_TAMPER", str(exc))
+            reason = self.spec.redact_model_evidence(str(exc))
+            self.state.update(tamper_ok=False, override_reason=reason)
+            self.stop("STOPPED_PERMISSION_OR_TAMPER", reason)
         except _Stop as exc:
             self.stop(exc.state, exc.reason)
         except KeyboardInterrupt:
@@ -294,7 +351,7 @@ class _Framework:
             else:
                 self.pause("interrupted between steps")
         except (OSError, ValueError, RecursionError) as exc:
-            self.stop("FAILED", str(exc))
+            self.stop("FAILED", self.spec.redact_model_evidence(str(exc)))
         if not self.state["pending_step"]:
             self.files.path(SOL_BEFORE).unlink(missing_ok=True)
         return self.state
@@ -310,19 +367,26 @@ class _Framework:
         self.pending(step, audit_file, artifacts_step=attempt)
         trusted = self.audit_manifest(new_artifacts=attempt)
         budget = self.spec.limits["max_total_seconds"] - self.elapsed
+        artifacts = None
         try:
             report = run_verifiers(self.spec, self.files, attempt, self.runner, budget, clock=self.clock)
+            data = report.to_dict()
+            if self.spec.policy_profile == "registry":
+                _guard_artifact_paths(_reported_artifact_paths(data), self.spec.contains_registered_secret)
+                artifacts = self.verifier_artifacts(Path(data["artifacts_dir"]))
         finally:
             self.guard_audit(trusted, new_artifacts=attempt)
             self.guard(new_artifacts=attempt)
-        data = report.to_dict()
+        if self.spec.policy_profile == "registry":
+            _redact_verifier_diagnostics(data, self.spec.redact_model_evidence)
         durations = [result["process"]["elapsed_seconds"] for result in data["results"] if "process" in result]
         if durations:
             self.state["last_subprocess_seconds"] = durations[-1]
         serialized = json_text(data) + "\n"
         self.files.write(audit_file, serialized)
         self.seal(audit_file)
-        artifacts = stream_manifest(Path(data["artifacts_dir"]))
+        if artifacts is None:
+            artifacts = self.verifier_artifacts(Path(data["artifacts_dir"]))
         self.state["audit_index"].update({f"artifacts/{attempt}/{name}": entry
                                           for name, entry in artifacts.items()})
         self.state["verification_evidence"][attempt] = {
@@ -339,6 +403,18 @@ class _Framework:
         next_state = "ASTRA_CONTRACT_REVIEW" if self.astra_first() else "NEON_PLAN"
         self.complete("baseline_verify", next_state, "baseline_verify")
 
+    def model_command(self, role, policy, timeout, prompt, session):
+        if self.spec.policy_profile == "legacy":
+            if role == "neon":
+                return neon_command(DEFAULT_AGY, timeout, prompt, session)
+            builder = sol_command if role == "sol" else astra_command
+            return builder(DEFAULT_CODEX, self.spec.project_dir, policy["effort"], session)
+        if policy["provider"] == "agy_cli":
+            return neon_command(policy["executable"], timeout, prompt, session, model=policy["model_id"],
+                                effort=policy["effort"], mode="accept-edits" if role == "sol" else "plan")
+        return codex_command(policy["executable"], self.spec.project_dir, policy["effort"], session,
+                             model=policy["model_id"], mode="workspace-write" if role == "sol" else "read-only")
+
     def model(self, role, step, prompt, *, validate=None):
         state, spec = self.state, self.spec
         if state["total_model_calls"] >= spec.limits["max_model_calls"]:
@@ -350,8 +426,12 @@ class _Framework:
         session = state[session_key]
         number = state["total_model_calls"] + 1
         budget = self.remaining()
+        policy = spec.effective_agents[role]
+        agy = policy["provider"] == "agy_cli"
+        timeout = min(spec.limits["timeout_s"], policy["timeout_s"])
+        print_timeout = min(timeout, math.ceil(budget))
         limit = spec.file_policy["max_context_chars"]
-        if role == "neon":
+        if agy:
             # The prompt is an argv element on Windows. Reserve room for quoting and UTF-16.
             limit = min(limit, 32700)
         note = next((item for item in reversed(state["human_decisions"])
@@ -361,21 +441,18 @@ class _Framework:
                 {key: note[key] for key in ("note", "reason")})
             prompt = _cap(guidance, max(1, limit // 4)) + "\n\n" + prompt
         prompt = _cap(prompt, limit)
-        argv = (neon_command(DEFAULT_AGY, min(spec.limits["timeout_s"], math.ceil(budget)),
-                             prompt, session) if role == "neon" else
-                (sol_command if role == "sol" else astra_command)(
-                    DEFAULT_CODEX, spec.project_dir, spec.agents[f"{role}_effort"], session))
-        if role == "neon":
+        argv = self.model_command(role, policy, print_timeout, prompt, session)
+        if agy:
             if len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 >= 32767:
-                base = neon_command(DEFAULT_AGY, min(spec.limits["timeout_s"], math.ceil(budget)), "", session)
+                base = self.model_command(role, policy, print_timeout, "", session)
                 overhead = len(subprocess.list2cmdline(base).encode("utf-16-le")) // 2
-                prompt = _cap(prompt, (32760 - overhead) // 2)
-                argv = neon_command(DEFAULT_AGY, min(spec.limits["timeout_s"], math.ceil(budget)), prompt, session)
+                prompt = _cap(prompt, max(0, (32760 - overhead) // 2))
+                argv = self.model_command(role, policy, print_timeout, prompt, session)
                 if len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 >= 32767:
                     raise ValueError("Neon prompt exceeds the Windows command-line limit")
         elif any(not arg.isascii() for arg in argv):
             raise ValueError("Codex expects ASCII arguments and UTF-8 stdin")
-        stdin = None if role == "neon" else prompt.encode("utf-8")
+        stdin = None if agy else prompt.encode("utf-8")
         filename = f"model_{number:03d}_{role}.json"
         pending_details = self.prepare_sol() if role == "sol" else {}
         state["total_model_calls"] = number
@@ -395,22 +472,23 @@ class _Framework:
         env = dict(os.environ, AGENTBRIDGE_IN_SUBPROCESS="1", AGENTBRIDGE_RUN_ID=state["run_id"],
                    PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
         with captured_process(self.runner, argv, cwd=spec.project_dir,
-                              timeout_s=min(spec.limits["timeout_s"], budget),
+                              timeout_s=min(timeout, budget),
                               stdin=stdin, env=env) as result:
             self.guard_audit(trusted)
             state["last_subprocess_seconds"] = result.elapsed_seconds
             audit_limit = spec.file_policy["max_audit_stream_bytes"]
             audit = {"step": step, "role": role, "argv": argv, "prompt": prompt,
+                     **{key: policy[key] for key in (*POLICY_FIELDS, "source")},
                      **result.audit(audit_limit)}
             try:
                 self.guard(check_project=role != "sol")
-                if result.timed_out and budget <= spec.limits["timeout_s"]:
+                if result.timed_out and budget <= timeout:
                     raise _Stop("STOPPED_TIMEOUT_BUDGET", f"{step}: remaining wall-clock budget exhausted")
                 if problem := process_problem(result):
                     status = "FAILED" if not result.utf8_ok and result.exit_code == 0 else "STOPPED_MODEL_UNAVAILABLE"
-                    raise _Stop(status, f"{step}: {problem}")
-                if role == "neon":
-                    envelope, payload = parse_neon(result.neon_output(), session)
+                    raise _Stop(status, f"{step}: {spec.redact_model_evidence(problem)}")
+                if agy:
+                    envelope, payload = parse_neon(result.neon_output(), session, executor=role == "sol")
                     reported = envelope["conversation_id"]
                 else:
                     envelope = parse_codex_jsonl(result.lines("stdout", protocol=True))
@@ -419,10 +497,12 @@ class _Framework:
                         raise NeonUnavailable(f"{role} reported a failed turn")
                     reported = session_id(envelope["thread_id"])
                     validate_sol(envelope, reported, session)
-                    payload = (parse_model_object(envelope["agent_message"]) if role == "astra" else
+                    payload = (parse_model_object(envelope["agent_message"]) if role != "sol" else
                                {"agent_message": envelope["agent_message"]})
                 audit.update(envelope=_audit_value(envelope, audit_limit),
                              payload=_audit_value(payload, audit_limit))
+                if spec.redact_model_evidence(reported) != reported:
+                    raise ValueError("model session ID contains a registered credential")
                 state[session_key] = reported
                 self.record_usage(role, envelope.get("usage"))
                 if validate:
@@ -433,12 +513,14 @@ class _Framework:
                 self.finish_failed_model(role)
                 raise
             except (ValueError, RecursionError) as exc:
-                audit["protocol_error"] = _cap(str(exc), 2000)
+                audit["protocol_error"] = _cap(spec.redact_model_evidence(str(exc)), 2000)
                 self.finish_failed_model(role)
                 status = "STOPPED_MODEL_UNAVAILABLE" if isinstance(exc, NeonUnavailable) else "FAILED"
                 raise _Stop(status, f"{step}: {audit['protocol_error']}") from exc
             finally:
-                self.files.write(filename, json_text(audit) + "\n")
+                if spec.policy_profile == "registry" and not result.utf8_ok:
+                    audit["process"]["invalid_utf8_base64"] = {}
+                self.files.write(filename, json_text(spec.redact_model_evidence(audit)) + "\n")
                 self.seal(filename)
                 state["latest_model_audit"] = filename
         if role == "sol":
@@ -458,6 +540,7 @@ class _Framework:
 
     def model_summary(self, role, step, payload):
         limit = self.spec.file_policy["max_context_chars"]
+        redact = self.spec.redact_model_evidence
         fields = {"neon": {"plan", "decision", "issue_category", "reason", "feedback",
                            "plan_adjustment", "alternatives"},
                   "astra": {"decision", "reason", "guidance"},
@@ -470,13 +553,13 @@ class _Framework:
             if key in {"decision", "issue_category"}:
                 result[key] = value
             elif isinstance(value, str):
-                result[key] = _cap(value, limit)
+                result[key] = _cap(redact(value), limit)
             elif key == "claim_verdicts":
                 result[key] = [{**{field: verdict[field] for field in ("claim_id", "status")},
-                                **{field: _cap(verdict[field], limit) for field in
+                                **{field: _cap(redact(verdict[field]), limit) for field in
                                    ("evidence_summary", "scope_note")}} for verdict in value]
             elif key == "alternatives":
-                result[key] = _audit_value(value, limit)
+                result[key] = _audit_value(redact(value), limit)
         return result
 
     def record_usage(self, role, usage):
@@ -564,16 +647,17 @@ class _Framework:
         lead = (
             "Review the scientific contract and provide scientific design guidance before engineering work "
             "planning in read-only mode. Assess the question, physical assumptions, units, tolerances, "
-            "controls, and modeling/verification pitfalls. Return JSON with decision APPROVE, REVISE or "
-            "NEED_HUMAN, reason, and actionable scientific guidance for Neon's work plan. "
+            "controls, and modeling/verification pitfalls. Return JSON with exact keys: decision "
+            "(APPROVE, REVISE or NEED_HUMAN), reason (non-empty string), and guidance (non-empty string "
+            "with actionable scientific guidance for Neon's work plan). "
             "Use APPROVE when the contract is sound so Neon can draft the work plan from your guidance; "
             "use REVISE if Neon must draft a plan and return it to you for explicit approval; "
             "if the locked checks themselves would require changes, use NEED_HUMAN.\n\n"
             if astra_first and self.state["plan"] is None else
             "Review the scientific contract in read-only mode. Assess the question, physical assumptions, "
-            "units, tolerances and controls. Return JSON with decision APPROVE, REVISE or NEED_HUMAN, "
-            "reason, and optional guidance. REVISE sends guidance for the work plan. "
-            "If the locked checks themselves would require changes, use NEED_HUMAN.\n\n"
+            "units, tolerances and controls. Return JSON with exact keys: decision (APPROVE, REVISE or "
+            "NEED_HUMAN), reason (non-empty string), and optional guidance (string). REVISE sends guidance "
+            "for the work plan. If the locked checks themselves would require changes, use NEED_HUMAN.\n\n"
         )
         prompt = (
             lead
@@ -855,6 +939,8 @@ def _start(spec, *, pause_after, runner, clock, revision=None):
     }
     if revision:
         state.update(revision)
+    if spec.policy_profile == "registry":
+        state["effective_agents"] = deepcopy(spec.effective_agents)
     with files.lock():
         files.record(state, "created", {"contract_version": state["contract_version"],
                                          "parent_run_id": state["parent_run_id"]})
@@ -1000,7 +1086,7 @@ def _seal_interrupted(engine, pending, decision):
     artifacts = spec.path(files.directory / relative, "directory", missing_ok=True)
     if artifacts.is_dir():
         engine.state["audit_index"].update({f"{relative}/{name}": entry
-                                            for name, entry in stream_manifest(artifacts).items()})
+                                            for name, entry in engine.verifier_artifacts(artifacts).items()})
         evidence["artifacts_dir"] = str(artifacts)
     engine.state["verification_retries"][step] = f"{step}_retry_{decision['decision_id']}"
 
@@ -1055,6 +1141,9 @@ def resume(run_dir, *, pause_after=None, runner=None, clock=monotonic, human_not
                                readonly_manifest=state.get("readonly_manifest"))
         except (OSError, ValueError, RecursionError) as exc:
             return _stop_integrity(files, state, exc)
+        if spec.policy_profile == "registry":
+            # Reject contaminated historical checkpoints without rewriting them.
+            _guard_artifact_paths(_checkpoint_artifact_paths(state), spec.contains_registered_secret)
         engine = _Framework(spec, files, state, pause_after, runner or run_process, clock)
         legacy = "audit_index" not in state
         try:
@@ -1063,7 +1152,7 @@ def resume(run_dir, *, pause_after=None, runner=None, clock=monotonic, human_not
             state.setdefault("verification_retries", {})
             engine.guard(check_project=not sol_pending, interrupted=bool(pending))
         except (OSError, IntegrityError) as exc:
-            return _stop_integrity(files, state, exc)
+            return _stop_integrity(files, state, spec.redact_model_evidence(str(exc)))
         if pending and not resolve_pending and not (human_note or human_reason or limits):
             return engine.drive()
         needs_guidance = (state["current_state"] == "STOPPED_NEED_HUMAN" and not pending
@@ -1093,7 +1182,7 @@ def resume(run_dir, *, pause_after=None, runner=None, clock=monotonic, human_not
                 try:
                     _seal_interrupted(engine, pending, human)
                 except (OSError, IntegrityError) as exc:
-                    return _stop_integrity(files, state, exc)
+                    return _stop_integrity(files, state, spec.redact_model_evidence(str(exc)))
             state["human_decisions"].append(human)
         event = None
         if resolve_pending == "reverify":
@@ -1104,6 +1193,8 @@ def resume(run_dir, *, pause_after=None, runner=None, clock=monotonic, human_not
             state.update(current_state=target, pending_step=None, resume_state=None, stop_reason=None)
             event = "pending_retry"
         state["config"] = spec.to_dict()
+        if spec.policy_profile == "registry":
+            state["effective_agents"] = deepcopy(spec.effective_agents)
         if legacy:
             engine.save("checkpoint_upgraded")
         if before != after:
@@ -1194,6 +1285,10 @@ def revise(run_dir, config, *, reason, human_note=None, pause_after=None, runner
         for key in ("goal", "constraints", "verifiers", "scientific_claims", "verification_dir", "agents"):
             if old["config"][key] != new[key]:
                 diff[key] = {"before": old["config"][key], "after": new[key]}
+        old_policy = old.get("effective_agents")
+        new_policy = spec.effective_agents if spec.policy_profile == "registry" else None
+        if old_policy != new_policy:
+            diff["effective_agents"] = {"before": old_policy, "after": new_policy}
         before = {name: entry if isinstance(entry, str) else entry["sha256"]
                   for name, entry in old["verification_manifest"].items()}
         after = digests(spec.verification_manifest)
@@ -1236,11 +1331,27 @@ BUDGET_COUNTERS = {
 }
 
 
+def _status_view(state, value):
+    agents = state["config"].get("agents", {})
+    if agents.get("policy_profile") != "registry":
+        return value
+    try:
+        path = checked_authorized_path(Path(agents["registry_path"]), "file", allow_external=True)
+        registry = ModelRegistry.load(path)
+    except (OSError, ValueError, RecursionError):
+        if value is state:
+            raise IntegrityError("cannot verify artifact paths without the run's registry") from None
+        return value
+    if value is state:
+        _guard_artifact_paths(_checkpoint_artifact_paths(state), registry.contains_secret)
+    return registry.redact_secrets(value, redact_keys=False)
+
+
 def status(run_dir, *, full=False):
     reject_nested()
     _, state = _open_run(run_dir, include_state=True)
     if full:
-        return state
+        return _status_view(state, state)
     current, pending = state["current_state"], state["pending_step"]
     target = current if current in ACTIVE else state["resume_state"]
     role, description = STAGE_STATUS.get(target, ("none", "The run has ended."))
@@ -1296,7 +1407,7 @@ def status(run_dir, *, full=False):
                for limit, counter in BUDGET_COUNTERS.items()}
     budgets["timeout_s"] = {"used": state.get("last_subprocess_seconds"),
                             "limit": config["limits"]["timeout_s"]}
-    return {**summary, "project_id": config["project_id"], "goal": config["goal"],
+    summary = {**summary, "project_id": config["project_id"], "goal": config["goal"],
             "contract_version": state.get("contract_version", 1), "parent_run_id": state.get("parent_run_id"),
             "active_role": role, "next_step": next_step,
             "latest_result": {"verification": _latest_verification(state),
@@ -1306,3 +1417,4 @@ def status(run_dir, *, full=False):
             "sessions": {key: state[key] for key in ("neon_conversation_id", "sol_thread_id", "astra_thread_id")},
             "logs": logs, "human_decisions": state.get("human_decisions", []),
             "budget_history": state.get("budget_history", [])}
+    return _status_view(state, summary)

@@ -37,22 +37,32 @@ raise SystemExit(5 if passed and not result.testsRun and not result.skipped else
 """
 
 
-def neon_command(path, timeout: int, prompt: str, conversation: str | None) -> list[str]:
-    argv = [str(path), "--model", NEON_MODEL, "--output-format", "json", "--mode", "plan",
+def neon_command(path, timeout: int, prompt: str, conversation: str | None, *,
+                 model=None, effort=None, mode=None) -> list[str]:
+    argv = [str(path), "--model", model or NEON_MODEL, "--output-format", "json", "--mode", mode or "plan",
             "--disable-slash-commands", "--print-timeout", f"{timeout}s"]
+    if effort is not None:
+        argv.extend(["--effort", effort])
     if conversation:
         argv.extend(["--conversation", conversation])
     return argv + ["--print", prompt]
 
 
-def sol_command(path, project, effort: str, thread: str | None) -> list[str]:
-    model = ["-m", SOL_MODEL, "-c", f"model_reasoning_effort={effort}"]
-    scope = ["-s", "workspace-write", "-C", str(project)]
+def codex_command(path, project, effort, thread, *, model, mode):
+    selection = ["-m", model]
+    if effort is not None:
+        selection.extend(["-c", f"model_reasoning_effort={effort}"])
+    scope = ["-s", mode, "-C", str(project)]
     tail = ["--skip-git-repo-check", "--json"]
     argv = [str(path), "exec"]
     if thread:
-        return argv + scope + ["resume"] + model + tail + [thread, "-"]
-    return argv + model + scope + tail + ["-"]
+        return argv + scope + ["resume"] + selection + tail + [thread, "-"]
+    return argv + selection + scope + tail + ["-"]
+
+
+def sol_command(path, project, effort: str, thread: str | None, *, model=None, mode=None) -> list[str]:
+    return codex_command(path, project, effort, thread, model=model or SOL_MODEL,
+                         mode=mode or "workspace-write")
 
 
 def unittest_command(tests, project, cache) -> list[str]:
@@ -73,7 +83,7 @@ def required_text(obj: dict, field: str) -> str:
     return value
 
 
-def parse_neon(stdout: str | dict, conversation: str | None) -> tuple[dict, dict]:
+def parse_neon(stdout: str | dict, conversation: str | None, *, executor=False) -> tuple[dict, dict]:
     envelope = stdout if isinstance(stdout, dict) else parse_agy_json(stdout)
     status = envelope.get("status")
     if not isinstance(status, str):
@@ -83,7 +93,14 @@ def parse_neon(stdout: str | dict, conversation: str | None) -> tuple[dict, dict
     reported = session_id(envelope.get("conversation_id"))
     if not reported or (conversation and reported != conversation):
         raise ValueError("missing or mismatched Neon conversation_id")
-    return envelope, parse_model_object(envelope.get("response"))
+    response = envelope.get("response")
+    if executor:
+        if isinstance(response, dict):
+            response = response["agent_message"] if "agent_message" in response else json_text(response)
+        payload = {"agent_message": response}
+        required_text(payload, "agent_message")
+        return envelope, payload
+    return envelope, parse_model_object(response)
 
 
 def parse_sol(stdout: str) -> tuple[dict, str | None]:

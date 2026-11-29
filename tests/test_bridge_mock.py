@@ -134,6 +134,25 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(malformed["parse_errors"]), 2)
         self.assertEqual(malformed["agent_message"], parsed["agent_message"])
 
+    def test_codex_jsonl_allows_web_search_duplicate_id_only(self):
+        web_search = (
+            '{"type":"item.completed","item":{"id":"item_5","type":"web_search",'
+            '"id":"exec-123","query":"https://docs.lammps.org/pair_zbl.html"}}'
+        )
+        stdout = codex_stdout()
+        parsed = parse_codex_jsonl(web_search + "\n" + stdout)
+        self.assertEqual(parsed["parse_errors"], [])
+        self.assertEqual(parsed["thread_id"], THREAD_ID)
+        self.assertEqual(parsed["completed_turns"], 1)
+
+        bad_agent_dup = (
+            '{"type":"item.completed","item":{"id":"item_1","type":"agent_message",'
+            '"id":"dup","text":"hi"}}'
+        )
+        rejected = parse_codex_jsonl(bad_agent_dup + "\n" + stdout)
+        self.assertEqual(len(rejected["parse_errors"]), 1)
+        self.assertIn("duplicate JSON key 'id'", rejected["parse_errors"][0])
+
 
 class BridgeMockTests(unittest.TestCase):
     def setUp(self):

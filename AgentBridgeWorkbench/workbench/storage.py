@@ -1,6 +1,7 @@
 """Thread-safe SQLite persistence for the workbench."""
 
 import json
+import os
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -18,8 +19,23 @@ from .models import (
     redact_model_card,
     require_text,
 )
+from .registry_sync import SharedRegistryBridge
+from .workflow_v3 import CURATED_V3_TEMPLATES, ZOTERO_V3_TEMPLATE, validate_workflow_v3
 
 _PRIVATE_BUNDLE_FIELDS = frozenset({"workdir", "extra_dirs", "executable", "api_key", "api_key_env"})
+_V3_SESSION_TABLE_VERSION = 1
+_TOOL_SETTING_ENV = {
+    "zotero_lib_dir": "ZOTERO_INTRO_LIB_DIR",
+    "zotero_mode": "AGENTBRIDGE_ZOTERO_MODE",
+}
+_ZOTERO_MODES = ("demo", "live")
+_DEFAULT_FLOW_GROUPS = {
+    "literature": "文献素材",
+    "research": "科研课题",
+    "engineering": "工程构建",
+    "custom": "自定义",
+}
+_RESERVED_FLOW_GROUP_NAMES = {"全部", "未分组"}
 
 
 class ConflictError(ValueError):
@@ -51,6 +67,68 @@ def _validate_portable_workflow(workflow):
         raise ValueError("\n".join(result["errors"]))
 
 
+def _is_v3_workflow(workflow):
+    return isinstance(workflow, dict) and workflow.get("format_version") == 3
+
+
+def _legacy_flow_category(template):
+    category = template.get("category") or template["workflow"].get("category")
+    return category if isinstance(category, str) else None
+
+
+def _default_flow_group(template):
+    category = _legacy_flow_category(template)
+    if category in _DEFAULT_FLOW_GROUPS:
+        return category
+    return "literature" if template["id"] == ZOTERO_V3_TEMPLATE["id"] else "custom"
+
+
+def _group_identifier(value, field):
+    value = require_text(value, field)
+    if "\0" in value:
+        raise ValueError(f"{field} must not contain a null character")
+    return value
+
+
+def _normalize_group_ids(group_ids):
+    if not isinstance(group_ids, list):
+        raise ValueError("group_ids must be an array")
+    return list(dict.fromkeys(_group_identifier(group_id, "group_id") for group_id in group_ids))
+
+
+def _template_group_fields(template, group_ids):
+    data = dict(template)
+    if "group_ids" in data:
+        if group_ids is not None:
+            raise ValueError("Specify group_ids once")
+        group_ids = _normalize_group_ids(data.pop("group_ids"))
+    elif group_ids is not None:
+        group_ids = _normalize_group_ids(group_ids)
+    return data, group_ids
+
+
+def require_legacy_conversation_workflow(workflow):
+    if _is_v3_workflow(workflow):
+        raise ValueError("Run V3 workflows through /api/sessions.")
+    return workflow
+
+
+def _normalize_stored_template(template):
+    workflow = template.get("workflow")
+    if not _is_v3_workflow(workflow):
+        if template.get("format_version") == 3:
+            raise ValueError("A V3 template requires a V3 workflow")
+        return normalize_template(template)
+    description = template.get("description", "")
+    if not isinstance(description, str):
+        raise ValueError("description must be a string")
+    return {
+        **template, "id": require_text(template.get("id"), "id"),
+        "name": require_text(template.get("name"), "name"),
+        "format_version": 3, "description": description, "workflow": validate_workflow_v3(workflow),
+    }
+
+
 def _redact_turn(record):
     snapshot = record.get("model_cards_snapshot")
     if isinstance(snapshot, dict):
@@ -61,18 +139,20 @@ def _redact_turn(record):
 
 
 class WorkbenchStore:
-    def __init__(self, db_path):
+    def __init__(self, db_path, *, registry=None, redactor=None):
         if str(db_path) != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
+        self._registry = registry
+        self._redactor = redactor
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
             with self._lock:
+                self._conn.execute("PRAGMA busy_timeout=5000")
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.execute("PRAGMA foreign_keys=ON")
-                self._conn.execute("PRAGMA busy_timeout=5000")
                 self._initialize()
         except BaseException:
             self.close()
@@ -83,6 +163,15 @@ class WorkbenchStore:
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY
             );
+            CREATE TABLE IF NOT EXISTS tool_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_flow_bindings (
+                project_id TEXT PRIMARY KEY,
+                flow_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+                updated_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS model_cards (
                 id TEXT PRIMARY KEY,
                 record TEXT NOT NULL
@@ -91,6 +180,16 @@ class WorkbenchStore:
                 id TEXT PRIMARY KEY,
                 record TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS flow_groups (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS flow_group_members (
+                group_id TEXT NOT NULL REFERENCES flow_groups(id) ON DELETE CASCADE,
+                flow_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
+                PRIMARY KEY (group_id, flow_id)
+            );
+            CREATE INDEX IF NOT EXISTS flow_group_members_by_flow ON flow_group_members(flow_id);
             CREATE TABLE IF NOT EXISTS conversations (
                 id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -105,6 +204,75 @@ class WorkbenchStore:
                 record TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS turns_by_conversation ON turns(conversation_id);
+            CREATE TABLE IF NOT EXISTS v3_sessions (
+                session_id TEXT PRIMARY KEY,
+                schema_version INTEGER NOT NULL,
+                revision INTEGER NOT NULL,
+                flow_id TEXT NOT NULL,
+                workflow_snapshot TEXT NOT NULL,
+                status TEXT NOT NULL,
+                checkpoint_id TEXT,
+                checkpoint_json TEXT NOT NULL,
+                trace_json TEXT NOT NULL,
+                active_bindings_json TEXT NOT NULL,
+                output_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS v3_sessions_by_update ON v3_sessions(updated_at);
+            CREATE TABLE IF NOT EXISTS shared_threads (
+                thread_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                project_id TEXT,
+                workdir TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS shared_threads_by_update ON shared_threads(updated_at DESC);
+            CREATE TABLE IF NOT EXISTS shared_thread_entries (
+                entry_id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES shared_threads(thread_id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                flow_id TEXT NOT NULL,
+                flow_name TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                harness TEXT NOT NULL,
+                user_message TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                deliverables TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE (session_id, turn)
+            );
+            CREATE INDEX IF NOT EXISTS shared_thread_entries_by_recency
+                ON shared_thread_entries(thread_id, created_at DESC);
+            CREATE TABLE IF NOT EXISTS node_metrics (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                flow_id TEXT NOT NULL,
+                flow_name TEXT NOT NULL,
+                node_id TEXT NOT NULL,
+                node_label TEXT NOT NULL,
+                node_type TEXT NOT NULL,
+                role TEXT NOT NULL,
+                card_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                effort TEXT NOT NULL,
+                status TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL,
+                cached_input_tokens INTEGER NOT NULL,
+                uncached_input_tokens INTEGER NOT NULL,
+                output_tokens INTEGER NOT NULL,
+                reasoning_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                prompt_chars INTEGER NOT NULL,
+                output_chars INTEGER NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                error_message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS node_metrics_by_session ON node_metrics(session_id, created_at);
+            CREATE INDEX IF NOT EXISTS node_metrics_by_created ON node_metrics(created_at DESC);
         """)
         with self._conn:
             seeded = self._conn.execute(
@@ -120,12 +288,101 @@ class WorkbenchStore:
                         f"INSERT OR IGNORE INTO {table} (id, record) VALUES (?, ?)",
                         ((record["id"], _encode(record)) for record in records),
                     )
+            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('v3_catalog_seeded')").rowcount:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
+                    (ZOTERO_V3_TEMPLATE["id"], _encode(ZOTERO_V3_TEMPLATE)),
+                )
+            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('phase3_catalog_seeded')").rowcount:
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
+                    ((record["id"], _encode(record)) for record in CURATED_V3_TEMPLATES),
+                )
+            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('zotero_figures_catalog_seeded')").rowcount:
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
+                    (
+                        (record["id"], _encode(record))
+                        for record in CURATED_V3_TEMPLATES
+                        if record["id"] == "zotero_obsidian_figures_live"
+                    ),
+                )
+            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('flow_groups_seeded')").rowcount:
+                self._conn.executemany(
+                    "INSERT INTO flow_groups (id, name) VALUES (?, ?)", _DEFAULT_FLOW_GROUPS.items(),
+                )
+                self._conn.executemany(
+                    "INSERT INTO flow_group_members (group_id, flow_id) VALUES (?, ?)",
+                    (
+                        (_default_flow_group(record), record["id"])
+                        for record in self.list_templates(include_v3=True)
+                        if _is_v3_workflow(record.get("workflow"))
+                    ),
+                )
 
     def close(self):
         with self._lock:
             if not self._closed:
                 self._conn.close()
                 self._closed = True
+
+    def get_tool_settings(self):
+        with self._lock:
+            saved = {row["key"]: row["value"] for row in self._conn.execute("SELECT * FROM tool_settings")}
+        env_mode = os.environ.get(_TOOL_SETTING_ENV["zotero_mode"])
+        return {
+            "zotero_lib_dir": saved.get("zotero_lib_dir", os.environ.get(_TOOL_SETTING_ENV["zotero_lib_dir"], "")),
+            "zotero_mode": saved.get("zotero_mode", env_mode if env_mode in _ZOTERO_MODES else "demo"),
+        }
+
+    def update_tool_settings(self, settings):
+        if not isinstance(settings, dict) or settings.keys() - _TOOL_SETTING_ENV.keys():
+            raise ValueError("Tool settings accept zotero_lib_dir and zotero_mode")
+        if "zotero_lib_dir" in settings and (
+            not isinstance(settings["zotero_lib_dir"], str) or "\0" in settings["zotero_lib_dir"]
+        ):
+            raise ValueError("zotero_lib_dir must be a path string")
+        if "zotero_mode" in settings and settings["zotero_mode"] not in _ZOTERO_MODES:
+            raise ValueError("zotero_mode must be demo or live")
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT INTO tool_settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                settings.items(),
+            )
+            return self.get_tool_settings()
+
+    def list_project_flows(self):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute("SELECT * FROM project_flow_bindings ORDER BY project_id")]
+
+    def get_project_flow(self, project_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM project_flow_bindings WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def bind_project_flow(self, project_id, flow_id, *, update_roles=None):
+        project_id, flow_id = require_text(project_id, "project_id"), require_text(flow_id, "flow_id")
+        if "\0" in project_id or "\0" in flow_id:
+            raise ValueError("project_id and flow_id must not contain a null character")
+        with self._lock, self._conn:
+            record = self.get_template(flow_id)
+            if record is None:
+                raise KeyError(flow_id)
+            if not _is_v3_workflow(record["workflow"]):
+                raise ValueError("Project bindings require a V3 flow")
+            updated_at = _now()
+            self._conn.execute(
+                "INSERT INTO project_flow_bindings (project_id, flow_id, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(project_id) DO UPDATE SET flow_id=excluded.flow_id, updated_at=excluded.updated_at",
+                (project_id, flow_id, updated_at),
+            )
+            result = {"project_id": project_id, "flow_id": flow_id, "updated_at": updated_at}
+            if update_roles is not None:
+                result["role_overrides"] = update_roles(project_id)
+            return result
 
     def _list_records(self, table):
         with self._lock:
@@ -139,19 +396,24 @@ class WorkbenchStore:
             ).fetchone()
             return json.loads(row["record"]) if row else None
 
-    def _create_record(self, table, data, normalize):
+    def _create_record(self, table, data, normalize, *, publish=None):
         record = normalize({"id": uuid4().hex, **data})
         with self._lock, self._conn:
-            try:
-                self._conn.execute(
-                    f"INSERT INTO {table} (id, record) VALUES (?, ?)",
-                    (record["id"], _encode(record)),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ConflictError(f"ID already exists: {record['id']}") from exc
+            self._insert_record(table, record)
+            if publish is not None:
+                publish(record)
         return record
 
-    def _update_record(self, table, record_id, data, merge):
+    def _insert_record(self, table, record):
+        try:
+            self._conn.execute(
+                f"INSERT INTO {table} (id, record) VALUES (?, ?)",
+                (record["id"], _encode(record)),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError(f"ID already exists: {record['id']}") from exc
+
+    def _update_record(self, table, record_id, data, merge, *, publish=None):
         with self._lock, self._conn:
             current = self._get_record(table, record_id)
             if current is None:
@@ -161,6 +423,8 @@ class WorkbenchStore:
                 f"UPDATE {table} SET record = ? WHERE id = ?",
                 (_encode(record), record_id),
             )
+            if publish is not None:
+                publish(record, data)
             return record
 
     def _delete_record(self, table, record_id):
@@ -177,35 +441,178 @@ class WorkbenchStore:
         card = self._get_record("model_cards", card_id)
         return normalize_model_card(card) if card is not None else None
 
-    def create_model_card(self, card):
-        return self._create_record("model_cards", card, normalize_model_card)
+    def create_model_card(self, card, *, publish=None):
+        return self._create_record("model_cards", card, normalize_model_card, publish=publish)
 
-    def update_model_card(self, card_id, card):
+    def update_model_card(self, card_id, card, *, publish=None):
         return self._update_record(
             "model_cards", card_id, card,
             lambda current, changes: normalize_model_card(current, changes=changes),
+            publish=publish,
         )
 
     def delete_model_card(self, card_id):
         return self._delete_record("model_cards", card_id)
 
-    def list_templates(self):
-        return self._list_records("templates")
+    def list_templates(self, *, include_v3=False):
+        records = self._list_records("templates")
+        return records if include_v3 else [record for record in records if not _is_v3_workflow(record["workflow"])]
+
+    def snapshot_templates_and_groups(self):
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                templates = self._list_records("templates")
+                groups = self.flow_group_map()
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+            return templates, groups
 
     def get_template(self, template_id):
         return self._get_record("templates", template_id)
 
-    def create_template(self, template):
-        return self._create_record("templates", template, normalize_template)
+    def create_template(self, template, *, group_ids=None):
+        data, group_ids = _template_group_fields(template, group_ids)
+        record = _normalize_stored_template({"id": uuid4().hex, **data})
+        with self._lock, self._conn:
+            self._insert_record("templates", record)
+            self._sync_template_groups(record, group_ids)
+        return record
 
-    def update_template(self, template_id, template):
-        return self._update_record(
-            "templates", template_id, template,
-            lambda current, changes: normalize_template({**current, **changes}),
-        )
+    def update_template(self, template_id, template, *, group_ids=None):
+        data, group_ids = _template_group_fields(template, group_ids)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.get_template(template_id)
+            if current is None:
+                raise KeyError(template_id)
+            record = _normalize_stored_template({**current, **data, "id": template_id})
+            self._conn.execute(
+                "UPDATE templates SET record = ? WHERE id = ?", (_encode(record), template_id),
+            )
+            self._sync_template_groups(record, group_ids, was_v3=_is_v3_workflow(current["workflow"]))
+        return record
 
     def delete_template(self, template_id):
         return self._delete_record("templates", template_id)
+
+    def _sync_template_groups(self, record, group_ids, *, was_v3=False):
+        flow_id = record["id"]
+        if not _is_v3_workflow(record["workflow"]):
+            if group_ids:
+                raise ValueError("Flow groups require a V3 flow")
+            if was_v3:
+                self._replace_flow_groups(flow_id, [])
+        elif group_ids is not None:
+            self._replace_flow_groups(flow_id, group_ids)
+        elif not was_v3:
+            category = _legacy_flow_category(record)
+            group_id = category if category and self.get_flow_group(category) else _default_flow_group(record)
+            self._conn.execute(
+                "INSERT INTO flow_group_members (group_id, flow_id) "
+                "SELECT id, ? FROM flow_groups WHERE id = ?",
+                (flow_id, group_id),
+            )
+
+    def list_flow_groups(self):
+        with self._lock:
+            return [dict(row) for row in self._conn.execute("SELECT id, name FROM flow_groups ORDER BY rowid")]
+
+    def get_flow_group(self, group_id):
+        with self._lock:
+            row = self._conn.execute("SELECT id, name FROM flow_groups WHERE id = ?", (group_id,)).fetchone()
+            return dict(row) if row else None
+
+    def flow_group_map(self):
+        with self._lock:
+            memberships = {}
+            for row in self._conn.execute(
+                "SELECT flow_id, group_id FROM flow_group_members JOIN flow_groups ON id = group_id "
+                "ORDER BY flow_groups.rowid"
+            ):
+                memberships.setdefault(row["flow_id"], []).append(row["group_id"])
+            return memberships
+
+    def create_flow_group(self, name):
+        name = require_text(name, "name")
+        if name in _RESERVED_FLOW_GROUP_NAMES:
+            raise ValueError(f"Reserved flow group name: {name}")
+        if "\0" in name:
+            raise ValueError("Group name must not contain a null character")
+        group_id = uuid4().hex
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "INSERT INTO flow_groups (id, name) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
+                (group_id, name),
+            )
+            if not result.rowcount:
+                raise ConflictError(f"Flow group already exists: {name}")
+        return {"id": group_id, "name": name}
+
+    def delete_flow_group(self, group_id):
+        return self._delete_record("flow_groups", _group_identifier(group_id, "group_id"))
+
+    def _require_groupable_flow(self, flow_id):
+        record = self.get_template(flow_id)
+        if record is None:
+            raise KeyError(flow_id)
+        if not _is_v3_workflow(record["workflow"]):
+            raise ValueError("Flow groups require a V3 flow")
+
+    def _require_flow_group(self, group_id):
+        if self.get_flow_group(group_id) is None:
+            raise KeyError(group_id)
+
+    def _flow_group_ids(self, flow_id):
+        return [row["group_id"] for row in self._conn.execute(
+            "SELECT group_id FROM flow_group_members JOIN flow_groups ON id = group_id "
+            "WHERE flow_id = ? ORDER BY flow_groups.rowid", (flow_id,),
+        )]
+
+    def add_flow_to_group(self, group_id, flow_id):
+        group_id = _group_identifier(group_id, "group_id")
+        flow_id = _group_identifier(flow_id, "flow_id")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._require_flow_group(group_id)
+            self._require_groupable_flow(flow_id)
+            self._conn.execute(
+                "INSERT INTO flow_group_members (group_id, flow_id) VALUES (?, ?) "
+                "ON CONFLICT(group_id, flow_id) DO NOTHING", (group_id, flow_id),
+            )
+            return self._flow_group_ids(flow_id)
+
+    def remove_flow_from_group(self, group_id, flow_id):
+        group_id = _group_identifier(group_id, "group_id")
+        flow_id = _group_identifier(flow_id, "flow_id")
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._require_flow_group(group_id)
+            self._require_groupable_flow(flow_id)
+            self._conn.execute(
+                "DELETE FROM flow_group_members WHERE group_id = ? AND flow_id = ?", (group_id, flow_id),
+            )
+            return self._flow_group_ids(flow_id)
+
+    def _replace_flow_groups(self, flow_id, group_ids):
+        for group_id in group_ids:
+            self._require_flow_group(group_id)
+        self._conn.execute("DELETE FROM flow_group_members WHERE flow_id = ?", (flow_id,))
+        self._conn.executemany(
+            "INSERT INTO flow_group_members (group_id, flow_id) VALUES (?, ?)",
+            ((group_id, flow_id) for group_id in group_ids),
+        )
+
+    def set_flow_groups(self, flow_id, group_ids):
+        flow_id = _group_identifier(flow_id, "flow_id")
+        group_ids = _normalize_group_ids(group_ids)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._require_groupable_flow(flow_id)
+            self._replace_flow_groups(flow_id, group_ids)
+            return self._flow_group_ids(flow_id)
 
     def export_workflow(self, data):
         workflow = data.get("workflow")
@@ -324,11 +731,12 @@ class WorkbenchStore:
                     )
                     template = next(record for record in defaults if record["id"] == "direct_sol")
                 workflow = template["workflow"]
+            workflow = normalize_workflow(require_legacy_conversation_workflow(workflow))
             conversation_id = uuid4().hex
             now = _now()
             self._conn.execute(
                 "INSERT INTO conversations VALUES (?, ?, ?, 1, ?, ?)",
-                (conversation_id, title.strip(), _encode(normalize_workflow(workflow)), now, now),
+                (conversation_id, title.strip(), _encode(workflow), now, now),
             )
             return self.get_conversation(conversation_id)
 
@@ -353,7 +761,7 @@ class WorkbenchStore:
             workflow = current["workflow"]
             next_version = current["workflow_version"]
             if "workflow" in changes:
-                workflow = normalize_workflow(changes["workflow"])
+                workflow = normalize_workflow(require_legacy_conversation_workflow(changes["workflow"]))
                 next_version += 1
             self._conn.execute(
                 "UPDATE conversations SET title = ?, workflow = ?, workflow_version = ?, "
@@ -432,3 +840,240 @@ class WorkbenchStore:
             if conversation is None:
                 raise KeyError(conversation_id)
             return conversation, {card["id"]: card for card in self.list_model_cards()}
+
+    def set_redactor(self, *, registry=None, redactor=None):
+        with self._lock:
+            if registry is not None:
+                self._registry = registry
+            if redactor is not None:
+                self._redactor = redactor
+
+    def _redact_thread_data(self, value):
+        if self._redactor is not None:
+            return self._redactor(value)
+        registry = self._registry if self._registry is not None else SharedRegistryBridge()
+        return registry.redact_secrets(
+            value, redact_keys=False, extra_cards=self.list_model_cards(),
+        )
+
+    def create_thread(self, title="New thread", *, project_id=None, workdir=None):
+        title = require_text(title, "title")
+        project_id = require_text(project_id, "project_id") if project_id is not None else None
+        workdir = require_text(workdir, "workdir") if workdir is not None else None
+        title, project_id, workdir = self._redact_thread_data([title, project_id, workdir])
+        thread_id, now = uuid4().hex, _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO shared_threads (thread_id, title, project_id, workdir, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (thread_id, title, project_id, workdir, now, now),
+            )
+            return self.get_thread(thread_id)
+
+    def list_threads(self):
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM shared_threads ORDER BY updated_at DESC, rowid DESC")
+            return [dict(row) for row in rows]
+
+    def get_thread(self, thread_id, *, include_entries=True, limit=None):
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError("limit must be a non-negative integer")
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM shared_threads WHERE thread_id = ?", (thread_id,)).fetchone()
+            if row is None:
+                return None
+            thread = dict(row)
+            if include_entries:
+                rows = self._conn.execute(
+                    "SELECT * FROM shared_thread_entries WHERE thread_id = ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (thread_id, -1 if limit is None else limit),
+                )
+                thread["entries"] = [{**entry, "deliverables": json.loads(entry["deliverables"])} for entry in rows]
+            return thread
+
+    def rename_thread(self, thread_id, title):
+        title = self._redact_thread_data(require_text(title, "title"))
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "UPDATE shared_threads SET title = ?, updated_at = ? WHERE thread_id = ?",
+                (title, _now(), thread_id),
+            )
+            if not result.rowcount:
+                raise KeyError(thread_id)
+            return self.get_thread(thread_id, include_entries=False)
+
+    def clear_thread_entries(self, thread_id):
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "UPDATE shared_threads SET updated_at = ? WHERE thread_id = ?", (_now(), thread_id),
+            )
+            if not result.rowcount:
+                raise KeyError(thread_id)
+            return self._conn.execute("DELETE FROM shared_thread_entries WHERE thread_id = ?", (thread_id,)).rowcount
+
+    def delete_thread(self, thread_id):
+        with self._lock, self._conn:
+            result = self._conn.execute("DELETE FROM shared_threads WHERE thread_id = ?", (thread_id,))
+            if not result.rowcount:
+                raise KeyError(thread_id)
+            return True
+
+    def _append_thread_entry(self, record, entry):
+        fields = self._redact_thread_data({
+            field: entry[field] for field in ("flow_name", "harness", "user_message", "summary", "deliverables")
+        })
+        flow_id = self._redact_thread_data(record["flow_id"])
+        now = _now()
+        result = self._conn.execute(
+            "INSERT INTO shared_thread_entries (entry_id, thread_id, session_id, flow_id, flow_name, turn, "
+            "harness, user_message, summary, deliverables, created_at) "
+            "SELECT ?, thread_id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM shared_threads WHERE thread_id = ? "
+            "ON CONFLICT(session_id, turn) DO NOTHING",
+            (uuid4().hex, record["session_id"], flow_id, fields["flow_name"][:160], entry["turn"],
+             fields["harness"][:64], fields["user_message"][:320], fields["summary"][:640],
+             _encode([item[:256] for item in fields["deliverables"][:4]]), now, entry["thread_id"]),
+        )
+        if result.rowcount:
+            self._conn.execute(
+                "UPDATE shared_threads SET updated_at = ? WHERE thread_id = ?", (now, entry["thread_id"]),
+            )
+
+    @staticmethod
+    def _v3_session(row):
+        if row is None:
+            return None
+        if row["schema_version"] != _V3_SESSION_TABLE_VERSION:
+            raise ValueError("Unsupported V3 session schema version")
+        return {
+            "session_id": row["session_id"], "revision": row["revision"], "flow_id": row["flow_id"],
+            "workflow_snapshot": json.loads(row["workflow_snapshot"]), "status": row["status"],
+            "checkpoint_id": row["checkpoint_id"], "checkpoint": json.loads(row["checkpoint_json"]),
+            "trace": json.loads(row["trace_json"]), "active_bindings": json.loads(row["active_bindings_json"]),
+            "output": json.loads(row["output_json"]), "metadata": json.loads(row["metadata_json"]),
+            "updated_at": row["updated_at"],
+        }
+
+    @staticmethod
+    def _v3_session_values(record):
+        return (
+            record["flow_id"], _encode(record["workflow_snapshot"]), record["status"], record.get("checkpoint_id"),
+            _encode(record.get("checkpoint")), _encode(record.get("trace", [])),
+            _encode(record.get("active_bindings", {})), _encode(record.get("output")),
+            _encode(record["metadata"]), _now(),
+        )
+
+    def create_v3_session(self, record):
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO v3_sessions (session_id, schema_version, revision, flow_id, workflow_snapshot, "
+                "status, checkpoint_id, checkpoint_json, trace_json, active_bindings_json, output_json, "
+                "metadata_json, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (record["session_id"], _V3_SESSION_TABLE_VERSION, *self._v3_session_values(record)),
+            )
+            return self.get_v3_session(record["session_id"])
+
+    def update_v3_session(self, record, *, expected_revision, thread_entry=None):
+        """Compare and swap before a runner can execute a claimed checkpoint."""
+        with self._lock, self._conn:
+            result = self._conn.execute(
+                "UPDATE v3_sessions SET revision = revision + 1, flow_id = ?, workflow_snapshot = ?, status = ?, "
+                "checkpoint_id = ?, checkpoint_json = ?, trace_json = ?, active_bindings_json = ?, output_json = ?, "
+                "metadata_json = ?, updated_at = ? WHERE session_id = ? AND revision = ?",
+                (*self._v3_session_values(record), record["session_id"], expected_revision),
+            )
+            if result.rowcount != 1:
+                raise ConflictError("Session changed concurrently. Fetch its current checkpoint.")
+            if thread_entry is not None and record["status"] in {"completed", "partial"}:
+                self._append_thread_entry(record, thread_entry)
+            return self.get_v3_session(record["session_id"])
+
+    def get_v3_session(self, session_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM v3_sessions WHERE session_id = ?", (session_id,)).fetchone()
+            return self._v3_session(row)
+
+    def list_v3_sessions(self):
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM v3_sessions ORDER BY updated_at DESC, rowid DESC")
+            return [self._v3_session(row) for row in rows]
+
+    def record_node_metric(self, metric):
+        record = {
+            "id": str(metric.get("id") or uuid4().hex),
+            "session_id": str(metric.get("session_id") or ""),
+            "flow_id": str(metric.get("flow_id") or ""),
+            "flow_name": str(metric.get("flow_name") or ""),
+            "node_id": str(metric.get("node_id") or ""),
+            "node_label": str(metric.get("node_label") or ""),
+            "node_type": str(metric.get("node_type") or "model"),
+            "role": str(metric.get("role") or ""),
+            "card_id": str(metric.get("card_id") or ""),
+            "model_id": str(metric.get("model_id") or ""),
+            "provider": str(metric.get("provider") or ""),
+            "effort": str(metric.get("effort") or ""),
+            "status": str(metric.get("status") or "completed"),
+            "input_tokens": max(0, int(metric.get("input_tokens") or 0)),
+            "cached_input_tokens": max(0, int(metric.get("cached_input_tokens") or 0)),
+            "uncached_input_tokens": max(0, int(metric.get("uncached_input_tokens") or 0)),
+            "output_tokens": max(0, int(metric.get("output_tokens") or 0)),
+            "reasoning_tokens": max(0, int(metric.get("reasoning_tokens") or 0)),
+            "total_tokens": max(0, int(metric.get("total_tokens") or 0)),
+            "prompt_chars": max(0, int(metric.get("prompt_chars") or 0)),
+            "output_chars": max(0, int(metric.get("output_chars") or 0)),
+            "latency_ms": max(0, int(metric.get("latency_ms") or 0)),
+            "error_message": str(metric.get("error_message") or ""),
+            "created_at": str(metric.get("created_at") or _now()),
+        }
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO node_metrics (id, session_id, flow_id, flow_name, node_id, node_label, node_type, "
+                "role, card_id, model_id, provider, effort, status, input_tokens, cached_input_tokens, "
+                "uncached_input_tokens, output_tokens, reasoning_tokens, total_tokens, prompt_chars, "
+                "output_chars, latency_ms, error_message, created_at) "
+                "VALUES (:id, :session_id, :flow_id, :flow_name, :node_id, :node_label, :node_type, "
+                ":role, :card_id, :model_id, :provider, :effort, :status, :input_tokens, :cached_input_tokens, "
+                ":uncached_input_tokens, :output_tokens, :reasoning_tokens, :total_tokens, :prompt_chars, "
+                ":output_chars, :latency_ms, :error_message, :created_at) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "status = excluded.status, "
+                "input_tokens = excluded.input_tokens, "
+                "cached_input_tokens = excluded.cached_input_tokens, "
+                "uncached_input_tokens = excluded.uncached_input_tokens, "
+                "output_tokens = excluded.output_tokens, "
+                "reasoning_tokens = excluded.reasoning_tokens, "
+                "total_tokens = excluded.total_tokens, "
+                "prompt_chars = excluded.prompt_chars, "
+                "output_chars = excluded.output_chars, "
+                "latency_ms = excluded.latency_ms, "
+                "error_message = excluded.error_message",
+                record,
+            )
+        return record
+
+    def list_node_metrics(self, *, session_id=None, flow_id=None, card_id=None, limit=500):
+        if type(limit) is not int or limit < 1 or limit > 2000:
+            raise ValueError("limit must be an integer between 1 and 2000")
+        clauses = []
+        params = []
+        for col, val in (("session_id", session_id), ("flow_id", flow_id), ("card_id", card_id)):
+            if val is not None:
+                text = require_text(val, col)
+                clauses.append(f"{col} = ?")
+                params.append(text)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM node_metrics {where}ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (*params, limit),
+            )
+            return [dict(row) for row in rows]
+
+    def clear_node_metrics(self, *, session_id=None):
+        with self._lock, self._conn:
+            if session_id is not None:
+                sid = require_text(session_id, "session_id")
+                self._conn.execute("DELETE FROM node_metrics WHERE session_id = ?", (sid,))
+            else:
+                self._conn.execute("DELETE FROM node_metrics")
+        return True

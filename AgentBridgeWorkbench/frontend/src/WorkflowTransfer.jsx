@@ -5,8 +5,10 @@ import { api } from './api.js'
 function TransferDialog({ title, busy, close, submit, children }) {
   return (
     <div className="dialog-backdrop" onClick={busy ? undefined : close}>
-      <form className="dialog transfer-dialog" role="dialog" aria-modal="true" aria-label={title}
-        onClick={(event) => event.stopPropagation()} onSubmit={submit}>
+      <form className="dialog transfer-dialog" role="dialog" aria-modal="true" aria-label={title} aria-busy={busy}
+        onClick={(event) => event.stopPropagation()} onSubmit={submit} onKeyDown={(event) => {
+          if (event.key === 'Escape' && !busy) close()
+        }}>
         <h2>{title}</h2>
         {children}
       </form>
@@ -146,9 +148,10 @@ export function ImportDialog({ models, close, apply, refreshTemplates }) {
           </section>
         ) : <p className="pass-text" role="status">流程已准备好加载到画布。</p>}
       </> : <>
-        <label>选择 JSON 文件<input type="file" accept=".json,application/json" disabled={busy} onChange={loadFile} /></label>
-        <label>或粘贴流程 JSON<textarea className="tech-input" rows="7" disabled={busy} value={json} onChange={(event) => changeJson(event.target.value)} /></label>
-        {parseError && <p className="error-text" role="alert">{parseError}</p>}
+        <label>选择 JSON 文件<input autoFocus type="file" accept=".json,application/json" disabled={busy} onChange={loadFile} /></label>
+        <label>或粘贴流程 JSON<textarea className="tech-input" rows="7" aria-invalid={Boolean(parseError)}
+          aria-describedby={parseError ? 'transfer-json-error' : undefined} disabled={busy} value={json} onChange={(event) => changeJson(event.target.value)} /></label>
+        {parseError && <p id="transfer-json-error" className="error-text" role="alert">{parseError}</p>}
         {slots?.length > 0 && <fieldset className="remapping-fields">
           <legend>模型卡片映射</legend>
           {slots.map(({ model_card_id: oldId, name, model_id }) => {

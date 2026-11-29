@@ -1,6 +1,7 @@
 """DAG validation and prompt assembly shared by preview and execution."""
 
 from collections.abc import Mapping
+import json
 
 from .models import (
     DEFAULT_MODEL_CARDS,
@@ -16,6 +17,9 @@ from .models import (
     truncate_context,
     workspace_errors,
 )
+
+
+REFERENCE_SCOPE = "Use prior turns as background only. Follow the current request, workflow instructions, and gate approval."
 
 
 def _nonempty_text(value):
@@ -83,6 +87,8 @@ def _validate_node_config(node, node_id, node_type, card_ids, require_executable
             errors.append(f"Node {node_id}: {field} must be an integer >= {minimum}")
     for field, choices in (("effort_override", EFFORTS), ("sandbox_mode_override", SANDBOX_MODES)):
         value = config.get(field)
+        if field == "effort_override" and value == "":
+            continue
         if value is not None and not has_choice(value, choices):
             errors.append(f"Node {node_id}: invalid {field}")
     errors.extend(workspace_errors(config, f"Node {node_id}"))
@@ -232,12 +238,25 @@ def _history_text(turn):
     return str(turn)
 
 
-def build_node_prompt(node, workflow, upstream_outputs, conversation_history, *, max_context_chars, provider=None):
+def thread_model_nodes(flow_id, workflow):
+    targets = {
+        "multi_model_plan_execute_daily": {"plan", "challenge"},
+        "multi_model_plan_execute_fast": {"plan", "challenge"},
+        "multi_model_plan_execute": {"m0", "r1"},
+        "multi_model_plan_execute_planning": {"m0", "r1"},
+        "multi_model_plan_execute_execution": {"load_plan", "r2"},
+    }.get(flow_id, set())
+    return {node["id"] for node in workflow["nodes"] if node["type"] == "model" and node["id"] in targets}
+
+
+def build_node_prompt(
+    node, workflow, upstream_outputs, conversation_history, *, max_context_chars, provider=None,
+    thread_context=None, continuation_context=None, human_feedback=None, retry_note=None, fits=None,
+):
     """Build a node prompt from its current inputs and the selected conversation turns."""
     config = node_config(node)
+    system = f"[System prompt]\n{config['system_prompt']}" if config.get("system_prompt") else ""
     sections = []
-    if config.get("system_prompt"):
-        sections.append(f"[System prompt]\n{config['system_prompt']}")
     nodes = {item["id"]: item for item in workflow["nodes"]}
     upstream_inputs = []
     for source in ordered_upstream_ids(node, workflow):
@@ -253,10 +272,60 @@ def build_node_prompt(node, workflow, upstream_outputs, conversation_history, *,
     if history:
         sections.append("[Current conversation history]\n" + "\n\n".join(map(_history_text, history)))
     limit = min(max_context_chars, 14000) if provider == "agy_cli" else max_context_chars
-    prompt, truncated = truncate_context("\n\n".join(sections), limit)
+    reference = thread_context or continuation_context
+    if reference or human_feedback or retry_note or fits is not None:
+        label = "Shared thread history" if thread_context else "Same-session continuation"
+        prompt, truncated = _fit_node_prompt(system, sections, reference, label, human_feedback, retry_note, limit, fits)
+    else:
+        prompt, truncated = truncate_context("\n\n".join(filter(None, [system, *sections])), limit)
     return {
         "prompt": prompt,
         "upstream_inputs": upstream_inputs,
         "history_included": len(history),
         "truncated": truncated,
     }
+
+
+def _fit_node_prompt(system, sections, reference, label, human_feedback, retry_note, limit, fits):
+    def join(*parts):
+        return "\n\n".join(filter(None, parts))
+
+    def within_budget(prompt):
+        return len(prompt) <= limit and (fits is None or fits(prompt))
+
+    feedback = (
+        "[Human feedback]\n" + json.dumps(human_feedback, ensure_ascii=False, separators=(",", ":"))
+        if human_feedback else ""
+    )
+    retry = f"Retry instructions:\n{retry_note}" if retry_note else ""
+    tail = join(feedback, retry)
+    active = join(system, *sections)
+    reference_label = f"[{label}]\n{REFERENCE_SCOPE}\n"
+    reference_text = reference_label + "\n\n".join(reference) if reference else ""
+    prompt = join(active, reference_text, tail)
+    if within_budget(prompt):
+        return prompt, False
+
+    required = join(system, tail)
+    if not within_budget(required):
+        raise ValueError("Required instructions exceed the workflow prompt budget")
+
+    # First fit the active workflow input, then add complete history entries when there is room.
+    best = required
+    low, high = 0, limit
+    while low <= high:
+        mid = (low + high) // 2
+        shortened, _ = truncate_context(active, mid)
+        candidate = join(shortened, tail)
+        if within_budget(candidate):
+            if shortened.startswith(system):
+                best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    if reference:
+        for count in range(len(reference), 0, -1):
+            candidate = join(active, reference_label + "\n\n".join(reference[:count]), tail)
+            if within_budget(candidate):
+                return candidate, True
+    return best, True

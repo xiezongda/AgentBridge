@@ -157,7 +157,7 @@ def _glob(name, patterns):
     return False
 
 
-def walk_entries(root, *, skip=(), ignore=(), protected=()):
+def walk_entries(root, *, skip=(), ignore=(), protected=(), validate_name=None):
     """Yield safe files and ignored directory boundaries, using slash-separated names."""
     if safe_kind(root) != "directory":
         raise IntegrityError(f"expected a directory: {root}")
@@ -167,6 +167,8 @@ def walk_entries(root, *, skip=(), ignore=(), protected=()):
         directory, parent_ignored = pending.pop()
         for entry in directory.iterdir():
             name = entry.relative_to(root).as_posix()
+            if validate_name is not None and name not in skip:
+                validate_name(name)
             kind = safe_kind(entry)
             if kind is None:
                 raise IntegrityError(f"path disappeared during scan: {entry}")
@@ -183,11 +185,11 @@ def walk_entries(root, *, skip=(), ignore=(), protected=()):
                 yield name, entry, ignored
 
 
-def stream_manifest(directory, *, previous=None, skip=()):
+def stream_manifest(directory, *, previous=None, skip=(), validate_name=None):
     """Index files by metadata and digest, reusing sealed metadata matches."""
     previous = previous or {}
     entries = {}
-    for name, path, _ in walk_entries(directory, skip=skip):
+    for name, path, _ in walk_entries(directory, skip=skip, validate_name=validate_name):
         entries[name] = stream_entry(path, previous.get(name))
     return entries
 

@@ -1,0 +1,1449 @@
+"""Declarative v3 workflow validation, capability compilation and execution."""
+
+from collections import deque
+from collections.abc import Mapping
+from copy import deepcopy
+from datetime import UTC, datetime
+from hashlib import sha256
+from inspect import Parameter, signature
+import json
+import re
+from threading import Lock
+import time
+from uuid import uuid4
+
+from .adapters import AdapterRegistry, agy_prompt_fits
+from .graph import REFERENCE_SCOPE, build_node_prompt, thread_model_nodes, validate_workflow
+from .models import (
+    DEFAULT_SCHEDULE, SCHEDULE_MINIMUMS, WORKSPACE_DEFAULTS, is_integer_at_least, model_timeout_s,
+    normalize_workflow,
+)
+from .telemetry import normalize_usage, sanitize_error_text
+from .tool_plugins import is_safe_run_id, validate_zotero_apply
+
+
+CAPABILITY_PRESETS = {
+    "read_only": {
+        "agy_cli": {"agy_mode": "plan", "enable_plugins_and_skills": False},
+        "codex_cli": {"sandbox_mode": "read-only", "codex_trust": False},
+        "tool_policy": {"local_access": False, "workspace_write": False},
+    },
+    "workspace_edit": {
+        "agy_cli": {"agy_mode": "accept-edits", "enable_plugins_and_skills": False},
+        "codex_cli": {"sandbox_mode": "workspace-write", "codex_trust": False},
+        "tool_policy": {"local_access": False, "workspace_write": True},
+    },
+    "local_tool_access": {
+        "agy_cli": {"agy_mode": "plan", "enable_plugins_and_skills": False},
+        "codex_cli": {"sandbox_mode": "read-only", "codex_trust": False},
+        "tool_policy": {"local_access": True, "workspace_write": False},
+    },
+}
+
+NODE_TYPES = frozenset({"user_input", "context", "model", "tool", "human_gate", "router", "final_output"})
+DECISIONS = ("approve", "reject", "revise")
+_MISSING = object()
+_ROLE_ID = re.compile(r"[a-z][a-z0-9_]*")
+_PERMISSION_FIELDS = {
+    "agy_mode": ("agy_cli", "agy_mode"),
+    "enable_plugins_and_skills": ("agy_cli", "enable_plugins_and_skills"),
+    "sandbox_mode": ("codex_cli", "sandbox_mode"),
+    "sandbox_mode_override": ("codex_cli", "sandbox_mode"),
+    "codex_trust": ("codex_cli", "codex_trust"),
+    "local_access": ("tool_policy", "local_access"),
+    "workspace_write": ("tool_policy", "workspace_write"),
+}
+_LOCKED_WORKSPACE_FIELDS = {
+    key: value for key, value in WORKSPACE_DEFAULTS.items()
+    if key not in {*_PERMISSION_FIELDS, "workdir"}
+}
+_CONFIG_FIELDS = frozenset({
+    "role", "card_id", "model_card_id", "effort_override", "system_prompt", "include_history",
+    "history_turns", "input_order", "timeout_s_override", "max_retries_override", "reuse_agy_session",
+    "project_id", "profile", "tool_name",
+    "payload", "requires_gates", "prompt", "prompt_summary", "field", "field_type", "routes",
+    "default", "requires_verifier", "inputs", "text", "data", "capability_preset", "expert_overrides", "workspace",
+    "workdir", *_PERMISSION_FIELDS, *_LOCKED_WORKSPACE_FIELDS,
+})
+_UNSUPPORTED_OVERRIDE_FIELDS = frozenset({
+    "capabilities", "capability_overrides", "permissions", "permission_overrides", "workspace_overrides",
+    "allow_shell", "allow_write", "allow_mutation", "full_access", "shell", "mutation",
+})
+
+
+def _text(value, field):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a nonempty string")
+    return value.strip()
+
+
+def _json_data(value):
+    try:
+        return json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError("Expected serializable JSON data") from exc
+
+
+def _prompt_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def compile_capability_preset(name, expert_overrides=None):
+    """Allow preset values and explicit reductions of their permissions."""
+    if not isinstance(name, str) or name not in CAPABILITY_PRESETS:
+        raise ValueError(f"Unknown capability preset: {name!r}")
+    settings = deepcopy(CAPABILITY_PRESETS[name])
+    if expert_overrides is None:
+        return settings
+    if not isinstance(expert_overrides, dict):
+        raise ValueError("expert_overrides must be an object")
+    for group, values in expert_overrides.items():
+        if group in _PERMISSION_FIELDS:
+            provider, key = _PERMISSION_FIELDS[group]
+            values = {key: values}
+        elif group in settings and isinstance(values, dict):
+            provider = group
+        else:
+            raise ValueError(f"Override {group} is unavailable under the {name} preset")
+        for key, value in values.items():
+            baseline = CAPABILITY_PRESETS["read_only"][provider].get(key, _MISSING)
+            current = settings[provider].get(key, _MISSING)
+            if not any(type(value) is type(option) and value == option for option in (baseline, current)):
+                raise ValueError(f"Override {provider}.{key} exceeds the {name} preset")
+            settings[provider][key] = value
+    return settings
+
+
+def _workspace(value, label):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be an object")
+    for key, setting in value.items():
+        if key == "workdir":
+            if setting is not None:
+                _text(setting, f"{label}.workdir")
+        elif key not in _PERMISSION_FIELDS and (
+            key not in _LOCKED_WORKSPACE_FIELDS or setting != _LOCKED_WORKSPACE_FIELDS[key]
+        ):
+            raise ValueError(f"{label}.{key} is unavailable under v3 capability presets")
+    return value
+
+
+def _capabilities(workflow, config):
+    preset = config.get("capability_preset", workflow.get("capability_preset", "read_only"))
+    if workflow.get("capability_preset") == "read_only" and preset != "read_only":
+        raise ValueError("A node cannot widen a workflow's read_only preset")
+    settings = compile_capability_preset(preset)
+    for source in (
+        {key: workflow[key] for key in _PERMISSION_FIELDS if key in workflow},
+        {key: value for key, value in _workspace(workflow.get("workspace"), "Workflow workspace").items() if key in _PERMISSION_FIELDS},
+        workflow.get("expert_overrides"),
+        {key: config[key] for key in _PERMISSION_FIELDS if key in config},
+        {key: value for key, value in _workspace(config.get("workspace"), "Node workspace").items() if key in _PERMISSION_FIELDS},
+        config.get("expert_overrides"),
+    ):
+        narrowed = compile_capability_preset(preset, source)
+        # Layers can narrow permissions. A later layer cannot undo an earlier reduction.
+        for group, values in settings.items():
+            for key in values:
+                if narrowed[group][key] == CAPABILITY_PRESETS["read_only"][group][key]:
+                    values[key] = narrowed[group][key]
+    return settings
+
+
+def _graph(workflow):
+    nodes = {node["id"]: node for node in workflow["nodes"]}
+    incoming = {node_id: [] for node_id in nodes}
+    outgoing = {node_id: [] for node_id in nodes}
+    for edge in workflow["edges"]:
+        source, target = edge["source"], edge["target"]
+        incoming[target].append(source)
+        outgoing[source].append(target)
+    degree = {node_id: len(sources) for node_id, sources in incoming.items()}
+    ready = deque(node_id for node_id in nodes if degree[node_id] == 0)
+    order = []
+    while ready:
+        node_id = ready.popleft()
+        order.append(node_id)
+        for target in outgoing[node_id]:
+            degree[target] -= 1
+            if degree[target] == 0:
+                ready.append(target)
+    if len(order) != len(nodes):
+        raise ValueError("Workflow contains a cycle")
+    return nodes, incoming, outgoing, order
+
+
+def _validate_node(node, workflow):
+    if not isinstance(node, dict):
+        raise ValueError("Each node must be an object")
+    node_id = _text(node.get("id"), "Node id")
+    if node_id != node["id"]:
+        raise ValueError("Node id must not have surrounding whitespace")
+    kind = node.get("type")
+    if not isinstance(kind, str) or kind not in NODE_TYPES:
+        raise ValueError(f"Node {node_id}: unknown node type")
+    raw_config = node.get("config", {})
+    if not isinstance(raw_config, dict):
+        raise ValueError(f"Node {node_id}: config must be an object")
+    if extra := (node.keys() | raw_config.keys()) & _UNSUPPORTED_OVERRIDE_FIELDS:
+        raise ValueError(f"Node {node_id}: unsupported permission settings {', '.join(sorted(extra))}")
+    inline_config = {key: node[key] for key in _CONFIG_FIELDS if key in node}
+    for key in {*_PERMISSION_FIELDS, *_LOCKED_WORKSPACE_FIELDS, "capability_preset", "workspace", "expert_overrides"}:
+        if key in inline_config and key in raw_config and inline_config[key] != raw_config[key]:
+            raise ValueError(f"Node {node_id}: conflicting {key} settings")
+    config = {**inline_config, **raw_config}
+    node["config"] = config
+    if "label" in node and not isinstance(node["label"], str):
+        raise ValueError(f"Node {node_id}: label must be a string")
+    _workspace({key: config[key] for key in {"workdir", *_LOCKED_WORKSPACE_FIELDS} if key in config}, f"Node {node_id}")
+    _capabilities(workflow, config)
+    if kind == "model":
+        if "card_id" not in config and config.get("model_card_id"):
+            config["card_id"] = config["model_card_id"]
+        if config.get("effort_override") in (None, ""):
+            config.pop("effort_override", None)
+        for key in ("card_id", "effort_override", "project_id", "profile"):
+            if key in config:
+                _text(config[key], f"Model {node_id} {key}")
+        role = config.get("role")
+        if role in (None, ""):
+            if not config.get("card_id"):
+                raise ValueError(f"Model {node_id}: a role or card_id is required")
+            config.pop("role", None)
+        elif not isinstance(role, str) or not _ROLE_ID.fullmatch(role):
+            raise ValueError(f"Model {node_id}: role must be a lowercase ASCII identifier")
+        if "system_prompt" not in config and "prompt" in config:
+            config["system_prompt"] = config["prompt"]
+        if not isinstance(config.get("system_prompt", ""), str):
+            raise ValueError(f"Model {node_id}: system_prompt must be a string")
+        if type(config.get("include_history", True)) is not bool:
+            raise ValueError(f"Model {node_id}: include_history must be a boolean")
+        for key, minimum in (("timeout_s_override", 1), ("history_turns", 0)):
+            if key in config and (type(config[key]) is not int or config[key] < minimum):
+                raise ValueError(f"Model {node_id}: {key} must be an integer >= {minimum}")
+        retries = config.get("max_retries_override")
+        if retries is not None and not is_integer_at_least(retries, 0):
+            raise ValueError(f"Model {node_id}: max_retries_override must be an integer >= 0")
+        order = config.get("input_order", [])
+        if not isinstance(order, list) or not all(isinstance(item, str) for item in order):
+            raise ValueError(f"Model {node_id}: input_order must be an array of node IDs")
+    elif kind == "tool":
+        _text(config.get("tool_name"), f"Tool {node_id} tool_name")
+        if not isinstance(config.get("payload", {}), dict):
+            raise ValueError(f"Tool {node_id}: payload must be an object")
+    elif kind == "human_gate":
+        config["prompt"] = _text(config.get("prompt", config.get("prompt_summary", node.get("label"))), f"Gate {node_id} prompt")
+    elif kind == "router":
+        field = _text(config.get("field"), f"Router {node_id} field")
+        if any(not part for part in field.split(".")):
+            raise ValueError(f"Router {node_id}: invalid field path")
+        if config.get("field_type") not in (None, "boolean", "number", "string", "null"):
+            raise ValueError(f"Router {node_id}: unknown field_type")
+        if not isinstance(config.get("routes"), dict) or not config["routes"]:
+            raise ValueError(f"Router {node_id}: routes must be a nonempty object")
+
+
+def validate_workflow_v3(workflow):
+    """Return a validated copy with canonical node configuration and gate references."""
+    if not isinstance(workflow, dict) or type(workflow.get("format_version")) is not int or workflow["format_version"] != 3:
+        raise ValueError("Workflow must be an object with format_version 3")
+    workflow = _json_data(workflow)
+    workflow.setdefault("name", "Untitled workflow")
+    _text(workflow["name"], "Workflow name")
+    for key in ("flow_id", "project_id", "profile"):
+        if key in workflow:
+            _text(workflow[key], f"Workflow {key}")
+    if extra := workflow.keys() & _UNSUPPORTED_OVERRIDE_FIELDS:
+        raise ValueError(f"Unsupported workflow permission settings: {', '.join(sorted(extra))}")
+    schedule = workflow.get("schedule", {})
+    if not isinstance(schedule, dict):
+        raise ValueError("Workflow schedule must be an object")
+    for field in (
+        "max_context_chars", "default_node_timeout_s", "turn_timeout_s", "max_calls_per_turn", "default_max_retries",
+    ):
+        minimum = SCHEDULE_MINIMUMS[field]
+        if field in schedule and not is_integer_at_least(schedule[field], minimum):
+            raise ValueError(f"schedule.{field} must be an integer >= {minimum}")
+    _workspace({key: workflow[key] for key in {"workdir", *_LOCKED_WORKSPACE_FIELDS} if key in workflow}, "Workflow")
+    _capabilities(workflow, {})
+    if not isinstance(workflow.get("nodes"), list) or not workflow["nodes"]:
+        raise ValueError("Workflow nodes must be a nonempty array")
+    if not isinstance(workflow.get("edges"), list):
+        raise ValueError("Workflow edges must be an array")
+    for node in workflow["nodes"]:
+        _validate_node(node, workflow)
+    node_ids = {node["id"] for node in workflow["nodes"]}
+    if len(node_ids) != len(workflow["nodes"]):
+        raise ValueError("Duplicate node ids")
+    connections, edge_ids = set(), set()
+    for edge in workflow["edges"]:
+        if not isinstance(edge, dict):
+            raise ValueError("Each edge must be an object")
+        source, target = edge.get("source"), edge.get("target")
+        if not all(isinstance(node_id, str) and node_id in node_ids for node_id in (source, target)):
+            raise ValueError("Edge references an unknown node")
+        if (source, target) in connections:
+            raise ValueError(f"Duplicate edge: {source} -> {target}")
+        connections.add((source, target))
+        if "id" in edge:
+            edge_id = _text(edge["id"], "Edge id")
+            if edge_id in edge_ids:
+                raise ValueError(f"Duplicate edge id: {edge_id}")
+            edge_ids.add(edge_id)
+    nodes, incoming, outgoing, order = _graph(workflow)
+    ancestors = {}
+    for node_id in order:
+        node = nodes[node_id]
+        kind, config = node["type"], node["config"]
+        sources = incoming[node_id]
+        ancestors[node_id] = set(sources).union(*(ancestors[source] for source in sources))
+        if kind == "user_input" and sources:
+            raise ValueError(f"User input {node_id} must be a root")
+        if kind == "final_output" and outgoing[node_id]:
+            raise ValueError(f"Final output {node_id} must be a leaf")
+        if kind == "router":
+            targets = list(config["routes"].values())
+            if "default" in config:
+                targets.append(config["default"])
+            for target in targets:
+                if _text(target, f"Router {node_id} target") != target or target not in outgoing[node_id]:
+                    raise ValueError(f"Router {node_id}: missing edge to {target}")
+            if "requires_verifier" in config:
+                verifier = _text(config["requires_verifier"], f"Router {node_id} verifier")
+                if (verifier not in ancestors[node_id] or nodes[verifier]["type"] != "tool"
+                        or nodes[verifier]["config"]["tool_name"] != "run_verifier"):
+                    raise ValueError(f"Router {node_id}: requires_verifier must name an ancestor verification tool")
+        inputs = config.get("inputs", {})
+        if not isinstance(inputs, dict) or any(
+            not name.strip() or not isinstance(source, str) or source not in ancestors[node_id]
+            for name, source in inputs.items()
+        ):
+            raise ValueError(f"Node {node_id}: named inputs must reference ancestors")
+        gates = config.get("requires_gates", [])
+        if not isinstance(gates, list) or any(
+            not isinstance(gate, str) or gate not in ancestors[node_id]
+            or nodes[gate]["type"] != "human_gate" for gate in gates
+        ):
+            raise ValueError(f"Node {node_id}: requires_gates must name ancestor human gates")
+        if kind == "tool" and not gates and _capabilities(workflow, config)["tool_policy"]["workspace_write"]:
+            raise ValueError(f"Tool {node_id}: workspace write requires an ancestor human gate")
+    if not any(node["type"] == "final_output" for node in nodes.values()):
+        raise ValueError("Workflow must contain a final_output node")
+    return workflow
+
+
+def compile_intent_to_v3(intent):
+    """Compile ordered intent steps into a DAG with an input and a final output."""
+    if not isinstance(intent, dict):
+        raise ValueError("Intent must be an object")
+    name = _text(intent.get("name"), "Intent name")
+    goal = _text(intent.get("goal"), "Intent goal")
+    steps = intent.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("Intent steps must be a nonempty array")
+    nodes = [{"id": "input", "type": "user_input", "label": "Input", "config": {}}]
+    gates = []
+    for index, step in enumerate(steps, 1):
+        if not isinstance(step, dict):
+            raise ValueError(f"Intent step {index} must be an object")
+        kind = step.get("kind")
+        if kind not in ("model", "tool", "human_gate", "context", "router"):
+            raise ValueError(f"Intent step {index}: unknown kind")
+        if extra := step.keys() & _UNSUPPORTED_OVERRIDE_FIELDS:
+            raise ValueError(f"Intent step {index}: unsupported permission settings {', '.join(sorted(extra))}")
+        node_id = _text(step.get("id", f"step_{index}"), f"Intent step {index} ID")
+        config = {key: step[key] for key in _CONFIG_FIELDS if key in step}
+        if kind == "model":
+            config.setdefault("system_prompt", config.get("prompt", goal))
+            if "card_id" not in config and "model_card_id" not in config:
+                config.setdefault("role", "executor")
+        elif kind == "tool" and gates:
+            config.setdefault("requires_gates", gates[:])
+        elif kind == "human_gate":
+            config.setdefault("prompt", f"Approve continuing with {name}?")
+            gates.append(node_id)
+        nodes.append({
+            "id": node_id, "type": kind, "label": step.get("label", kind.replace("_", " ").capitalize()),
+            "position": {"x": 260 * index, "y": 100}, "config": config,
+        })
+    nodes[0]["position"] = {"x": 0, "y": 100}
+    nodes.append({
+        "id": "output", "type": "final_output", "label": "Output", "config": {},
+        "position": {"x": 260 * (len(steps) + 1), "y": 100},
+    })
+    edges = []
+    for index, (source, target) in enumerate(zip(nodes, nodes[1:]), 1):
+        targets = [target["id"]]
+        if source["type"] == "router" and isinstance(source["config"].get("routes"), dict):
+            targets = list(source["config"]["routes"].values())
+            if "default" in source["config"]:
+                targets.append(source["config"]["default"])
+        for offset, target_id in enumerate(targets):
+            if not any(edge["source"] == source["id"] and edge["target"] == target_id for edge in edges):
+                edges.append({"id": f"edge_{index}_{offset}", "source": source["id"], "target": target_id})
+    return validate_workflow_v3({
+        "format_version": 3, "name": name, "goal": goal, "nodes": nodes, "edges": edges,
+        **{key: intent[key] for key in ("project_id", "profile", "capability_preset", "workspace", "expert_overrides", "schedule") if key in intent},
+    })
+
+
+def convert_v2_to_v3(workflow, *, name="Converted Flow"):
+    """Preserve the V2 graph and prompt settings while compiling a safe workspace."""
+    if not isinstance(workflow, dict) or workflow.get("format_version", 2) not in (1, 2):
+        raise ValueError("Expected a version 1 or 2 Workbench workflow")
+    validation = validate_workflow(workflow, require_executable=False)
+    if not validation["valid"]:
+        raise ValueError("\n".join(validation["errors"]))
+    legacy = normalize_workflow(workflow)
+    converted = deepcopy(legacy)
+    converted.update(format_version=3, name=_text(name, "Workflow name"))
+    workspace = converted.pop("workspace", None) or {}
+    if workspace.get("workdir"):
+        converted["workspace"] = {"workdir": workspace["workdir"]}
+    diagnostics = []
+    for key, value in workspace.items():
+        if key not in {"workdir", "sandbox_mode", "sandbox_mode_override", "agy_mode"} and value != WORKSPACE_DEFAULTS.get(key):
+            diagnostics.append(f"Workflow workspace.{key} retained in the V2 snapshot for review.")
+    for node in converted["nodes"]:
+        config = {**node["config"]}
+        for key in {*_PERMISSION_FIELDS, *_LOCKED_WORKSPACE_FIELDS}:
+            node.pop(key, None)
+            config.pop(key, None)
+        if node["type"] == "context_input":
+            node["type"] = "context"
+        elif node["type"] == "model":
+            old_config = node["config"]
+            card_id = config.pop("model_card_id")
+            if card_id:
+                config["card_id"] = card_id
+            else:
+                config["role"] = "executor"
+            effective = {**workspace, **{key: value for key, value in old_config.items() if value is not None}}
+            sandbox = (old_config.get("sandbox_mode_override") or old_config.get("sandbox_mode")
+                       or workspace.get("sandbox_mode_override") or workspace.get("sandbox_mode"))
+            codex_edits = sandbox in ("workspace-write", "danger-full-access")
+            agy_edits = effective.get("agy_mode") in ("accept-edits", "auto")
+            config["capability_preset"] = "workspace_edit" if codex_edits or agy_edits else "read_only"
+            if codex_edits != agy_edits:
+                config["expert_overrides"] = (
+                    {"agy_cli": {"agy_mode": "plan"}} if codex_edits
+                    else {"codex_cli": {"sandbox_mode": "read-only"}}
+                )
+            if sandbox == "danger-full-access" or effective.get("agy_mode") == "auto":
+                diagnostics.append(f"Model {node['id']} full-access settings narrowed to workspace_edit.")
+            for key, default in _LOCKED_WORKSPACE_FIELDS.items():
+                if old_config.get(key) not in (None, default):
+                    diagnostics.append(f"Model {node['id']} {key} retained in the V2 snapshot for review.")
+            for key in ("effort_override", "timeout_s_override"):
+                if config.get(key) is None:
+                    config.pop(key, None)
+            node.pop("model_card_id", None)
+        node["config"] = config
+    converted["legacy_v2"] = _json_data(workflow)
+    if diagnostics:
+        converted["conversion_warnings"] = diagnostics
+    return validate_workflow_v3(converted)
+
+
+def _workflow_digest(workflow):
+    payload = json.dumps(workflow, sort_keys=True, ensure_ascii=True, allow_nan=False)
+    return sha256(payload.encode("ascii")).hexdigest()
+
+
+def _overrides(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("model_overrides must be an object")
+    result = {}
+    for target, binding in value.items():
+        target = _text(target, "Override node or role")
+        if isinstance(binding, str):
+            card_id, separator, effort = binding.partition(":")
+            binding = {"card_id": card_id, **({"effort": effort} if separator else {})}
+        if not isinstance(binding, dict) or set(binding) - {"card_id", "effort"}:
+            raise ValueError(f"Override {target} accepts card_id and effort")
+        result[target] = {key: _text(item, f"Override {target}.{key}") for key, item in binding.items()}
+    return result
+
+
+def _merge_overrides(saved, updates):
+    result = deepcopy(saved)
+    for key, value in _overrides(updates).items():
+        if value:
+            result.setdefault(key, {}).update(value)
+        else:
+            result.pop(key, None)
+    return result
+
+
+def _structured(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            pass
+    return value
+
+
+def _route(config, value):
+    selected = _structured(value)
+    for segment in config["field"].split("."):
+        selected = selected.get(segment, _MISSING) if isinstance(selected, dict) else _MISSING
+    field_types = {"boolean": (bool,), "number": (int, float), "string": (str,), "null": (type(None),)}
+    field_type = config.get("field_type")
+    if field_type and type(selected) not in field_types[field_type]:
+        return config.get("default")
+    if isinstance(selected, str):
+        key = selected
+    elif selected is None or type(selected) in (bool, int, float):
+        key = json.dumps(selected)
+    else:
+        return config.get("default")
+    return config["routes"].get(key, config.get("default"))
+
+
+def _demo_model(node, resolved, prompt, context):
+    data = {"offline_demo": True, "model_id": resolved["model_id"], "effort": resolved["effort"]}
+    if node["id"] == "plan_topics":
+        data["topics"] = [context["user_input"]]
+    else:
+        data["ok"] = bool(context["payload"].get("verified_count")) if isinstance(context["payload"], dict) else False
+    return data
+
+
+def _demo_tool(node, name, payload, capabilities):
+    if name == "zotero_recall":
+        return {"offline_demo": True, "candidates": [{"item_id": "demo-item", "title": "Synthetic PDF"}]}
+    if name == "zotero_extract_preview":
+        return {"offline_demo": True, "preview_id": "demo-preview", "verified_count": 1,
+                "excerpts": [{"item_id": "demo-item", "page": 1, "text": "Synthetic excerpt."}]}
+    if name == "zotero_apply":
+        return {"offline_demo": True, "applied": False, "preview_id": payload.get("preview", {}).get("preview_id")}
+    raise ValueError(f"No tool is registered under {name!r}")
+
+
+def _unregistered_tool(node, name, payload, capabilities):
+    raise ValueError(f"No tool is registered under {name!r}")
+
+
+def _approved_zotero_run_id(workflow, outputs, approved_preview):
+    if isinstance(approved_preview, dict) and "run_id" not in approved_preview:
+        approved_preview = approved_preview.get("preview", approved_preview)
+    if not isinstance(approved_preview, dict) or not is_safe_run_id(approved_preview.get("run_id")):
+        return None
+    for node in workflow["nodes"]:
+        if (node["type"] == "tool" and node["config"]["tool_name"] == "zotero_extract_preview"
+                and outputs.get(node["id"]) == approved_preview):
+            return approved_preview["run_id"]
+    return None
+
+
+def _verification_passed(receipt):
+    if not isinstance(receipt, dict):
+        return False
+    return receipt.get("passed", receipt.get("ok", receipt.get("status") == "passed")) is True
+
+
+def _node_workdir(workflow, config, state):
+    return (state["workdir"] or config.get("workdir") or (config.get("workspace") or {}).get("workdir")
+            or (workflow.get("workspace") or {}).get("workdir") or workflow.get("workdir"))
+
+
+def _build_zotero_template():
+    workflow = compile_intent_to_v3({
+        "name": "Zotero 审批演示", "goal": "Review selected literature and approve an excerpt preview.",
+        "project_id": "zotero_intro_lib", "steps": [
+            {"id": "plan_topics", "kind": "model", "role": "planner", "label": "规划检索"},
+            {"id": "zotero_recall", "kind": "tool", "tool_name": "zotero_recall", "label": "检索候选", "capability_preset": "local_tool_access"},
+            {"id": "gate_confirm_extract", "kind": "human_gate", "label": "确认候选", "prompt": "确认候选条目并生成摘录预览？"},
+            {"id": "zotero_extract_preview", "kind": "tool", "tool_name": "zotero_extract_preview", "label": "摘录预览", "capability_preset": "local_tool_access"},
+            {"id": "evidence_review", "kind": "model", "role": "reviewer", "label": "审核证据"},
+            {"id": "gate_confirm_write", "kind": "human_gate", "label": "确认预览", "prompt": "确认该预览并生成应用回执？", "inputs": {"preview": "zotero_extract_preview", "review": "evidence_review"}},
+            {"id": "zotero_apply", "kind": "tool", "tool_name": "zotero_apply", "label": "应用预览", "capability_preset": "workspace_edit"},
+        ],
+    })
+    return {
+        "id": "zotero_v3_gated", "format_version": 3, "name": workflow["name"],
+        "description": "使用模拟数据演示候选确认和预览审批。", "workflow": workflow,
+    }
+
+
+ZOTERO_V3_TEMPLATE = _build_zotero_template()
+
+
+def _curated_template(flow_id, name, category, description, steps, *, project_id=None, blocked=None):
+    sequence = [("input", "user_input", "提出任务", {}), *steps,
+                ("final_output", "final_output", "交付结果", {})]
+    nodes = [
+        {"id": node_id, "type": kind, "label": label, "config": config,
+         "position": {"x": 260 * index, "y": 100}}
+        for index, (node_id, kind, label, config) in enumerate(sequence)
+    ]
+    pairs = [(source[0], target[0]) for source, target in zip(sequence, sequence[1:])]
+    if blocked is not None:
+        router, branch_id, label = blocked
+        router_index = next(index for index, step in enumerate(sequence) if step[0] == router)
+        nodes.append({"id": branch_id, "type": "final_output", "label": label, "config": {},
+                      "position": {"x": 260 * (router_index + 1), "y": 300}})
+        pairs.append((router, branch_id))
+    edges = [{"id": f"edge_{index}", "source": source, "target": target}
+             for index, (source, target) in enumerate(pairs, 1)]
+    project = {"project_id": project_id} if project_id is not None else {}
+    workflow = validate_workflow_v3({
+        "format_version": 3, "name": name, "category": category, "goal": description,
+        "nodes": nodes, "edges": edges, **project,
+    })
+    return {"id": flow_id, "format_version": 3, "name": name, "category": category,
+            "description": description, "workflow": workflow, **project}
+
+
+CURATED_V3_TEMPLATES = (
+    _curated_template(
+        "zotero_obsidian_live", "Zotero → Obsidian 文献素材库流", "literature",
+        "规划主题、确认文献候选、核对摘录证据，经批准后应用预览。",
+        [
+            ("plan_topics", "model", "规划检索主题", {
+                "role": "planner", "capability_preset": "read_only",
+                "system_prompt": '从用户问题提取检索主题。仅输出 JSON 对象 {"topics":[{"name":"主题","keywords":["检索词"]}]}，按需增加 collections、existing_file 和 evidence_needs。',
+            }),
+            ("zotero_recall", "tool", "召回文献候选", {
+                "tool_name": "zotero_recall", "capability_preset": "local_tool_access",
+                "inputs": {"plan": "plan_topics"},
+            }),
+            ("gate_confirm_extract", "human_gate", "确认候选条目", {
+                "prompt": "检查候选条目的标题和来源，确认后生成摘录预览。",
+            }),
+            ("zotero_extract_preview", "tool", "生成摘录预览", {
+                "tool_name": "zotero_extract_preview", "capability_preset": "local_tool_access",
+                "requires_gates": ["gate_confirm_extract"],
+                "inputs": {"plan": "plan_topics", "candidates": "zotero_recall"},
+            }),
+            ("evidence_review", "model", "审核摘录证据", {
+                "role": "reviewer", "capability_preset": "read_only",
+                "system_prompt": '检查预览摘录的来源、页码及证据与主题的对应关系。输出 JSON 对象 {"ok":布尔值,"feedback":"审核意见"}。证据可核对且预览有效时将 ok 设为 true，说明需要复核的条目。',
+            }),
+            ("route_evidence", "router", "按证据审核结果分流", {
+                "field": "ok", "field_type": "boolean", "routes": {"true": "gate_confirm_write"},
+                "default": "review_blocked",
+            }),
+            ("gate_confirm_write", "human_gate", "确认写入 Obsidian", {
+                "prompt": "核对预览中的摘录、页码、目标文件与审核意见，确认后应用本次预览。",
+                "inputs": {"preview": "zotero_extract_preview", "review": "evidence_review"},
+            }),
+            ("zotero_apply", "tool", "应用已批准的预览", {
+                "tool_name": "zotero_apply", "capability_preset": "workspace_edit",
+                "requires_gates": ["gate_confirm_extract", "gate_confirm_write"],
+                "inputs": {"preview": "zotero_extract_preview"},
+            }),
+        ], project_id="zotero_intro_lib", blocked=("route_evidence", "review_blocked", "证据待复核"),
+    ),
+    _curated_template(
+        "research_project_flow", "科研课题研究与计算流", "research",
+        "审核可检验假设，锁定方案，实施计算并运行独立验证，审计结论后审批交付。",
+        [
+            ("scientific_hypothesis_review", "model", "审核科学假设", {
+                "role": "scientist", "capability_preset": "read_only",
+                "system_prompt": "说明可检验的假设、可观测量、对照组、误差来源和否决条件。区分已有观测与待验证机制。",
+            }),
+            ("plan_research_architecture", "model", "规划研究与计算", {
+                "role": "coordinator", "capability_preset": "read_only",
+                "system_prompt": "基于假设审查列出最小验证方案、输入、单位、输出、可复现条件和独立验收步骤。",
+                "inputs": {"question": "input", "hypothesis": "scientific_hypothesis_review"},
+            }),
+            ("gate_lock_hypothesis", "human_gate", "锁定假设和验收标准", {
+                "prompt": "确认假设、对照、单位、工作目录与验收标准，批准后开始实施。",
+                "inputs": {"hypothesis": "scientific_hypothesis_review", "plan": "plan_research_architecture"},
+            }),
+            ("implement_simulation", "model", "实施最小可复现计算", {
+                "role": "executor", "capability_preset": "workspace_edit", "requires_gates": ["gate_lock_hypothesis"],
+                "system_prompt": "在批准的工作范围内实施最小计算，报告输入、运行状态、输出路径和已知偏差。保持独立验收文件和只读输入完整。",
+            }),
+            ("run_independent_verifier", "tool", "运行独立验证", {
+                "tool_name": "run_verifier", "capability_preset": "local_tool_access",
+            }),
+            ("scientific_claim_audit", "model", "审计科学结论", {
+                "role": "scientist", "capability_preset": "read_only",
+                "system_prompt": '核对假设、实施结果和独立验证回执，区分模拟观测、候选机制、已验证机制。输出 JSON 对象 {"ok":布尔值,"feedback":"证据与修订意见"}。达到锁定的验收标准才把 ok 设为 true，注明演示回执的证据范围。',
+                "inputs": {"plan": "gate_lock_hypothesis", "implementation": "implement_simulation", "verification": "run_independent_verifier"},
+            }),
+            ("route_scientific_verdict", "router", "按科学审计结果分流", {
+                "field": "ok", "field_type": "boolean", "routes": {"true": "gate_confirm_release"},
+                "default": "scientific_revision_needed", "requires_verifier": "run_independent_verifier",
+            }),
+            ("gate_confirm_release", "human_gate", "确认交付", {
+                "prompt": "检查验证回执和结论的适用范围，确认后交付。",
+                "inputs": {"audit": "scientific_claim_audit", "verification": "run_independent_verifier"},
+            }),
+        ], blocked=("route_scientific_verdict", "scientific_revision_needed", "按审计意见修订"),
+    ),
+    _curated_template(
+        "engineering_build_flow", "工程与工具构建流", "engineering",
+        "审批变更范围后实施并运行测试，再交付代码审查结果。",
+        [
+            ("plan_engineering", "model", "拟定工程方案", {
+                "role": "coordinator", "capability_preset": "read_only",
+                "system_prompt": "列出交付项、工作目录、兼容性要求、变更范围和可验证的验收条件。",
+            }),
+            ("gate_confirm_scope", "human_gate", "批准变更范围", {
+                "prompt": "确认变更范围、工作目录和验收条件，批准后开始修改代码。",
+            }),
+            ("implement_code", "model", "实施代码改动", {
+                "role": "executor", "capability_preset": "workspace_edit", "requires_gates": ["gate_confirm_scope"],
+                "system_prompt": "按批准的范围实施并说明变更文件、关键行为和兼容性验证。",
+            }),
+            ("run_tests", "tool", "运行项目测试", {
+                "tool_name": "run_verifier", "capability_preset": "local_tool_access",
+            }),
+            ("review_code", "model", "审查变更和测试", {
+                "role": "reviewer", "capability_preset": "read_only",
+                "system_prompt": "检查实际变更和测试回执，报告复现步骤、失败项与是否满足验收条件。",
+                "inputs": {"scope": "gate_confirm_scope", "implementation": "implement_code", "verification": "run_tests"},
+            }),
+        ],
+    ),
+)
+
+
+class WorkflowNodeExecutionError(RuntimeError):
+    """Raised when a V3 node fails while preserving completed-node checkpoint state."""
+
+    def __init__(self, message, *, node_id, state):
+        super().__init__(message)
+        self.node_id = node_id
+        self.checkpoint = state
+        self.trace = state.get("trace", [])
+        self.active_bindings = state.get("active_bindings", {})
+
+
+class _ModelInvocationError(RuntimeError):
+    def __init__(self, message, details):
+        super().__init__(message)
+        self.details = details
+
+
+class _RoundLimits:
+    def __init__(self, schedule, state=None):
+        self.deadline = time.monotonic() + schedule.get("turn_timeout_s", DEFAULT_SCHEDULE["turn_timeout_s"])
+        self._state = state
+        max_calls = schedule.get("max_calls_per_turn")
+        if max_calls is None:
+            self.calls_remaining = None
+        else:
+            used = max(0, int((state or {}).get("calls_used", 0)))
+            self.calls_remaining = max(0, max_calls - used)
+
+    def check_calls(self):
+        if self.calls_remaining == 0:
+            raise RuntimeError("Model call budget exhausted (max_calls_per_turn).")
+
+    def reserve_call(self):
+        self.check_calls()
+        if self.calls_remaining is not None:
+            self.calls_remaining -= 1
+        if self._state is not None:
+            self._state["calls_used"] = int(self._state.get("calls_used", 0)) + 1
+
+
+class WorkflowV3Executor:
+    """Execute a declared graph and retain only serializable, redacted state."""
+
+    def __init__(self, registry, model_runner=None, tool_runner=None, *, adapter_registry=None, extra_cards=None,
+                 tool_plugins=None, on_node_event=None):
+        self.registry = registry
+        self.extra_cards = extra_cards or (lambda: ())
+        self.adapter_registry = adapter_registry if adapter_registry is not None else AdapterRegistry()
+        self.model_runner = model_runner
+        self.tool_runner = tool_runner
+        self.tool_plugins = tool_plugins
+        self.on_node_event = on_node_event
+
+    def _safe(self, value, *cards):
+        return _json_data(self.registry.redact_secrets(value, extra_cards=(*self.extra_cards(), *cards)))
+
+    def run(
+        self, workflow, user_input, *, model_overrides=None, workdir=None, history=None, project_id=None,
+        flow_id=None, thread_context=None, continuation_context=None,
+    ):
+        workflow = validate_workflow_v3(workflow)
+        state = {
+            "version": 1, "workflow_digest": _workflow_digest(workflow),
+            "user_input": self._safe(user_input), "workdir": self._safe(workdir),
+            "history": self._safe(history or []), "model_overrides": self._safe(_overrides(model_overrides)),
+            "outputs": {}, "skipped": [], "route_targets": {}, "decisions": {},
+            "trace": [], "active_bindings": {}, "agy_conversations": {}, "retry_notes": {},
+            "calls_used": 0,
+        }
+        if project_id is not None:
+            state["project_id"] = self._safe(project_id)
+        if thread_context is not None:
+            state["thread_context"] = self._safe(thread_context)
+        if continuation_context is not None:
+            state["continuation_context"] = self._safe(continuation_context)
+        if thread_context is not None or continuation_context is not None:
+            state["thread_context_nodes"] = sorted(thread_model_nodes(flow_id, workflow))
+        return self._execute(workflow, state)
+
+    def validate_checkpoint(self, workflow, checkpoint, *, allow_failed=False):
+        expected_key = "failed_node" if allow_failed else "awaiting_gate"
+        if (
+            not isinstance(checkpoint, dict) or checkpoint.get("version") != 1
+            or checkpoint.get("workflow_digest") != _workflow_digest(workflow)
+            or not checkpoint.get(expected_key)
+        ):
+            raise ValueError(
+                "Checkpoint does not match a failed workflow" if allow_failed
+                else "Checkpoint does not match a paused workflow"
+            )
+
+    def retry(self, workflow, checkpoint, *, model_overrides=None, user_input=""):
+        workflow = validate_workflow_v3(workflow)
+        self.validate_checkpoint(workflow, checkpoint, allow_failed=True)
+        state = deepcopy(checkpoint)
+        failed = state.pop("failed_node")
+        node_id = failed.get("node_id")
+        # Drop one-shot effort overrides from the failed attempt so omitting effort on retry
+        # re-resolves the node's effective effort; explicit retry overrides still apply.
+        prior_without_effort = {
+            slot: {key: value for key, value in binding.items() if key != "effort"}
+            for slot, binding in (state.get("model_overrides") or {}).items()
+            if isinstance(binding, dict) and any(key != "effort" for key in binding)
+        }
+        state["model_overrides"] = self._safe(_merge_overrides(prior_without_effort, model_overrides))
+        state.setdefault("agy_conversations", {})
+        retry_notes = state.setdefault("retry_notes", {})
+        note = user_input.strip() if isinstance(user_input, str) else user_input
+        if note and node_id:
+            retry_notes[node_id] = self._safe(note)
+        if node_id:
+            state["outputs"].pop(node_id, None)
+            if node_id in state["skipped"]:
+                state["skipped"] = [item for item in state["skipped"] if item != node_id]
+        state["trace"].append({
+            "node_id": node_id, "type": failed.get("type", "model"), "event": "retry",
+        })
+        return self._execute(workflow, state)
+
+    def resume(self, workflow, checkpoint, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None):
+        if decision not in DECISIONS:
+            raise ValueError("decision must be approve, reject, or revise")
+        workflow = validate_workflow_v3(workflow)
+        self.validate_checkpoint(workflow, checkpoint)
+        state = deepcopy(checkpoint)
+        gate = state.pop("awaiting_gate")
+        if checkpoint_id is not None and checkpoint_id != gate["checkpoint_id"]:
+            raise ValueError("Stale checkpoint_id")
+        node_id = gate["node_id"]
+        incoming = _overrides(model_overrides)
+        base_overrides = {
+            slot: (
+                {key: value for key, value in binding.items() if key != "effort"}
+                if slot in incoming and "effort" not in incoming[slot]
+                else dict(binding)
+            )
+            for slot, binding in (state.get("model_overrides") or {}).items()
+            if isinstance(binding, dict)
+        }
+        base_overrides = {slot: binding for slot, binding in base_overrides.items() if binding}
+        state["model_overrides"] = self._safe(_merge_overrides(base_overrides, incoming))
+        state["decisions"][node_id] = {"decision": decision, "user_input": self._safe(user_input)}
+        state["trace"].append({
+            "node_id": node_id, "type": "human_gate", "event": "decision", "decision": decision,
+            "checkpoint_id": gate["checkpoint_id"],
+        })
+        if decision != "approve":
+            return self._result(state, "rejected" if decision == "reject" else "revision_requested")
+        if node_id == "gate_confirm_write" and workflow != ZOTERO_V3_TEMPLATE["workflow"]:
+            run_id = _approved_zotero_run_id(workflow, state["outputs"], gate["preview"])
+            if run_id is not None:
+                state["approved_run_id"] = run_id
+        state["outputs"][node_id] = gate["preview"]
+        return self._execute(workflow, state)
+
+    @staticmethod
+    def _result(state, status, output=None):
+        gate = state.get("awaiting_gate") or {}
+        return {
+            "status": status, "output": output, "awaiting_gate": gate or None,
+            "checkpoint_id": gate.get("checkpoint_id"), "gate_id": gate.get("node_id"),
+            "prompt_summary": gate.get("prompt_summary"), "preview": gate.get("preview"),
+            "trace": state["trace"], "active_bindings": state["active_bindings"], "checkpoint": state,
+        }
+
+    def _execute(self, workflow, state):
+        round_limits = _RoundLimits(workflow.get("schedule", {}), state=state)
+        nodes, incoming, _, order = _graph(workflow)
+        finals = [node_id for node_id in order if nodes[node_id]["type"] == "final_output"]
+        active = set(finals)
+        for node_id in reversed(order):
+            if node_id in active:
+                active.update(incoming[node_id])
+        outputs, routes, trace = state["outputs"], state["route_targets"], state["trace"]
+        skipped = set(state["skipped"])
+        for node_id in order:
+            if node_id not in active or node_id in outputs or node_id in skipped:
+                continue
+            node = nodes[node_id]
+            kind, config = node["type"], node["config"]
+            sources = incoming[node_id]
+            upstream = {
+                source: outputs[source] for source in sources
+                if source in outputs and (source not in routes or routes[source] == node_id)
+            }
+            if (sources and not upstream) or any(
+                state["decisions"].get(gate, {}).get("decision") != "approve"
+                for gate in config.get("requires_gates", [])
+            ):
+                state["skipped"].append(node_id)
+                skipped_id = uuid4().hex
+                trace.append({
+                    "node_id": node_id, "type": kind, "event": "skipped",
+                    **({"metric_id": skipped_id} if kind == "model" else {}),
+                })
+                if kind == "model":
+                    self._emit_metric(
+                        workflow, node,
+                        {
+                            "role": config.get("role") or "",
+                            "card_id": config.get("card_id") or "",
+                            "model_id": "",
+                            "provider": "",
+                            "effort": config.get("effort_override") or "",
+                        },
+                        {
+                            "usage": normalize_usage(None),
+                            "prompt_chars": 0,
+                            "output_chars": 0,
+                            "started_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+                        },
+                        metric_id=skipped_id, latency_ms=0, status="skipped",
+                    )
+                continue
+            payload = next(iter(upstream.values())) if len(upstream) == 1 else upstream
+            if not sources:
+                payload = state["user_input"]
+            if config.get("inputs"):
+                payload = {key: outputs.get(source) for key, source in config["inputs"].items()}
+            if kind == "human_gate":
+                checkpoint_id = uuid4().hex
+                state["awaiting_gate"] = {
+                    "node_id": node_id, "gate_id": node_id, "checkpoint_id": checkpoint_id,
+                    "prompt_summary": self._safe(config["prompt"]), "preview": payload,
+                }
+                trace.append({"node_id": node_id, "type": kind, "event": "awaiting_human", "checkpoint_id": checkpoint_id})
+                return self._result(state, "awaiting_human")
+            try:
+                value, details = self._invoke(workflow, node, payload, upstream, state, round_limits=round_limits)
+            except Exception as exc:
+                error_text = sanitize_error_text(self._safe(str(exc) or type(exc).__name__))
+                state["failed_node"] = {
+                    "node_id": node_id,
+                    "type": kind,
+                    "label": node.get("label") or node_id,
+                    "error_message": error_text,
+                }
+                details = exc.details if isinstance(exc, _ModelInvocationError) else {}
+                trace.append(self._safe({
+                    "node_id": node_id, "type": kind, "event": "failed", "error_message": error_text, **details,
+                }))
+                raise WorkflowNodeExecutionError(error_text, node_id=node_id, state=self._safe(deepcopy(state))) from None
+            outputs[node_id] = self._safe(value)
+            trace.append(self._safe({"node_id": node_id, "type": kind, "event": "completed", **details}))
+        values = {node_id: outputs[node_id] for node_id in finals if node_id in outputs}
+        output = next(iter(values.values())) if len(values) == 1 else values or None
+        return self._result(state, "completed", output)
+
+    def _invoke(self, workflow, node, payload, upstream, state, *, round_limits):
+        node_id, kind, config = node["id"], node["type"], node["config"]
+        if kind == "user_input":
+            return state["user_input"], {}
+        if kind == "context":
+            if "text" in config:
+                return config["text"], {}
+            return {"input": payload, "context": config.get("data", {})}, {}
+        if kind == "router":
+            target = _route(config, payload)
+            if verifier := config.get("requires_verifier"):
+                receipt = state["outputs"].get(verifier)
+                if not _verification_passed(receipt):
+                    target = config.get("default")
+                    payload = {"ok": False, "audit": payload, "verification": receipt}
+            state["route_targets"][node_id] = target
+            return payload, {"target": target}
+        if kind == "final_output":
+            if "legacy_v2" in workflow:
+                return "\n\n".join(
+                    value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                    for value in upstream.values() if value is not None and value != ""
+                ), {}
+            return payload, {}
+        capabilities = _capabilities(workflow, config)
+        preset = config.get("capability_preset", workflow.get("capability_preset", "read_only"))
+        demo = workflow == ZOTERO_V3_TEMPLATE["workflow"]
+        if kind == "tool":
+            name = config["tool_name"]
+            data = payload if isinstance(payload, dict) else {"input": payload}
+            data = {**config.get("payload", {}), **data}
+            try:
+                result = self._invoke_tool(workflow, node, name, data, capabilities, state, demo=demo)
+            except Exception as exc:
+                raise RuntimeError(self._safe(str(exc) or type(exc).__name__)) from None
+            return result, {
+                "tool_name": name, "capability_preset": preset,
+            }
+
+        started = time.monotonic()
+        started_at = datetime.now(UTC).isoformat(timespec="milliseconds")
+        role, overrides = config.get("role"), state["model_overrides"]
+        override = {**overrides.get(role, {}), **overrides.get(node_id, {})}
+        run_effort = override.get("effort")
+        node_effort = config.get("effort_override")
+        options = {
+            "project_id": state.get("project_id") or config.get("project_id", workflow.get("project_id")),
+            "card_override": override.get("card_id", config.get("card_id")),
+            "effort_override": run_effort or node_effort,
+            "workbench_cards": self.extra_cards(),
+        }
+        if profile := config.get("profile", workflow.get("profile")):
+            options["profile"] = profile
+        resolved = self.registry.resolve_role(role, **options)
+        binding = self._safe({
+            **{key: resolved[key] for key in ("role", "card_id", "model_id", "provider", "effort", "source")},
+            "effort_source": (
+                "run_override" if run_effort else "node_override" if node_effort else resolved.get("effort_source")
+            ),
+        })
+        state["active_bindings"][node_id] = binding
+        workdir = _node_workdir(workflow, config, state)
+        context = deepcopy({
+            "user_input": state["user_input"], "payload": payload, "upstream": upstream,
+            "human_feedback": state["decisions"], "capabilities": capabilities, "workdir": workdir,
+            "history": state["history"] if config.get("include_history", True) else [],
+        })
+        reference_key = next((key for key in ("thread_context", "continuation_context") if state.get(key)), None)
+        if reference_key:
+            targets = state.get("thread_context_nodes", [])
+            if not targets:
+                targets = [state.setdefault("context_model_id", node_id)]
+            if node_id in targets:
+                context[reference_key] = deepcopy(state[reference_key])
+                context["reference_scope"] = REFERENCE_SCOPE
+        card = resolved["card"]
+        metric_id = uuid4().hex
+        meta = {"usage": normalize_usage(None), "prompt_chars": 0, "output_chars": 0, "started_at": started_at}
+        event_lock = Lock()
+        finished = False
+
+        def emit_running(usage_update=None, *, recovery=None):
+            with event_lock:
+                if finished:
+                    return
+                if isinstance(usage_update, Mapping) and usage_update:
+                    meta["usage"] = normalize_usage(usage_update)
+                if recovery is not None:
+                    recovery = self._safe(recovery, card)
+                    state["trace"].append({
+                        "node_id": node_id, "type": "model_recovery", "event": "recovery",
+                        "metric_id": metric_id, "recovery": recovery,
+                    })
+                self._emit_metric(
+                    workflow, node, binding, meta, metric_id=metric_id, recovery=recovery,
+                    latency_ms=round((time.monotonic() - started) * 1_000), status="running",
+                )
+
+        final_usage = None
+        error_text = None
+        launched = [False]
+        try:
+            timeout_s = model_timeout_s(config, resolved.get("timeout_s"), workflow.get("schedule", {}))
+            deadline = min(started + timeout_s, round_limits.deadline)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Model deadline exceeded before execution.")
+            round_limits.check_calls()
+            runner = self.model_runner or (_demo_model if demo else None)
+            if runner:
+                max_chars = workflow.get("schedule", {}).get("max_context_chars", DEFAULT_SCHEDULE["max_context_chars"])
+                retry_note = state.get("retry_notes", {}).get(node_id)
+                fits = lambda prompt: len(prompt) <= max_chars
+                if "legacy_v2" in workflow:
+                    prompt_text = build_node_prompt(
+                        node, workflow, context["upstream"], context["history"], max_context_chars=max_chars,
+                        provider=card.get("provider"), thread_context=context.get("thread_context"),
+                        continuation_context=context.get("continuation_context"),
+                        human_feedback=self._compact_feedback(context["human_feedback"]),
+                        retry_note=retry_note, fits=fits,
+                    )["prompt"]
+                else:
+                    prompt_text = self._model_prompt(config, context, retry_note, max_chars, fits)
+                if retry_note:
+                    context["retry_note"] = retry_note
+                meta["prompt_chars"] = len(prompt_text)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Model deadline exceeded before execution.")
+                round_limits.reserve_call()
+                launched[0] = True
+                emit_running()
+                result = runner(deepcopy(node), resolved, config.get("system_prompt", ""), context)
+                out_text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+                meta["output_chars"] = len(out_text)
+            else:
+                result, final_usage = self._invoke_adapter(
+                    workflow, node, resolved, context, meta, timeout_s=timeout_s, deadline=deadline,
+                    on_start=emit_running, on_usage=emit_running,
+                    on_recovery=lambda recovery: emit_running(recovery=recovery), state=state,
+                    round_limits=round_limits, on_launch=lambda: launched.__setitem__(0, True),
+                )
+            safe_result = self._safe(result, card)
+        except Exception as exc:
+            failed_usage = getattr(exc, "usage", None)
+            if isinstance(failed_usage, Mapping) and failed_usage:
+                final_usage = failed_usage
+            error_text = sanitize_error_text(self._safe(str(exc) or type(exc).__name__, card))
+        with event_lock:
+            finished = True
+            if isinstance(final_usage, Mapping) and final_usage:
+                meta["usage"] = normalize_usage(final_usage)
+            latency_ms = round((time.monotonic() - started) * 1_000)
+        failed = error_text is not None
+        self._emit_metric(
+            workflow, node, binding, meta, metric_id=metric_id, latency_ms=latency_ms,
+            status="failed" if failed else "completed", error_message=error_text or "",
+            model_launched=launched[0],
+        )
+        details = {
+            "binding": binding,
+            "capability_preset": preset,
+            "metric_id": metric_id,
+            "started_at": started_at,
+            "usage": meta["usage"],
+            "latency_ms": latency_ms,
+            "prompt_chars": meta["prompt_chars"],
+            "output_chars": meta["output_chars"],
+            "model_launched": launched[0],
+        }
+        if failed:
+            raise _ModelInvocationError(error_text, details) from None
+        return safe_result, details
+
+    def _emit_metric(
+        self, workflow, node, binding, meta, *, metric_id, latency_ms, status,
+        error_message="", recovery=None, model_launched=True,
+    ):
+        if self.on_node_event is None:
+            return
+        usage = normalize_usage(meta.get("usage"))
+        event = self._safe({
+            "id": metric_id,
+            "created_at": meta["started_at"],
+            "flow_name": workflow.get("name") or "",
+            "node_id": node["id"],
+            "node_label": node.get("label") or node["id"],
+            "node_type": node["type"],
+            "role": binding.get("role") or "",
+            "card_id": binding.get("card_id") or "",
+            "model_id": binding.get("model_id") or "",
+            "provider": binding.get("provider") or "",
+            "effort": binding.get("effort") or "",
+            "status": status,
+            **usage,
+            "prompt_chars": meta.get("prompt_chars", 0),
+            "output_chars": meta.get("output_chars", 0),
+            "latency_ms": latency_ms,
+            "error_message": error_message,
+            **({"recovery": recovery} if recovery is not None else {}),
+            **({"model_launched": False} if not model_launched else {}),
+        })
+        try:
+            self.on_node_event(event)
+        except Exception:
+            pass
+
+    def _invoke_tool(self, workflow, node, name, data, capabilities, state, *, demo):
+        if demo:
+            runner = self.tool_runner or _demo_tool
+            return runner(deepcopy(node), name, deepcopy(data), capabilities)
+
+        approved_gates = [gate for gate, details in state["decisions"].items() if details["decision"] == "approve"]
+        approved_run_id = state.get("approved_run_id")
+        if name == "zotero_apply":
+            preview = data.get("preview")
+            if "run_id" not in data and isinstance(preview, dict) and "run_id" in preview:
+                data["run_id"] = preview["run_id"]
+            data.setdefault("run_id", approved_run_id)
+            validate_zotero_apply(data["run_id"], approved_gates=approved_gates, approved_run_id=approved_run_id)
+            data.pop("approved_gates", None)
+            data.pop("approved_run_id", None)
+        if self.tool_runner is not None:
+            if name == "zotero_apply":
+                if not capabilities["tool_policy"]["workspace_write"]:
+                    raise ValueError("zotero_apply requires workspace_edit capability")
+                data.update(approved_gates=approved_gates, approved_run_id=approved_run_id)
+            return self.tool_runner(deepcopy(node), name, deepcopy(data), capabilities)
+        if self.tool_plugins is None:
+            return _unregistered_tool(node, name, data, capabilities)
+        return self.tool_plugins.run(
+            name, deepcopy(data), approved_gates=approved_gates, approved_run_id=approved_run_id,
+            workdir=_node_workdir(workflow, node["config"], state), capabilities=capabilities,
+        )
+
+    @staticmethod
+    def _trim_text(text, max_chars):
+        marker = "\n...[omitted]...\n"
+        if len(_prompt_json(marker)) > max_chars:
+            marker = ""
+        best = marker
+        low, high = 1, min(len(text) - 1, max_chars - 2)
+        while low <= high:
+            kept = (low + high) // 2
+            head = (kept * 3 + 3) // 4 if marker else kept
+            tail = text[len(text) - (kept - head):]
+            candidate = text[:head] + marker + tail
+            if len(_prompt_json(candidate)) <= max_chars:
+                best = candidate
+                low = kept + 1
+            else:
+                high = kept - 1
+        return best
+
+    @classmethod
+    def _compact_payload(cls, payload, max_chars):
+        if len(_prompt_json(payload)) <= max_chars:
+            return payload
+        if isinstance(payload, str):
+            return cls._trim_text(payload, max_chars)
+        if not isinstance(payload, (dict, list)):
+            return None
+
+        is_array = isinstance(payload, list)
+        entries = enumerate(payload) if is_array else payload.items()
+        compact = {}
+        remaining = max_chars - 2  # Brackets or braces.
+        for index, (key, value) in enumerate(entries):
+            if remaining < 4:
+                break
+            overhead = bool(compact) + (0 if is_array else len(_prompt_json(key)) + 1)
+            if remaining - overhead < 4:
+                continue
+            # Split space among siblings and leave room for useful text when there are many entries.
+            value_budget = min(remaining - overhead, max(64, remaining // (len(payload) - index) - overhead))
+            value = cls._compact_payload(value, value_budget)
+            compact[key] = value
+            remaining -= overhead + len(_prompt_json(value))
+        return list(compact.values()) if is_array else compact
+
+    @staticmethod
+    def _compact_feedback(decisions):
+        compact = {}
+        for gate_id, details in (decisions or {}).items():
+            if not isinstance(details, dict):
+                continue
+            entry = {"decision": details.get("decision")}
+            note = details.get("user_input")
+            if isinstance(note, str):
+                note = note.strip()
+            if note is not None and note != "":
+                entry["user_input"] = note
+            compact[gate_id] = entry
+        return compact
+
+    @classmethod
+    def _model_prompt(cls, config, context, retry_note, max_chars, fits):
+        system = config.get("system_prompt", "")
+        prefix = f"{system}\n\n" if system.strip() else ""
+        payload = context["payload"]
+        required = {"input": cls._compact_payload(payload, 2)}
+        if context["human_feedback"]:
+            required["human_feedback"] = cls._compact_feedback(context["human_feedback"])
+        if retry_note:
+            required["retry_note"] = retry_note
+        history = None
+        if context["history"]:
+            count = config.get("history_turns", 2)
+            history = context["history"][-count:] if count else []
+        reference_key = next((key for key in ("thread_context", "continuation_context") if context.get(key)), None)
+        reference = context[reference_key] if reference_key else []
+
+        def render(data):
+            return prefix + _prompt_json(data)
+
+        def add_reference(data, prompt):
+            for count in range(len(reference), 0, -1):
+                candidate = render({**data, "reference_scope": REFERENCE_SCOPE, reference_key: reference[:count]})
+                if fits(candidate):
+                    return candidate
+            return prompt
+
+        model_input = {**required, "input": payload}
+        if history is not None:
+            model_input["history"] = history
+        prompt = render(model_input)
+        if fits(prompt):
+            return add_reference(model_input, prompt)
+
+        best = render(required)
+        if not fits(best):
+            raise ValueError(
+                f"V3 required instructions and JSON input cannot fit the prompt budget "
+                f"({max_chars} characters, subject to the provider's limit)"
+            )
+
+        minimum_input_chars = len(_prompt_json(required["input"]))
+        history_overhead = len(',"history":')
+
+        def compacted(budget):
+            history_budget = budget // 4 - history_overhead
+            input_budget = budget
+            if history and history_budget >= 4:
+                input_budget -= history_budget + history_overhead
+            value = cls._compact_payload(payload, input_budget)
+            data = {**required, "input": value}
+            history_budget = budget - len(_prompt_json(value)) - history_overhead
+            if history is not None and history_budget >= 2:
+                # Keep the newest turns first when the budget cannot hold every selected turn.
+                data["history"] = cls._compact_payload(history[::-1], history_budget)[::-1]
+            return data
+
+        available = max_chars - len(best) + minimum_input_chars
+        data = compacted(available)
+        prompt = render(data)
+        if fits(prompt):
+            return add_reference(data, prompt)
+
+        # AGY also limits the fully escaped Windows command. Search for a smaller JSON budget.
+        best_data = required
+        low, high = minimum_input_chars, available - 1
+        while low <= high:
+            mid = (low + high) // 2
+            data = compacted(mid)
+            prompt = render(data)
+            if fits(prompt):
+                best = prompt
+                best_data = data
+                low = mid + 1
+            else:
+                high = mid - 1
+        return add_reference(best_data, best)
+
+    def _invoke_adapter(
+        self, workflow, node, resolved, context, meta, *, timeout_s, deadline,
+        on_start, on_usage, on_recovery, state, round_limits, on_launch=None,
+    ):
+        card = resolved["card"]
+        config = node["config"]
+        provider = card["provider"]
+        capabilities = context["capabilities"]
+        sandbox_mode = capabilities["codex_cli"]["sandbox_mode"]
+        if provider in ("agy_cli", "codex_cli"):
+            # Copy only execution identity from the registry. The workflow controls CLI permissions.
+            card = {
+                key: card[key]
+                for key in ("id", "name", "provider", "model_id", "executable", "base_url")
+                if key in card
+            }
+            card.update(capabilities[provider])
+        if provider == "agy_cli":
+            sandbox_mode = "read-only" if card["agy_mode"] == "plan" else "workspace-write"
+        max_chars = workflow.get("schedule", {}).get("max_context_chars", DEFAULT_SCHEDULE["max_context_chars"])
+        conv_key = None
+        resume_conv_id = None
+        if (
+            provider == "agy_cli"
+            and card.get("agy_mode") == "plan"
+            and config.get("reuse_agy_session", True)
+        ):
+            conv_key = f"{resolved.get('card_id') or ''}:{card.get('model_id') or ''}:{context.get('workdir') or ''}"
+            resume_conv_id = (state.get("agy_conversations") or {}).get(conv_key)
+        def fits(prompt):
+            return len(prompt) <= max_chars and (
+                provider != "agy_cli" or agy_prompt_fits(
+                    card, prompt, effort=resolved["effort"], timeout_s=timeout_s,
+                    resume_conversation_id=resume_conv_id, max_chars=max_chars,
+                )
+            )
+
+        retry_note = state.get("retry_notes", {}).get(node["id"])
+        if "legacy_v2" in workflow:
+            if {"thread_context", "continuation_context"}.intersection(state):
+                prompt = build_node_prompt(
+                    node, workflow, context["upstream"], context["history"], max_context_chars=max_chars,
+                    provider=provider, thread_context=context.get("thread_context"),
+                    continuation_context=context.get("continuation_context"),
+                    human_feedback=self._compact_feedback(context["human_feedback"]), retry_note=retry_note, fits=fits,
+                )["prompt"]
+            else:
+                prompt = self._unbound_converted_prompt(node, workflow, context, max_chars, provider, retry_note, fits)
+        else:
+            prompt = self._model_prompt(config, context, retry_note, max_chars, fits)
+        meta["prompt_chars"] = len(prompt)
+        invoke = self.adapter_registry.invoke
+        try:
+            parameters = signature(invoke).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        accepts_keywords = any(item.kind == Parameter.VAR_KEYWORD for item in parameters.values())
+        retries = config.get("max_retries_override")
+        if retries is None:
+            retries = workflow.get("schedule", {}).get("default_max_retries")
+        max_attempts = retries + 1 if retries is not None else None
+        if round_limits.calls_remaining is not None:
+            if max_attempts is None:
+                max_attempts = round_limits.calls_remaining
+            else:
+                max_attempts = min(max_attempts, round_limits.calls_remaining)
+        recovery_settings = {"deadline": deadline, "on_recovery": on_recovery}
+        if max_attempts is not None:
+            recovery_settings["max_attempts"] = max_attempts
+        reserve_in_adapter = "before_attempt" in parameters
+        started_once = [False]
+
+        def reserve_and_mark():
+            round_limits.reserve_call()
+            if on_launch is not None:
+                on_launch()
+            if not started_once[0]:
+                started_once[0] = True
+                on_start()
+
+        if reserve_in_adapter:
+            recovery_settings["before_attempt"] = reserve_and_mark
+        recovery_options = {
+            key: value for key, value in recovery_settings.items()
+            if accepts_keywords or key in parameters
+        }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Model deadline exceeded before execution.")
+        if not reserve_in_adapter:
+            reserve_and_mark()
+        result = invoke(
+            card, prompt, effort=resolved["effort"],
+            timeout_s=min(timeout_s, remaining),
+            sandbox_mode=sandbox_mode,
+            workdir=context["workdir"], node_id=node["id"],
+            on_usage=on_usage, resume_conversation_id=resume_conv_id,
+            **recovery_options,
+        )
+        if conv_key and isinstance(result, dict) and isinstance(result.get("session_id"), str) and result["session_id"].strip():
+            state.setdefault("agy_conversations", {})[conv_key] = result["session_id"].strip()
+        usage = result.get("usage") if isinstance(result, dict) else None
+        if isinstance(result, dict) and "output_text" in result:
+            output_text = result["output_text"]
+            meta["output_chars"] = len(output_text or "")
+            if "legacy_v2" in workflow:
+                return output_text, usage
+            parsed = _structured(output_text)
+            return (parsed if isinstance(parsed, (dict, list)) else output_text), usage
+        raw_out = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+        meta["output_chars"] = len(raw_out)
+        return result, usage
+
+    @classmethod
+    def _unbound_converted_prompt(cls, node, workflow, context, max_chars, provider, retry_note, fits):
+        """Keep the V2 prompt layout while enforcing budget on rendered required sections."""
+        return build_node_prompt(
+            node, workflow, context["upstream"], context["history"], max_context_chars=max_chars,
+            provider=provider, human_feedback=cls._compact_feedback(context["human_feedback"]),
+            retry_note=retry_note, fits=fits,
+        )["prompt"]

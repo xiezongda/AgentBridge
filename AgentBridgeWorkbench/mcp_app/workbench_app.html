@@ -1,0 +1,1191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentBridge Workbench</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: var(--color-background-primary, #1a1b1f);
+      --panel: var(--color-background-secondary, #23252b);
+      --field: var(--color-background-tertiary, #18191d);
+      --fg: var(--color-text-primary, #e8e8ed);
+      --muted: var(--color-text-secondary, #a2a4b0);
+      --line: var(--color-border-primary, #373942);
+      --accent: #ec974d;
+      --accent-soft: rgba(236, 151, 77, 0.16);
+      --running: #7db6ff;
+      --good: var(--color-text-success, #7bc8a2);
+      --warn: var(--color-text-warning, #f4b879);
+      --bad: var(--color-text-danger, #f59186);
+      --font: var(--font-sans, Inter, 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif);
+      --mono: 'Cascadia Mono', Consolas, ui-monospace, monospace;
+    }
+    :root[data-theme='light'] { --running: #1d4ed8; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px;
+      background: var(--bg);
+      color: var(--fg);
+      font: 13px/1.5 var(--font);
+    }
+    h1, h2, h3, p { margin: 0; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: 0.48; cursor: default; }
+    .app { max-width: 1120px; margin: 0 auto; display: grid; gap: 12px; }
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
+    }
+    .brand { display: flex; align-items: center; gap: 9px; }
+    .brand-badge {
+      width: 28px; height: 28px; border-radius: 7px; display: grid; place-items: center;
+      background: var(--accent-soft); border: 1px solid rgba(236, 151, 77, 0.45); color: var(--accent); font-weight: 700;
+    }
+    .brand small { display: block; color: var(--muted); font-size: 11px; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tab, .btn {
+      padding: 6px 11px; border-radius: 6px; border: 1px solid var(--line);
+      background: var(--field); color: var(--fg); font-weight: 600; font-size: 12px;
+    }
+    .tab.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #20150d; }
+    .btn.danger:not(:disabled):hover { border-color: var(--bad); color: var(--bad); }
+    .card {
+      display: grid; gap: 10px; padding: 12px 14px;
+      border: 1px solid var(--line); border-radius: 9px; background: var(--panel);
+    }
+    .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 9px; }
+    .kpi { padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--field); display: grid; gap: 3px; }
+    .kpi small { color: var(--muted); font-size: 11px; }
+    .kpi strong { font-size: 20px; line-height: 1.2; }
+    .kpi span { color: var(--muted); font-size: 11px; }
+    .row { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+    .field { display: grid; gap: 4px; flex: 1 1 160px; min-width: 140px; }
+    .field label { font-size: 11px; color: var(--muted); }
+    select, input, textarea {
+      width: 100%; padding: 6px 9px; border-radius: 6px;
+      border: 1px solid var(--line); background: var(--field); color: var(--fg);
+    }
+    textarea { resize: vertical; }
+    .hint {
+      padding: 9px 11px; border-radius: 7px; border: 1px solid var(--line); background: var(--field);
+      display: grid; gap: 3px;
+    }
+    .hint.warning { border-color: rgba(236, 151, 77, 0.55); background: var(--accent-soft); }
+    .hint strong { font-size: 12px; }
+    .hint p { font-size: 12px; color: var(--muted); }
+    .bars { display: grid; gap: 8px; }
+    .bar-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; font-size: 12px; margin-bottom: 4px; }
+    .bar-track { height: 7px; border-radius: 999px; background: var(--field); overflow: hidden; border: 1px solid var(--line); }
+    .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+    .mono { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+    .badge {
+      display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px;
+      border: 1px solid var(--line); background: var(--field); color: var(--muted);
+    }
+    .badge.completed { color: var(--good); border-color: rgba(123, 200, 162, 0.45); }
+    .badge.awaiting_human, .badge.partial { color: var(--warn); border-color: rgba(244, 184, 121, 0.55); }
+    .badge.failed, .badge.rejected, .badge.timed_out { color: var(--bad); border-color: rgba(245, 145, 134, 0.5); }
+    .badge.running { color: var(--running); border-color: currentColor; background: color-mix(in srgb, var(--running) 12%, var(--field)); }
+    .badge.unknown { border-style: dashed; }
+    .session-bill { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; }
+    .session-bill summary { cursor: pointer; }
+    .session-bill[open] summary { margin-bottom: 8px; }
+    .notice { padding: 8px 11px; border-radius: 7px; font-size: 12px; border: 1px solid var(--line); background: var(--field); }
+    .notice.ok { border-color: rgba(123, 200, 162, 0.5); color: var(--good); }
+    .notice.err { border-color: rgba(245, 145, 134, 0.55); color: var(--bad); }
+    pre {
+      margin: 0; padding: 9px; border-radius: 6px; border: 1px solid var(--line);
+      background: var(--field); font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto;
+    }
+    .grid-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 9px; }
+    .flow-card {
+      padding: 10px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--field);
+      display: grid; gap: 6px; align-content: start;
+    }
+    .muted { color: var(--muted); }
+    .empty { text-align: center; padding: 20px 10px; color: var(--muted); }
+    .thread-form, .next-turn-form { display: grid; gap: 10px; }
+    .next-turn-form { padding-top: 10px; border-top: 1px solid var(--line); }
+    .thread-summaries summary { margin-bottom: 6px; cursor: pointer; color: var(--muted); }
+    .thread-entries { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+    .thread-entries li { padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; }
+    .thread-entries p { white-space: pre-wrap; overflow-wrap: anywhere; }
+      .flow-card { display: grid; gap: 6px; padding: 11px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); cursor: pointer; transition: border-color .15s ease; }
+      .flow-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+      .toggle-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; user-select: none; }
+      .live-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--good); animation: abPulse 1.6s ease-in-out infinite; }
+      .live-dot.running { background: var(--running); }
+      @keyframes abPulse { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
+  </style>
+</head>
+<body>
+  <div id="app" class="app">
+    <div class="card"><p class="muted">正在连接 AgentBridge 工作台…</p></div>
+  </div>
+  <script>
+    (() => {
+      const PROTOCOL_VERSION = '2026-01-26';
+      const EFFORTS = ['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+      const ROLES = ['coordinator', 'executor', 'scientist', 'planner', 'extractor', 'screen', 'reviewer'];
+      const NEW_THREAD = '__new_thread__';
+      const APP_HARNESS = 'MCP App';
+      const STATUS_LABELS = {
+        running: '运行中', awaiting_human: '等待审批', completed: '已完成',
+        partial: '部分完成', failed: '失败', rejected: '已拒绝', revision_requested: '已请求修改',
+        skipped: '已跳过', timed_out: '已超时', cancelled: '已取消', retried: '已重试', idle: '待运行', unknown: '未知状态',
+      };
+      const STATUS_ALIASES = {
+        complete: 'completed', successful: 'completed', success: 'completed', succeeded: 'completed',
+        ok: 'completed', error: 'failed', canceled: 'cancelled',
+      };
+      const MODEL_WALL_CLOCK = '模型阶段墙钟耗时';
+      const MODEL_WALL_CLOCK_DESCRIPTION = '从首个模型节点开始至最后一个模型节点结束，可能包括节点之间的等待。';
+
+      const state = {
+        connected: false,
+        hostCaps: {},
+        tab: 'monitor',
+        busy: false,
+        executionStartedAt: null,
+        live: true,
+        notice: null,
+        flowFilter: '',
+        cardFilter: '',
+        groupFilter: 'all',
+        selectedFlowId: '',
+        showFlowMonitor: true,
+        selectedSessionId: '',
+        gateFeedback: {},
+        launchInput: '',
+        threadId: '',
+        threadTitle: '',
+        threadInfo: null,
+        summariesOpen: false,
+        nextInputs: new Map(),
+        openBills: new Set(),
+        activeSession: null,
+        snapshot: null,
+        updatedAt: '',
+      };
+
+      let nextId = 1;
+      const pending = new Map();
+      const queue = [];
+      let inFlight = 0;
+
+      function post(msg) {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(msg, '*');
+        }
+      }
+
+      function rpcRequest(method, params) {
+        return new Promise((resolve, reject) => {
+          const id = nextId++;
+          pending.set(id, { resolve, reject });
+          post({ jsonrpc: '2.0', id, method, params });
+        });
+      }
+
+      function callServerTool(name, args = {}) {
+        return new Promise((resolve, reject) => {
+          queue.push({ name, args, resolve, reject });
+          drainQueue();
+        });
+      }
+
+      function drainQueue() {
+        while (inFlight < 4 && queue.length > 0) {
+          const item = queue.shift();
+          inFlight++;
+          rpcRequest('tools/call', { name: item.name, arguments: item.args })
+            .then((res) => {
+              const payload = extractToolPayload(res);
+              if (res && res.isError) {
+                item.reject(new Error((payload && payload.error) || '工具调用失败'));
+              } else {
+                item.resolve(payload);
+              }
+            })
+            .catch(item.reject)
+            .finally(() => {
+              inFlight--;
+              drainQueue();
+            });
+        }
+      }
+
+      function extractToolPayload(res) {
+        if (!res) return null;
+        if (res.structuredContent && typeof res.structuredContent === 'object') {
+          return res.structuredContent;
+        }
+        const text = res.content && res.content[0] && res.content[0].text;
+        if (typeof text === 'string') {
+          try { return JSON.parse(text); } catch { return { text }; }
+        }
+        return res;
+      }
+
+      function applyHostContext(ctx) {
+        if (!ctx) return;
+        if (ctx.theme) {
+          document.documentElement.dataset.theme = ctx.theme;
+          document.documentElement.style.colorScheme = ctx.theme;
+        }
+        const vars = ctx.styles && ctx.styles.variables;
+        if (vars && typeof vars === 'object') {
+          for (const [k, v] of Object.entries(vars)) {
+            if (typeof v === 'string') document.documentElement.style.setProperty(k, v);
+          }
+        }
+      }
+
+      function reportSize() {
+        const h = Math.min(800, Math.max(180, document.documentElement.scrollHeight));
+        post({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: h } });
+      }
+
+      function snapshotArgs() {
+        const args = {};
+        if (state.flowFilter) args.flow_id = state.flowFilter;
+        if (state.cardFilter) args.card_id = state.cardFilter;
+        if (state.selectedSessionId) args.session_id = state.selectedSessionId;
+        return args;
+      }
+
+      async function ensureSelectedSession(snap) {
+        const sid = state.selectedSessionId;
+        if (!sid || !snap || !Array.isArray(snap.sessions)) return;
+        if (snap.sessions.some((item) => item.session_id === sid)) return;
+        if (state.activeSession && state.activeSession.session_id === sid) return;
+        if (state.loadingSessionId === sid) return;
+        state.loadingSessionId = sid;
+        try {
+          const loaded = await callServerTool('get_session', { session_id: sid });
+          if (loaded && loaded.session_id === sid) {
+            state.activeSession = loaded;
+            if (state.snapshot && Array.isArray(state.snapshot.sessions)
+                && !state.snapshot.sessions.some((item) => item.session_id === sid)) {
+              state.snapshot.sessions = [loaded, ...state.snapshot.sessions];
+            }
+          }
+        } catch (_err) {
+          // Ignore missing/expired session IDs during background load.
+        } finally {
+          if (state.loadingSessionId === sid) state.loadingSessionId = null;
+          render();
+        }
+      }
+
+      function ingestPayload(payload) {
+        if (!payload || typeof payload !== 'object') return;
+        if (payload.metrics && payload.models) {
+          state.snapshot = payload;
+          if (payload.view && ['monitor', 'sessions', 'models', 'flows'].includes(payload.view)) {
+            state.tab = payload.view;
+          }
+          if (payload.selected_session_id) state.selectedSessionId = payload.selected_session_id;
+          ensureSelectedSession(payload);
+        } else if (payload.totals && payload.by_model) {
+          state.snapshot = {
+            ...(state.snapshot || { models: { cards: [], bindings: {}, profiles: {} }, flows: [], groups: [], sessions: [] }),
+            metrics: payload,
+          };
+          state.tab = 'monitor';
+        }
+        render();
+      }
+
+      window.addEventListener('message', (ev) => {
+        const msg = ev.data;
+        if (!msg || msg.jsonrpc !== '2.0') return;
+        if (msg.id !== undefined && !msg.method) {
+          const entry = pending.get(msg.id);
+          if (!entry) return;
+          pending.delete(msg.id);
+          if (msg.error) entry.reject(new Error(msg.error.message || 'JSON-RPC error'));
+          else entry.resolve(msg.result);
+          return;
+        }
+        if (msg.method === 'ping' && msg.id !== undefined) {
+          post({ jsonrpc: '2.0', id: msg.id, result: {} });
+          return;
+        }
+        if (msg.method === 'ui/notifications/host-context-changed') {
+          applyHostContext(msg.params);
+          return;
+        }
+        if (msg.method === 'ui/notifications/tool-input') {
+          const args = msg.params && msg.params.arguments;
+          if (args && args.tab && ['monitor', 'sessions', 'models', 'flows'].includes(args.tab)) {
+            state.tab = args.tab;
+          }
+          if (args && args.session_id) {
+            state.selectedSessionId = args.session_id;
+          }
+          render();
+          return;
+        }
+        if (msg.method === 'ui/notifications/tool-result') {
+          const payload = extractToolPayload(msg.params);
+          ingestPayload(payload);
+        }
+      });
+
+      function fmtTok(n) {
+        const v = Number(n) || 0;
+        if (v >= 1_000_000) return (v / 1_000_000).toFixed(2) + 'M';
+        if (v >= 10_000) return (v / 1_000).toFixed(1) + 'K';
+        return v.toLocaleString('zh-CN');
+      }
+
+      function fmtMs(ms) {
+        if (ms == null || !Number.isFinite(Number(ms))) return '—';
+        const v = Math.max(0, Number(ms));
+        if (v >= 60_000) return (v / 60_000).toFixed(1) + ' min';
+        if (v >= 1_000) return (v / 1_000).toFixed(1) + ' s';
+        return Math.round(v) + ' ms';
+      }
+
+      function esc(str) {
+        return String(str ?? '').replace(/[&<>"']/g, (c) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+        }[c]));
+      }
+
+      function statusBadge(status, title) {
+        const value = typeof status === 'string' ? status.trim() : '';
+        const key = Object.hasOwn(STATUS_ALIASES, value) ? STATUS_ALIASES[value] : value;
+        const known = Object.hasOwn(STATUS_LABELS, key);
+        const label = known ? STATUS_LABELS[key] : value ? `未知状态 · ${value}` : STATUS_LABELS.unknown;
+        return `<span class="badge ${known ? key : 'unknown'}"${title ? ` title="${esc(title)}"` : ''}>${esc(label)}</span>`;
+      }
+
+      function metricStatus(item) {
+        if (!item) return 'idle';
+        if (item.running > 0) return 'running';
+        if (item.status) return item.status;
+        if (item.partial > 0 || (item.completed > 0 && item.failed > 0)) return 'partial';
+        if (item.unknown > 0) return 'unknown';
+        if (item.failed > 0) return 'failed';
+        if (item.completed > 0) return 'completed';
+        if (item.skipped > 0) return 'skipped';
+        return 'unknown';
+      }
+
+      function metricNodeKey(item) {
+        return JSON.stringify([item.flow_id, item.node_id, item.node_label, item.role, item.card_id, item.effort].map((value) => value ?? ''));
+      }
+
+      function flowNodeRows(declared, byNode, activeRuns) {
+        const records = new Map(byNode.map((item) => [metricNodeKey(item), { ...item, activeRuns: [] }]));
+        for (const run of activeRuns) {
+          const key = metricNodeKey(run);
+          if (!records.has(key)) records.set(key, { ...run, calls: 0, activeRuns: [] });
+          records.get(key).activeRuns.push(run);
+        }
+        const byId = new Map();
+        for (const record of records.values()) {
+          if (!byId.has(record.node_id)) byId.set(record.node_id, []);
+          byId.get(record.node_id).push(record);
+        }
+        const rows = [];
+        for (const node of declared) {
+          const records = byId.get(node.id) || [null];
+          for (const record of records) rows.push({ node, record });
+          byId.delete(node.id);
+        }
+        for (const records of byId.values()) {
+          for (const record of records) rows.push({ node: { id: record.node_id }, record });
+        }
+        return rows;
+      }
+
+      function renderElapsed(status, recorded, startedAt) {
+        const start = typeof startedAt === 'number' ? startedAt : Date.parse(startedAt);
+        if (status !== 'running' || !Number.isFinite(start)) return fmtMs(recorded);
+        const floor = Number.isFinite(Number(recorded)) ? Math.max(0, Number(recorded)) : 0;
+        return `<span data-elapsed-start="${start}" data-elapsed-recorded="${floor}">${fmtMs(Math.max(floor, Date.now() - start))}</span>`;
+      }
+
+      function renderNodeElapsed(node) {
+        return renderElapsed(node.status, node.latency_ms, node.started_at ?? node.created_at);
+      }
+
+      function updateElapsed() {
+        const now = Date.now();
+        document.querySelectorAll('[data-elapsed-start]').forEach((element) => {
+          element.textContent = fmtMs(Math.max(Number(element.dataset.elapsedRecorded), now - Number(element.dataset.elapsedStart)));
+        });
+      }
+
+      async function refreshSnapshot(silent = false) {
+        if (silent && (state.busy || inFlight > 0 || document.visibilityState === 'hidden'
+            || document.activeElement?.closest('.thread-form, .next-turn-form'))) return;
+        if (!silent) {
+          state.busy = true;
+          state.notice = null;
+          render();
+        }
+        try {
+          const res = await callServerTool('app_workbench_snapshot', snapshotArgs());
+          state.snapshot = res;
+          ensureSelectedSession(res);
+          state.updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+          const selectedThread = (res.threads || []).find((thread) => thread.thread_id === state.threadId);
+          if (state.tab === 'flows' && state.summariesOpen && selectedThread
+              && !state.threadInfo?.error && selectedThread.updated_at !== state.threadInfo?.thread?.updated_at) loadThreadSummaries();
+        } catch (err) {
+          if (!silent) state.notice = { err: true, text: err.message };
+        } finally {
+          if (!silent) state.busy = false;
+          render();
+        }
+      }
+
+      async function clearMetrics() {
+        state.busy = true;
+        state.notice = null;
+        render();
+        try {
+          await callServerTool('app_clear_usage_metrics', {});
+          const res = await callServerTool('app_workbench_snapshot', snapshotArgs());
+          state.snapshot = res;
+          state.notice = { ok: true, text: '已清空历史节点消耗记录。' };
+        } catch (err) {
+          state.notice = { err: true, text: err.message };
+        } finally {
+          state.busy = false;
+          render();
+        }
+      }
+
+      async function retryFailed(sessionId, nodeId, cardId, effort) {
+        state.busy = true;
+        state.executionStartedAt = Date.now();
+        state.notice = null;
+        render();
+        try {
+          const args = { session_id: sessionId };
+          if (nodeId && (cardId || effort)) {
+            args.model_overrides = {
+              [nodeId]: { ...(cardId ? { card_id: cardId } : {}), ...(effort ? { effort } : {}) },
+            };
+          }
+          await callServerTool('retry_flow', args);
+          state.executionStartedAt = null;
+          state.notice = { err: false, text: '已从失败节点继续执行，前序已完成节点未重复消耗 Token。' };
+          await refreshSnapshot(false);
+        } catch (err) {
+          state.executionStartedAt = null;
+          state.notice = { err: true, text: err.message };
+          await refreshSnapshot(false);
+        }
+      }
+
+      async function saveBinding(role, cardId, effort) {
+        state.busy = true;
+        state.notice = null;
+        render();
+        try {
+          const args = { role, card_id: cardId };
+          if (effort) args.effort = effort;
+          await callServerTool('switch_model_binding', args);
+          state.snapshot = await callServerTool('app_workbench_snapshot', snapshotArgs());
+          state.notice = { ok: true, text: `已将角色 ${role} 切换为 ${cardId}${effort ? ' (' + effort + ')' : ''}。` };
+        } catch (err) {
+          state.notice = { err: true, text: err.message };
+        } finally {
+          state.busy = false;
+          render();
+        }
+      }
+
+      async function decideGate(sessionId, checkpointId, decision) {
+        state.busy = true;
+        if (decision === 'approve') state.executionStartedAt = Date.now();
+        state.notice = null;
+        render();
+        try {
+          const feedback = state.gateFeedback[sessionId] || '';
+          await callServerTool('resume_flow', {
+            session_id: sessionId,
+            checkpoint_id: checkpointId,
+            decision,
+            user_input: feedback,
+          });
+          state.executionStartedAt = null;
+          state.snapshot = await callServerTool('app_workbench_snapshot', snapshotArgs());
+          state.notice = { ok: true, text: `已提交审批决定（${decision}）。` };
+        } catch (err) {
+          state.notice = { err: true, text: err.message };
+        } finally {
+          state.busy = false;
+          state.executionStartedAt = null;
+          render();
+        }
+      }
+
+      async function loadThreadSummaries() {
+        if (!state.threadId || state.threadId === NEW_THREAD || state.threadInfo?.loading) return;
+        const info = { id: state.threadId, loading: true };
+        state.threadInfo = info;
+        render();
+        try {
+          const result = await callServerTool('get_thread', { thread_id: info.id });
+          info.thread = result.thread;
+        } catch (err) {
+          info.error = err.message;
+        } finally {
+          info.loading = false;
+          if (state.threadInfo === info) render();
+        }
+      }
+
+      async function runSessionAction(execute) {
+        if (state.busy) return;
+        state.busy = true;
+        state.executionStartedAt = Date.now();
+        state.notice = null;
+        render();
+        try {
+          const result = await execute();
+          state.activeSession = result;
+          state.selectedSessionId = result.session_id;
+          state.tab = 'sessions';
+        } catch (err) {
+          state.notice = { err: true, text: err.message };
+        } finally {
+          state.executionStartedAt = null;
+        }
+        try {
+          state.snapshot = await callServerTool('app_workbench_snapshot', snapshotArgs());
+          ensureSelectedSession(state.snapshot);
+        } catch (err) {
+          if (!state.notice) state.notice = { err: true, text: err.message };
+        } finally {
+          state.busy = false;
+          render();
+          document.getElementById('selected-session')?.scrollIntoView({ block: 'nearest' });
+        }
+      }
+
+      function launchFlow(flow) {
+        if (!flow || !state.launchInput.trim()) return;
+        runSessionAction(async () => {
+          if (state.threadId === NEW_THREAD) {
+            const { thread } = await callServerTool('manage_thread', {
+              action: 'create', title: state.threadTitle.trim() || flow.name || flow.id,
+            });
+            state.snapshot.threads = [thread, ...(state.snapshot.threads || [])];
+            state.threadId = thread.thread_id;
+            state.threadTitle = '';
+          }
+          const result = await callServerTool('run_flow', {
+            flow_id: flow.id,
+            user_input: state.launchInput,
+            ...(state.threadId ? { thread_id: state.threadId } : {}),
+            harness: APP_HARNESS,
+          });
+          state.launchInput = '';
+          return result;
+        });
+      }
+
+      function continueTurn(sessionId) {
+        const input = state.nextInputs.get(sessionId) || '';
+        if (!input.trim()) return;
+        runSessionAction(async () => {
+          const result = await callServerTool('continue_session', {
+            session_id: sessionId, user_input: input, harness: APP_HARNESS,
+          });
+          state.nextInputs.delete(sessionId);
+          return result;
+        });
+      }
+
+      async function sendFlowPrompt(flow) {
+        if (!state.hostCaps || !state.hostCaps.message) return;
+        try {
+          await rpcRequest('ui/message', {
+            role: 'user',
+            content: [{ type: 'text', text: `请使用 AgentBridge 流程库中的「${flow.name}」（flow_id: ${flow.id}）来执行我的下一个任务，先确认输入并按闸门推进。` }],
+          });
+          state.notice = { ok: true, text: `已向对话发送「${flow.name}」启动指令。` };
+        } catch (err) {
+          state.notice = { err: true, text: err.message };
+        }
+        render();
+      }
+
+      function renderMonitor(snap) {
+        const m = snap.metrics || {};
+        const t = m.totals || {
+          calls: 0, running: 0, completed: 0, failed: 0, input_tokens: 0, cached_input_tokens: 0,
+          uncached_input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, total_tokens: 0,
+          cache_hit_rate: 0, total_latency_ms: 0, avg_latency_ms: 0,
+        };
+        const activeRuns = m.active_runs || [];
+        const byModel = m.by_model || [];
+        const byNode = m.by_node || [];
+        const recentSessions = m.recent_sessions || [];
+        const hints = m.optimization_hints || [];
+        const flows = snap.flows || [];
+        const cards = (snap.models && snap.models.cards) || [];
+        const maxModel = Math.max(1, ...byModel.map((x) => x.total_tokens || 0));
+
+        return `
+          ${activeRuns.length ? `<div class="card">
+            <div class="card-head"><strong><span class="live-dot running"></span> 运行中的模型调用 (${activeRuns.length})</strong><span class="muted">${esc(state.updatedAt)}</span></div>
+            ${activeRuns.map((r) => `<div class="row">${statusBadge('running')}<strong>${esc(r.flow_name)}</strong><span>${esc(r.node_label)}</span><span class="mono">${esc(r.card_id)}/${esc(r.effort || '默认')}</span><span>${fmtTok(r.total_tokens)} tok · 已耗时 ${renderNodeElapsed(r)}</span></div>`).join('')}
+          </div>` : ''}
+          <div class="card">
+            <div class="row">
+              <div class="field">
+                <label>按流程筛选</label>
+                <select id="f-flow" ${state.busy ? 'disabled' : ''}>
+                  <option value="">全部流程</option>
+                  ${flows.map((f) => `<option value="${esc(f.id)}" ${state.flowFilter === f.id ? 'selected' : ''}>${esc(f.name)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="field">
+                <label>按模型筛选</label>
+                <select id="f-card" ${state.busy ? 'disabled' : ''}>
+                  <option value="">全部模型</option>
+                  ${cards.map((c) => `<option value="${esc(c.id)}" ${state.cardFilter === c.id ? 'selected' : ''}>${esc(c.name || c.id)}</option>`).join('')}
+                </select>
+              </div>
+              <button class="btn danger" id="btn-clear-metrics" ${state.busy || !t.calls ? 'disabled' : ''}>清空记录</button>
+            </div>
+            <div class="kpis">
+              <div class="kpi"><small>总 Token 消耗</small><strong>${fmtTok(t.total_tokens)}</strong><span>输入 ${fmtTok(t.input_tokens)} · 输出 ${fmtTok(t.output_tokens)}</span></div>
+              <div class="kpi"><small>缓存命中率</small><strong>${Number(t.cache_hit_rate || 0).toFixed(1)}%</strong><span>未缓存 ${fmtTok(t.uncached_input_tokens)} · 已缓存 ${fmtTok(t.cached_input_tokens)}</span></div>
+              <div class="kpi"><small>节点调用次数</small><strong>${t.calls}</strong><span>成功 ${t.completed} · 失败 ${t.failed}${t.partial ? ` · 部分完成 ${t.partial}` : ''}${t.skipped ? ` · 已跳过 ${t.skipped}` : ''}${t.unknown ? ` · 未知状态 ${t.unknown}` : ''} · 思考 ${fmtTok(t.reasoning_tokens)}</span></div>
+              <div class="kpi"><small>节点累计耗时</small><strong>${fmtMs(t.total_latency_ms)}</strong><span>已结束节点均耗 ${fmtMs(t.avg_latency_ms)}</span></div>
+            </div>
+          </div>
+          ${hints.length ? `<div class="card"><h3>消耗优化建议</h3>${hints.map((h) => `<div class="hint ${esc(h.level)}"><strong>${esc(h.title)}</strong><p>${esc(h.detail)}</p></div>`).join('')}</div>` : ''}
+          ${!t.calls && !byNode.length && !recentSessions.length ? `<div class="card empty">暂无节点消耗记录。运行任意 V3 流程后，各节点真实 Token、缓存命中率与耗时会自动汇总在这里。</div>` : `
+            <div class="card">
+              <h3>按模型卡片统计</h3>
+              <div class="bars">
+                ${byModel.map((item) => {
+                  const pct = Math.max(4, Math.round(((item.total_tokens || 0) / maxModel) * 100));
+                  return `<div><div class="bar-head"><span><strong>${esc(item.card_id)}</strong> <span class="mono">${esc(item.model_id)}</span></span><span>${fmtTok(item.total_tokens)} tokens · 缓存 ${Number(item.cache_hit_rate || 0).toFixed(1)}% · ${item.calls} 次 · 均耗 ${fmtMs(item.avg_latency_ms)}</span></div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div></div>`;
+                }).join('')}
+              </div>
+            </div>
+            <div class="card">
+              <h3>逐节点消耗明细</h3>
+              <div class="table-wrap"><table>
+                <thead><tr><th>流程</th><th>节点</th><th>状态</th><th>模型 / 强度</th><th>调用</th><th>未缓存输入</th><th>输出(思考)</th><th>总 Token</th><th>缓存率</th><th>已结束节点均耗</th></tr></thead>
+                <tbody>
+                  ${byNode.map((n) => `<tr>
+                    <td>${esc(n.flow_name)}</td>
+                    <td><strong>${esc(n.node_label)}</strong><div class="mono">${esc(n.node_id)} · ${esc(n.role)}</div></td>
+                    <td>${statusBadge(metricStatus(n))}</td>
+                    <td>${esc(n.card_id)}<div class="mono">${esc(n.effort || '默认')}</div></td>
+                    <td>${n.completed}/${n.calls}</td>
+                    <td>${fmtTok(n.uncached_input_tokens)}</td>
+                    <td>${fmtTok(n.output_tokens)}${n.reasoning_tokens ? ` (${fmtTok(n.reasoning_tokens)})` : ''}</td>
+                    <td><strong>${fmtTok(n.total_tokens)}</strong></td>
+                    <td>${Number(n.cache_hit_rate || 0).toFixed(1)}%</td>
+                    <td>${fmtMs(n.avg_latency_ms)}</td>
+                  </tr>`).join('')}
+                </tbody>
+              </table></div>
+            </div>
+          `}
+          ${recentSessions.length ? `<div class="card">
+            <h3>最近会话账单</h3>
+            ${recentSessions.slice(0, 15).map((session) => {
+              const status = metricStatus(session);
+              return `<details class="session-bill" data-bill-id="${esc(session.session_id)}" ${state.openBills.has(session.session_id) ? 'open' : ''}>
+                <summary>
+                  <strong>${esc(session.flow_name)}</strong> <span class="mono">${esc(session.session_id.slice(0, 8))}</span> ${statusBadge(status, '模型节点状态')}
+                  <span class="muted">${fmtTok(session.total_tokens)} tokens · 缓存 ${Number(session.cache_hit_rate || 0).toFixed(1)}% · ${session.calls} 次调用
+                    · 节点累计耗时 ${fmtMs(session.total_latency_ms)}
+                    · <span title="${MODEL_WALL_CLOCK_DESCRIPTION}">${MODEL_WALL_CLOCK} ${renderElapsed(status, session.wall_clock_latency_ms, session.started_at)}</span></span>
+                </summary>
+                <div class="table-wrap"><table aria-label="会话节点明细">
+                  <thead><tr><th>节点</th><th>模型 / 强度</th><th>状态</th><th>总 Token</th><th>提示字符</th><th>耗时</th></tr></thead>
+                  <tbody>${(session.nodes || []).map((node) => `<tr>
+                    <td>${esc(node.node_label)}</td><td>${esc(node.card_id)} · ${esc(node.effort || '默认')}</td>
+                    <td>${statusBadge(node.status)}</td><td>${fmtTok(node.total_tokens)}</td>
+                    <td>${Number(node.prompt_chars || 0).toLocaleString('zh-CN')}</td><td>${renderNodeElapsed(node)}</td>
+                  </tr>`).join('')}</tbody>
+                </table></div>
+              </details>`;
+            }).join('')}
+          </div>` : ''}
+        `;
+      }
+
+      const effortSources = {
+        run_override: '本轮临时覆盖',
+        node_override: '画布节点自设',
+        project_override: '模型总开关 · 项目角色覆盖',
+        profile: '模型总开关 · 当前配置档',
+        global: '模型总开关 · 全局角色绑定',
+        model_card: '模型库 · 模型卡默认值',
+      };
+
+      function renderSessions(snap) {
+        const baseSessions = snap.sessions || [];
+        const sessions = (
+          state.selectedSessionId
+          && state.activeSession?.session_id === state.selectedSessionId
+          && !baseSessions.some((item) => item.session_id === state.selectedSessionId)
+        ) ? [state.activeSession, ...baseSessions] : baseSessions;
+        const cards = (snap.models && snap.models.cards) || [];
+        const threads = new Map((snap.threads || []).map((thread) => [thread.thread_id, thread.title]));
+        if (!sessions.length) {
+          return `<div class="card empty">暂无 V3 会话记录。</div>`;
+        }
+        return sessions.map((s) => {
+          const u = s.usage_summary || {};
+          const waiting = s.status === 'awaiting_human' && s.checkpoint_id;
+          const retryable = Boolean(s.can_retry && s.status === 'failed' && s.failed_node);
+          const canContinue = s.can_continue ?? ['completed', 'partial'].includes(s.status);
+          const selected = s.session_id === state.selectedSessionId;
+          const active = state.activeSession;
+          const output = active?.session_id === s.session_id && active.updated_at === s.updated_at ? active.output : null;
+          const nextInput = state.nextInputs.get(s.session_id) || '';
+          const wallClock = renderElapsed(u.running > 0 ? 'running' : null, u.wall_clock_latency_ms, u.started_at);
+          return `<div class="card"${selected ? ' id="selected-session"' : ''}>
+            <div class="card-head">
+              <div><strong>${esc(s.flow_name || s.flow_id)}</strong> <span class="mono">${esc(s.session_id.slice(0, 10))}</span></div>
+              ${statusBadge(s.status)}
+            </div>
+            ${s.thread_id ? `<span class="muted">共享会话 · ${esc(threads.get(s.thread_id) || s.thread_id)}</span>` : ''}
+            ${u.calls || wallClock !== '—' ? `<div class="muted">总 Token ${fmtTok(u.total_tokens)} · 缓存 ${Number(u.cache_hit_rate || 0).toFixed(1)}% · ${u.calls || 0} 次节点调用 · 节点累计耗时 ${fmtMs(u.total_latency_ms)} · <span title="${MODEL_WALL_CLOCK_DESCRIPTION}">${MODEL_WALL_CLOCK} ${wallClock}</span></div>` : ''}
+            ${Object.keys(s.active_bindings || {}).length ? `
+              <details><summary>实际使用的模型和推理等级</summary><ul>
+                ${Object.entries(s.active_bindings).map(([id, binding]) => `<li>
+                  ${esc(id)} · ${esc(binding.card_id)} · ${esc(binding.effort ?? '提供方默认')}
+                  ${effortSources[binding.effort_source] ? ' · ' + esc(effortSources[binding.effort_source]) : ''}
+                </li>`).join('')}
+              </ul></details>` : ''}
+            ${waiting ? `
+              <div class="hint warning">
+                <strong>待审批闸门：${esc(s.gate_id || '')}</strong>
+                <p>${esc(s.prompt_summary || '')}</p>
+              </div>
+              ${s.preview ? `<pre>${esc(s.preview)}</pre>` : ''}
+              <div class="field">
+                <label>审批意见（可选）</label>
+                <textarea rows="2" data-gate-input="${esc(s.session_id)}" placeholder="可留空">${esc(state.gateFeedback[s.session_id] || '')}</textarea>
+              </div>
+              <div class="row">
+                <button class="btn primary" data-gate-action="approve" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>批准并继续</button>
+                <button class="btn" data-gate-action="revise" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>要求修改</button>
+                <button class="btn danger" data-gate-action="reject" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>拒绝</button>
+              </div>
+            ` : ''}
+            ${retryable ? `
+              <div class="hint warning">
+                <strong>断点续跑 · 失败节点：${esc(s.failed_node.label || s.failed_node.node_id)}</strong>
+                <p>重试从失败节点继续。本轮临时推理等级优先于画布节点和继承值。</p>
+              </div>
+              <div class="row">
+                <select data-retry-card="${esc(s.session_id)}" ${state.busy ? 'disabled' : ''}>
+                  <option value="">沿用原模型</option>
+                  ${cards.map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.id)} (${esc(c.model_id)})</option>`).join('')}
+                </select>
+                <select data-retry-effort="${esc(s.session_id)}" ${state.busy ? 'disabled' : ''}>
+                  ${EFFORTS.map((ef) => `<option value="${esc(ef)}">${ef || '沿用本轮设置'}</option>`).join('')}
+                </select>
+                <button class="btn primary" data-retry-btn="${esc(s.session_id)}" data-retry-node="${esc(s.failed_node.node_id)}" ${state.busy ? 'disabled' : ''}>从失败节点重试</button>
+              </div>
+            ` : ''}
+            ${s.error_message ? `<div class="notice err">${esc(s.error_message)}</div>` : ''}
+            ${output == null ? '' : `<pre aria-label="输出">${esc(typeof output === 'string' ? output : JSON.stringify(output, null, 2))}</pre>`}
+            ${canContinue ? `
+              <form class="next-turn-form" data-next-session="${esc(s.session_id)}">
+                <label class="field">下一轮输入
+                  <textarea rows="3" data-next-input required ${state.busy ? 'disabled' : ''}>
+${esc(nextInput)}</textarea>
+                </label>
+                <div class="row"><button class="btn primary" ${state.busy || !nextInput.trim() ? 'disabled' : ''}>开始下一轮</button></div>
+              </form>
+            ` : ''}
+          </div>`;
+        }).join('');
+      }
+
+      function renderModels(snap) {
+        const reg = snap.models || {};
+        const cards = reg.cards || [];
+        const bindings = reg.bindings || {};
+        const profileBindings = reg.profiles?.[reg.active_profile] || {};
+        const roles = [...new Set([...ROLES, ...Object.keys(bindings), ...Object.keys(profileBindings)])];
+        return `
+          <div class="card">
+            <div class="card-head">
+              <div><h3>全局角色模型总开关</h3><span class="mono">${esc(reg.registry_path || '')}</span></div>
+              <span class="badge">档案：${esc(reg.active_profile || '默认')}</span>
+            </div>
+            <p class="muted">角色按项目覆盖、当前配置档、全局绑定的顺序取值。该绑定的推理等级留空时，继承最终模型卡默认值。</p>
+            <div class="table-wrap"><table>
+              <thead><tr><th>角色</th><th>全局绑定模型</th><th>推理等级</th><th>操作</th></tr></thead>
+              <tbody>
+                ${roles.map((role) => {
+                  const b = bindings[role] || {};
+                  const activeBinding = profileBindings[role] || b;
+                  const source = profileBindings[role] ? effortSources.profile : effortSources.global;
+                  const boundCard = cards.find((c) => c.id === activeBinding.card_id);
+                  const fallbackEffort = boundCard?.default_effort || boundCard?.effort || '默认';
+                  return `<tr>
+                    <td><strong class="mono">${esc(role)}</strong>
+                      ${activeBinding.card_id ? `<div class="muted">${esc(activeBinding.effort
+                        ? `${activeBinding.effort} · ${source}` : `${fallbackEffort} · ${effortSources.model_card}`)}</div>` : ''}</td>
+                    <td><select data-bind-card="${esc(role)}" ${state.busy ? 'disabled' : ''}>
+                      ${cards.map((c) => `<option value="${esc(c.id)}" ${b.card_id === c.id ? 'selected' : ''}>${esc(c.name || c.id)} (${esc(c.model_id)})</option>`).join('')}
+                    </select></td>
+                    <td><select data-bind-effort="${esc(role)}" ${state.busy ? 'disabled' : ''}>
+                      ${EFFORTS.map((ef) => `<option value="${esc(ef)}" ${(b.effort || '') === ef ? 'selected' : ''}>${ef || '继承模型卡（模型库）'}</option>`).join('')}
+                    </select></td>
+                    <td><button class="btn" data-bind-save="${esc(role)}" ${state.busy ? 'disabled' : ''}>保存</button></td>
+                  </tr>`;
+                }).join('')}
+              </tbody>
+            </table></div>
+          </div>
+        `;
+      }
+
+      function renderLaunch(flow, threads) {
+        const selectedThread = threads.find((thread) => thread.thread_id === state.threadId);
+        const createThread = state.threadId === NEW_THREAD;
+        const unavailable = state.threadId && !createThread && !selectedThread;
+        const info = state.threadInfo?.id === state.threadId ? state.threadInfo : null;
+        return `
+          <section class="card">
+            <h3>运行流程 · ${esc(flow.name)}</h3>
+            <form class="thread-form" id="launch-flow" data-flow-id="${esc(flow.id)}">
+              <label class="field">共享会话
+                <select id="launch-thread" ${state.busy ? 'disabled' : ''}>
+                  <option value="">无共享会话</option>
+                  <option value="${NEW_THREAD}" ${createThread ? 'selected' : ''}>新建共享会话</option>
+                  ${unavailable ? `<option value="${esc(state.threadId)}" selected disabled>共享会话不可用</option>` : ''}
+                  ${threads.map((thread) => `<option value="${esc(thread.thread_id)}" ${state.threadId === thread.thread_id ? 'selected' : ''}>${esc(thread.title)}</option>`).join('')}
+                </select>
+              </label>
+              ${createThread ? `
+                <label class="field">新会话名称
+                  <input id="launch-thread-title" value="${esc(state.threadTitle)}" placeholder="${esc(flow.name)}" ${state.busy ? 'disabled' : ''}>
+                </label>
+              ` : ''}
+              ${selectedThread ? `
+                <details class="thread-summaries" id="launch-thread-summaries" ${state.summariesOpen ? 'open' : ''}>
+                  <summary id="launch-thread-summary-toggle">近期摘要</summary>
+                  ${info?.error ? `<p role="alert">${esc(info.error)}</p>`
+                    : !info?.thread ? '<p class="muted" role="status">正在读取摘要…</p>'
+                    : !info.thread.entries?.length ? '<p class="muted">暂无已保存的摘要。</p>'
+                    : `<ul class="thread-entries">${info.thread.entries.slice(0, 5).map((entry) => `
+                      <li>
+                        <small class="muted">${esc([entry.flow_name || entry.flow_id, `第 ${entry.turn} 轮`, entry.harness].filter(Boolean).join(' · '))}</small>
+                        <p>${esc(entry.summary)}</p>
+                      </li>`).join('')}</ul>`}
+                </details>
+              ` : ''}
+              <label class="field">用户输入
+                <textarea rows="3" id="launch-input" required ${state.busy ? 'disabled' : ''}>
+${esc(state.launchInput)}</textarea>
+              </label>
+              <div class="row"><button class="btn primary" ${state.busy || unavailable || !state.launchInput.trim() ? 'disabled' : ''}>启动会话</button></div>
+            </form>
+          </section>
+        `;
+      }
+
+      function renderFlows(snap) {
+        const flows = snap.flows || [];
+        const groups = snap.groups || [];
+        const groupMap = new Map(groups.map((g) => [g.id, g.name]));
+        const visible = state.groupFilter === 'all'
+          ? flows
+          : flows.filter((f) => (f.group_ids || []).includes(state.groupFilter));
+        const canSend = Boolean(state.hostCaps && state.hostCaps.message);
+        const selected = visible.find((f) => f.id === state.selectedFlowId) || visible[0] || null;
+        if (selected && !state.selectedFlowId) state.selectedFlowId = selected.id;
+        const m = snap.metrics || {};
+        const flowNodes = selected ? (m.by_node || []).filter((n) => n.flow_id === selected.id) : [];
+        const activeFlowRuns = selected ? (m.active_runs || []).filter((r) => r.flow_id === selected.id) : [];
+        const flowTotalTok = flowNodes.reduce((acc, n) => acc + (n.total_tokens || 0), 0);
+        const flowTotalMs = flowNodes.reduce((acc, n) => acc + (n.total_latency_ms || 0), 0);
+        const nodeRows = flowNodeRows(selected?.model_nodes || [], flowNodes, activeFlowRuns);
+        const flowBindingsByNode = new Map();
+        if (selected) {
+          for (const sess of (snap.sessions || [])) {
+            if (sess.flow_id !== selected.id || !sess.active_bindings) continue;
+            for (const [nid, binding] of Object.entries(sess.active_bindings)) {
+              if (!flowBindingsByNode.has(nid)) flowBindingsByNode.set(nid, []);
+              flowBindingsByNode.get(nid).push(binding);
+            }
+          }
+        }
+
+        return `
+          <div class="card">
+            <div class="tabs">
+              <button class="tab ${state.groupFilter === 'all' ? 'active' : ''}" data-group="all">全部 (${flows.length})</button>
+              ${groups.map((g) => {
+                const cnt = flows.filter((f) => (f.group_ids || []).includes(g.id)).length;
+                return `<button class="tab ${state.groupFilter === g.id ? 'active' : ''}" data-group="${esc(g.id)}">${esc(g.name)} (${cnt})</button>`;
+              }).join('')}
+            </div>
+            ${!visible.length ? `<div class="empty">该分组暂无流程。</div>` : `
+              <div class="grid-cards">
+                ${visible.map((f) => `<div class="flow-card ${selected && selected.id === f.id ? 'selected' : ''}" data-select-flow="${esc(f.id)}">
+                  <strong>${esc(f.name)}</strong>
+                  <p class="muted">${esc(f.description || f.id)}</p>
+                  <div class="row">
+                    ${(f.group_ids || []).map((gid) => `<span class="badge">${esc(groupMap.get(gid) || gid)}</span>`).join('')}
+                    <span class="badge">${f.node_count} 节点</span>
+                  </div>
+                  ${canSend ? `<div><button class="btn" data-send-flow="${esc(f.id)}">在对话中运行</button></div>` : ''}
+                </div>`).join('')}
+              </div>
+            `}
+          </div>
+          ${selected ? renderLaunch(selected, snap.threads || []) : ''}
+          ${selected ? `<div class="card">
+            <div class="card-head">
+              <div><strong>流程模型监控 · ${esc(selected.name)}</strong>${activeFlowRuns.length ? ` ${statusBadge('running')} ${activeFlowRuns.length}` : ''}</div>
+              <label class="toggle-inline"><input type="checkbox" id="chk-flow-monitor" ${state.showFlowMonitor ? 'checked' : ''}><span>展示流程模型监控</span></label>
+            </div>
+            ${state.showFlowMonitor ? `
+              <div class="muted">总 Token <strong>${fmtTok(flowTotalTok)}</strong> · 节点累计耗时 <strong>${fmtMs(flowTotalMs)}</strong> · 模型节点 ${(selected.model_nodes || []).length} 个</div>
+              <div class="table-wrap"><table>
+                <thead><tr><th>节点</th><th>状态</th><th>模型 / 强度</th><th>调用</th><th>总 Token</th><th>缓存率</th><th>已结束节点均耗</th>${activeFlowRuns.length ? '<th>运行已耗时</th>' : ''}</tr></thead>
+                <tbody>
+                  ${nodeRows.map(({ node, record }) => {
+                    const runs = record?.activeRuns || [];
+                    const status = runs.length ? 'running' : metricStatus(record);
+                    const hasCalls = record?.calls > 0;
+                    const configuredCard = node.resolved_card_id || node.card_id || '角色绑定';
+                    const configuredEffort = node.resolved_effort || node.effort || '—';
+                    const configuredSource = effortSources[node.effort_source]
+                      || (node.effort ? effortSources.node_override
+                        : node.role ? '继承角色绑定（模型总开关）' : effortSources.model_card);
+                    let displayCard = configuredCard;
+                    let displayEffort = configuredEffort;
+                    let displaySource = configuredSource;
+                    if (hasCalls || runs.length) {
+                      displayCard = record?.card_id || configuredCard;
+                      displayEffort = record?.effort || configuredEffort;
+                      const candidates = flowBindingsByNode.get(node.id) || [];
+                      const matched = candidates.find((b) => (!record?.card_id || b.card_id === record.card_id)
+                        && (!record?.effort || b.effort === record.effort));
+                      if (matched && effortSources[matched.effort_source]) {
+                        displaySource = effortSources[matched.effort_source];
+                      } else if (record?.effort && node.resolved_effort && record.effort !== node.resolved_effort) {
+                        displaySource = effortSources.run_override;
+                      }
+                    }
+                    return `<tr>
+                      <td><strong>${esc(record?.node_label || node.label || node.id)}</strong><div class="mono">${esc(node.id)}${record?.role || node.role ? ' · ' + esc(record?.role || node.role) : ''}</div></td>
+                      <td>${statusBadge(status)}</td>
+                      <td>${esc(displayCard)}<div class="mono">${esc(displayEffort)}</div>
+                        <small class="muted">${esc(displaySource)}</small></td>
+                      <td>${hasCalls ? `${record.completed}/${record.calls}` : '—'}</td>
+                      <td><strong>${hasCalls ? fmtTok(record.total_tokens) : '—'}</strong></td>
+                      <td>${hasCalls ? Number(record.cache_hit_rate || 0).toFixed(1) + '%' : '—'}</td>
+                      <td>${hasCalls ? fmtMs(record.avg_latency_ms) : '—'}</td>
+                      ${activeFlowRuns.length ? `<td>${runs.map(renderNodeElapsed).join(' / ') || '—'}</td>` : ''}
+                    </tr>`;
+                  }).join('')}
+                </tbody>
+              </table></div>
+            ` : ''}
+          </div>` : ''}
+        `;
+      }
+
+      function render() {
+        const root = document.getElementById('app');
+        root.querySelectorAll('[data-bill-id]').forEach((bill) => {
+          if (bill.open) state.openBills.add(bill.dataset.billId);
+          else state.openBills.delete(bill.dataset.billId);
+        });
+        const focused = document.activeElement;
+        const focusedForm = focused?.closest('.thread-form, .next-turn-form');
+        const focusedId = focusedForm && focused.id;
+        const focusedSession = focused?.hasAttribute('data-next-input') && focusedForm?.dataset.nextSession;
+        const snap = state.snapshot;
+        const waitingCount = (snap && snap.sessions || []).filter((s) => s.status === 'awaiting_human').length;
+
+        root.innerHTML = `
+          <header class="topbar">
+            <div class="brand">
+              <div class="brand-badge">AB</div>
+              <div><strong>AgentBridge Workbench</strong><small>免后台常驻 · 节点监控 / 审批 / 模型总开关 / 流程库</small></div>
+            </div>
+            <div class="tabs">
+              <button class="tab ${state.tab === 'monitor' ? 'active' : ''}" data-tab="monitor">消耗监控</button>
+              <button class="tab ${state.tab === 'sessions' ? 'active' : ''}" data-tab="sessions">审批与会话${waitingCount ? ` (${waitingCount})` : ''}</button>
+              <button class="tab ${state.tab === 'models' ? 'active' : ''}" data-tab="models">模型总开关</button>
+              <button class="tab ${state.tab === 'flows' ? 'active' : ''}" data-tab="flows">流程库</button>
+              <label class="toggle-inline"><input type="checkbox" id="chk-live" ${state.live ? 'checked' : ''}><span class="live-dot" style="display:${state.live ? 'inline-block' : 'none'}"></span><span>实时</span></label>
+              <button class="btn" id="btn-refresh" ${state.busy ? 'disabled' : ''}>${state.busy ? '刷新中…' : '刷新'}</button>
+            </div>
+          </header>
+          ${state.notice ? `<div class="notice ${state.notice.err ? 'err' : 'ok'}">${esc(state.notice.text)}</div>` : ''}
+          ${state.executionStartedAt != null ? `<div class="card"><div class="row" role="status">${statusBadge('running')} 已耗时 ${renderElapsed('running', null, state.executionStartedAt)}</div></div>` : ''}
+          ${!snap ? `<div class="card empty">正在加载工作台数据…</div>` : (
+            state.tab === 'monitor' ? renderMonitor(snap)
+            : state.tab === 'sessions' ? renderSessions(snap)
+            : state.tab === 'models' ? renderModels(snap)
+            : renderFlows(snap)
+          )}
+        `;
+
+        root.querySelectorAll('[data-tab]').forEach((el) => {
+          el.addEventListener('click', () => { state.tab = el.dataset.tab; render(); });
+        });
+        root.querySelectorAll('[data-group]').forEach((el) => {
+          el.addEventListener('click', () => { state.groupFilter = el.dataset.group; render(); });
+        });
+        const btnRefresh = root.querySelector('#btn-refresh');
+        if (btnRefresh) btnRefresh.addEventListener('click', () => refreshSnapshot(false));
+        const chkLive = root.querySelector('#chk-live');
+        if (chkLive) chkLive.addEventListener('change', (e) => { state.live = e.target.checked; render(); });
+        const chkFlowMon = root.querySelector('#chk-flow-monitor');
+        if (chkFlowMon) chkFlowMon.addEventListener('change', (e) => { state.showFlowMonitor = e.target.checked; render(); });
+        root.querySelectorAll('[data-select-flow]').forEach((el) => {
+          el.addEventListener('click', (e) => {
+            if (e.target.closest('[data-send-flow]')) return;
+            state.selectedFlowId = el.dataset.selectFlow;
+            render();
+          });
+        });
+        const btnClear = root.querySelector('#btn-clear-metrics');
+        if (btnClear) btnClear.addEventListener('click', clearMetrics);
+        const fFlow = root.querySelector('#f-flow');
+        if (fFlow) fFlow.addEventListener('change', (e) => { state.flowFilter = e.target.value; refreshSnapshot(); });
+        const fCard = root.querySelector('#f-card');
+        if (fCard) fCard.addEventListener('change', (e) => { state.cardFilter = e.target.value; refreshSnapshot(); });
+
+        root.querySelectorAll('[data-gate-input]').forEach((el) => {
+          el.addEventListener('input', (e) => { state.gateFeedback[el.dataset.gateInput] = e.target.value; });
+        });
+        root.querySelectorAll('[data-gate-action]').forEach((el) => {
+          el.addEventListener('click', () => decideGate(el.dataset.sid, el.dataset.cid, el.dataset.gateAction));
+        });
+        root.querySelectorAll('[data-retry-btn]').forEach((el) => {
+          el.addEventListener('click', () => {
+            const sid = el.dataset.retryBtn;
+            const nodeId = el.dataset.retryNode;
+            const cardSel = root.querySelector(`[data-retry-card="${CSS.escape(sid)}"]`);
+            const effSel = root.querySelector(`[data-retry-effort="${CSS.escape(sid)}"]`);
+            retryFailed(sid, nodeId, cardSel ? cardSel.value : '', effSel ? effSel.value : '');
+          });
+        });
+        root.querySelectorAll('[data-bind-save]').forEach((el) => {
+          el.addEventListener('click', () => {
+            const role = el.dataset.bindSave;
+            const cardSel = root.querySelector(`[data-bind-card="${CSS.escape(role)}"]`);
+            const effSel = root.querySelector(`[data-bind-effort="${CSS.escape(role)}"]`);
+            if (cardSel) saveBinding(role, cardSel.value, effSel ? effSel.value : '');
+          });
+        });
+        root.querySelectorAll('[data-send-flow]').forEach((el) => {
+          el.addEventListener('click', () => {
+            const flow = (state.snapshot && state.snapshot.flows || []).find((f) => f.id === el.dataset.sendFlow);
+            if (flow) sendFlowPrompt(flow);
+          });
+        });
+        const launch = root.querySelector('#launch-flow');
+        if (launch) {
+          const picker = launch.querySelector('#launch-thread');
+          const summaries = launch.querySelector('#launch-thread-summaries');
+          const title = launch.querySelector('#launch-thread-title');
+          const input = launch.querySelector('#launch-input');
+          const launchButton = launch.querySelector('button');
+          picker.addEventListener('change', () => {
+            state.threadId = picker.value;
+            state.threadInfo = null;
+            state.summariesOpen = false;
+            render();
+          });
+          summaries?.addEventListener('toggle', () => {
+            if (state.summariesOpen === summaries.open) return;
+            state.summariesOpen = summaries.open;
+            if (summaries.open && !state.threadInfo?.thread) loadThreadSummaries();
+          });
+          title?.addEventListener('input', () => { state.threadTitle = title.value; });
+          input.addEventListener('input', () => {
+            state.launchInput = input.value;
+            launchButton.disabled = state.busy || picker.selectedOptions[0]?.disabled || !input.value.trim();
+          });
+          launch.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const flow = (snap.flows || []).find((f) => f.id === launch.dataset.flowId);
+            if (!launchButton.disabled) launchFlow(flow);
+          });
+        }
+        root.querySelectorAll('[data-next-session]').forEach((form) => {
+          const sessionId = form.dataset.nextSession;
+          const input = form.querySelector('[data-next-input]');
+          const button = form.querySelector('button');
+          input.addEventListener('input', () => {
+            state.nextInputs.set(sessionId, input.value);
+            button.disabled = state.busy || !input.value.trim();
+          });
+          form.addEventListener('submit', (event) => {
+            event.preventDefault();
+            if (!button.disabled) continueTurn(sessionId);
+          });
+        });
+        const restored = focusedId ? document.getElementById(focusedId)
+          : focusedSession ? root.querySelector(`[data-next-session="${CSS.escape(focusedSession)}"] [data-next-input]`) : null;
+        if (restored && !restored.disabled) {
+          restored.focus({ preventScroll: true });
+          if (typeof focused.selectionStart === 'number') restored.setSelectionRange(focused.selectionStart, focused.selectionEnd);
+        }
+        requestAnimationFrame(reportSize);
+      }
+
+      async function boot() {
+        try {
+          const res = await rpcRequest('ui/initialize', {
+            protocolVersion: PROTOCOL_VERSION,
+            appInfo: { name: 'AgentBridge Workbench', version: '3.1.0' },
+            appCapabilities: {},
+          });
+          state.connected = true;
+          state.hostCaps = (res && res.hostCapabilities) || {};
+          applyHostContext(res && res.hostContext);
+          post({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
+          if (!state.snapshot) {
+            await refreshSnapshot(false);
+          } else {
+            render();
+          }
+          setInterval(() => {
+            if (state.connected && state.live) refreshSnapshot(true);
+          }, 3000);
+          setInterval(updateElapsed, 1000);
+        } catch (err) {
+          state.notice = { err: true, text: '未检测到 MCP App 宿主环境：' + err.message };
+          render();
+        }
+      }
+
+      boot();
+    })();
+  </script>
+</body>
+</html>
