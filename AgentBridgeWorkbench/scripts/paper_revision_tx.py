@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import difflib
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,16 @@ class Plan:
     baselines: dict[str, bytes | None]
     writes: dict[str, bytes]
     receipt: dict
+
+
+@dataclass(frozen=True)
+class Revision:
+    baselines: dict[str, bytes | None]
+    section_id: str
+    writes: dict[str, bytes]
+    decisions: list[dict]
+    diff_path: str
+    decision_notes: list[str]
 
 
 def _json_bytes(value):
@@ -363,24 +374,49 @@ def _revision(approval):
     if baseline is None:
         raise TransactionError(f"Missing current section baseline for {part}")
     after, summary = _revised_text(_text(baseline, part), proposal.get("changes"), rows)
-    revision = f"revisions/{section_id}/{sequence:02d}_{operation_type}_{approval.op_id}.md"
+    stem = f"revisions/{section_id}/{sequence:02d}_{operation_type}_{approval.op_id}"
+    revision = f"{stem}.md"
     _new_file(baselines, revision)
     writes = {revision: after}
     if after != baseline:
         writes[part] = after
-    return baselines, [section_id], writes, summary
+    notes = _decision_notes(summary, proposal["changes"], rows)
+    return Revision(baselines, section_id, writes, summary, f"{stem}.diff", notes)
 
 
-def _unified_diff(path, before, after):
+def _decision_notes(decisions, changes, rows):
+    descriptions = {"ACCEPT": "采用建议文本", "MERGE": "采用作者指定文本", "WAIVE": "保留原文"}
+    author_reasons = {row["id"]: row.get("reason") for row in rows}
+    lines = ["# 作者决定"]
+    for item, change in zip(decisions, changes, strict=True):
+        item_id, decision = item["id"], item["decision"]
+        lines.append(f"# {item_id} {decision} — {descriptions[decision]}")
+        proposed_reason = change.get("reason") if decision != "WAIVE" else None
+        reason_fields = (("提案理由", proposed_reason), ("作者理由", author_reasons[item_id]))
+        reasons = [(label, reason) for label, reason in reason_fields
+                   if isinstance(reason, str) and reason.strip()]
+        if not reasons:
+            lines.append("#   理由未填写")
+        for label, reason in reasons:
+            lines.append(f"#   {label}")
+            lines.extend(f"#     {line}" for line in reason.splitlines())
+    return lines
+
+
+def _unified_diff(path, before, after, *, legacy_format):
+    # Patch records are LF-delimited. Keep bare CR bytes in the line content.
+    # Partition and previously recorded revisions retain their original receipt format.
+    before_lines = before.splitlines(keepends=True) if legacy_format else BytesIO(before)
+    after_lines = after.splitlines(keepends=True) if legacy_format else BytesIO(after)
+    line_endings = (b"\n", b"\r") if legacy_format else (b"\n",)
     lines = difflib.diff_bytes(
-        difflib.unified_diff,
-        before.splitlines(keepends=True), after.splitlines(keepends=True),
+        difflib.unified_diff, before_lines, after_lines,
         f"a/{path}".encode("utf-8"), f"b/{path}".encode("utf-8"),
     )
     chunks = []
     for line in lines:
         chunks.append(line)
-        if not line.endswith((b"\n", b"\r")):
+        if not line.endswith(line_endings):
             chunks.append(b"\n\\ No newline at end of file\n")
     return b"".join(chunks).decode("utf-8")
 
@@ -410,7 +446,7 @@ def _summary_lines(op_id, operation_type, sections, protected, source_path, deci
     return lines
 
 
-def _plan(approval, revision=None):
+def _plan(approval, revision=None, *, legacy_revision=False):
     proposal = approval.proposal
     operation_type = proposal.get("operation_type")
     if operation_type not in ("partition", "revise", "author_polish"):
@@ -425,10 +461,20 @@ def _plan(approval, revision=None):
     else:
         if revision is None:
             revision = _revision(approval)
-        baselines, sections, writes, decisions = revision
-    diff = "".join(_unified_diff(path, baselines[path] or b"", after)
+        baselines = revision.baselines.copy()
+        sections = [revision.section_id]
+        writes = revision.writes.copy()
+        decisions = revision.decisions
+    write_diff = revision is not None and not legacy_revision
+    diff = "".join(_unified_diff(path, baselines[path] or b"", after, legacy_format=not write_diff)
                    for path, after in writes.items() if path.startswith("parts/"))
     lines = _summary_lines(approval.op_id, operation_type, sections, protected, source_path, decisions)
+    if write_diff:
+        _new_file(baselines, revision.diff_path)
+        notes = "\n".join(revision.decision_notes) + "\n"
+        contents = notes + "\n" + diff if diff else "# 正文未改动\n\n" + notes
+        writes[revision.diff_path] = contents.encode("utf-8")
+        lines.append(f"- 差异文件 `{revision.diff_path}`")
     writes[MANIFEST] = _append_record(baselines[MANIFEST], "论文清单", lines)
     writes[CHANGELOG] = _append_record(baselines[CHANGELOG], "修订日志", lines)
     receipt_path = f"revisions/.transactions/{approval.op_id}/receipt.json"
@@ -457,7 +503,17 @@ def _locked_plan(approval):
     if approval.proposal.get("operation_type") in ("revise", "author_polish"):
         revision = _revision(approval)
     with _project_lock(approval.root):
-        yield _plan(approval, revision)
+        plan = _plan(approval, revision)
+        if revision is not None:
+            # Legacy operations recorded the same approval without a diff artifact.
+            existing = _read(plan.root, plan.receipt["receipt_path"])
+            if existing is None:
+                existing = _read(plan.root, PENDING)
+            if existing is not None and existing != _json_bytes(plan.receipt):
+                legacy = _plan(approval, revision, legacy_revision=True)
+                if existing == _json_bytes(legacy.receipt):
+                    plan = legacy
+        yield plan
 
 
 def _atomic_write(path, contents):

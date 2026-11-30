@@ -104,8 +104,8 @@ def _changed_fields(existing, template, path=""):
     return [path]
 
 
-def register(db_path):
-    """Insert the fixed-ID template once, preserving any existing record and groups."""
+def register(db_path, *, update=False):
+    """Register the packaged template, optionally updating its stored fields."""
     template = load_template()
     result = {"template_id": FLOW_ID}
     with closing(WorkbenchStore(db_path)) as store:
@@ -119,10 +119,18 @@ def register(db_path):
                     raise
             else:
                 return {**result, "status": "registered"}
-    changed = _changed_fields(existing, template)
-    if changed:
-        return {**result, "status": "preserved_modified", "changed_fields": changed}
-    return {**result, "status": "unchanged"}
+        expected = {**existing, **template} if update else template
+        changed = _changed_fields(existing, expected)
+        if not changed:
+            return {**result, "status": "unchanged"}
+        if update:
+            existing_groups = store.flow_group_map().get(FLOW_ID, [])
+            store.update_template(FLOW_ID, template, group_ids=existing_groups)
+        return {
+            **result,
+            "status": "updated" if update else "preserved_modified",
+            "changed_fields": changed,
+        }
 
 
 def main(argv=None):
@@ -132,9 +140,13 @@ def main(argv=None):
         default=os.environ.get("AGENTBRIDGE_WORKBENCH_DB") or ROOT / "workbench.sqlite3",
         help="SQLite path (defaults to AGENTBRIDGE_WORKBENCH_DB or the project database)",
     )
+    parser.add_argument(
+        "--update", action="store_true",
+        help="Apply the packaged template to an existing record while preserving its flow groups",
+    )
     args = parser.parse_args(argv)
     try:
-        result = register(args.db)
+        result = register(args.db, update=args.update)
     except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
         print(f"Paper revision flow registration failed: {exc}", file=sys.stderr)
         return 1

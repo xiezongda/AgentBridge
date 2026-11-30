@@ -138,13 +138,13 @@ class PaperRevisionTransactionTests(unittest.TestCase):
         self.put(tx.MANIFEST, "# 清单\r\n现有说明。".encode("utf-8"))
         self.put(tx.CHANGELOG, "# 修订日志\r\n".encode("utf-8"))
         proposal = self.proposal("revise", section_id="intro", sequence=2, changes=[
-            {"id": "c1", "before": "原有结论。\r\n", "after": "更新结论。\r\n"},
-            {"id": "c2", "before": "需合并。", "after": "模型措辞。"},
+            {"id": "c1", "before": "原有结论。\r\n", "after": "更新结论。\r\n", "reason": "更新证据。"},
+            {"id": "c2", "before": "需合并。", "after": "模型措辞。", "reason": "补足论证。"},
             {"id": "c3", "before": "保留讨论。", "after": "删掉讨论。"},
         ])
         author_reason = "证据暂待补充。\n保留原文。"
         decisions = {"decisions": [
-            {"id": "c2", "decision": "MERGE", "text": " 作者合并内容。 "},
+            {"id": "c2", "decision": "MERGE", "text": " 作者合并内容。 ", "reason": "采用作者术语。"},
             {"id": "c3", "decision": "WAIVE", "reason": author_reason},
             {"id": "c1", "decision": "ACCEPT"},
         ]}
@@ -152,26 +152,72 @@ class PaperRevisionTransactionTests(unittest.TestCase):
         receipt = tx.apply(*approved)
 
         expected = "# 引言\r\n更新结论。\r\n保留讨论。\r\n 作者合并内容。 ".encode("utf-8")
+        stem = f"revisions/intro/02_revise_{approved[1]}"
+        diff_path = f"{stem}.diff"
         self.assertEqual((self.root / self.part).read_bytes(), expected)
-        self.assertEqual((self.root / f"revisions/intro/02_revise_{approved[1]}.md").read_bytes(), expected)
+        self.assertEqual((self.root / f"{stem}.md").read_bytes(), expected)
         self.assertEqual(receipt["decisions"][-1]["reason"], author_reason)
         self.assertIn("-原有结论。\r\n+更新结论。\r\n", receipt["diff"])
         self.assertIn("+ 作者合并内容。 \n\\ No newline at end of file\n", receipt["diff"])
         self.assertNotIn("模型措辞。", receipt["diff"])
+        artifact = (self.root / diff_path).read_bytes()
+        notes, body_diff = artifact.decode("utf-8").split("\n\n", 1)
+        self.assertEqual(body_diff, receipt["diff"])
+        self.assertIn("# c1 ACCEPT", notes)
+        self.assertIn("# c2 MERGE", notes)
+        self.assertIn("# c3 WAIVE", notes)
+        for reason in ("更新证据。", "补足论证。", "采用作者术语。", *author_reason.splitlines()):
+            self.assertIn(f"#     {reason}", notes)
+        self.assertEqual(receipt["files"][diff_path], digest(artifact))
         self.assertIn("现有说明。\r\n\r\n", (self.root / tx.MANIFEST).read_bytes().decode("utf-8"))
         self.assertIn("WAIVE:\r\n  > 证据暂待补充。\r\n  > 保留原文。",
                       (self.root / tx.CHANGELOG).read_bytes().decode("utf-8"))
+        self.assertEqual(tx.verify(*approved)["files"][diff_path], digest(artifact))
+
+    def test_author_polish_diff_preserves_bare_carriage_returns_in_patch_content(self):
+        self.put(self.part, b"heading\rold\rend\r")
+        proposal = self.proposal("author_polish", section_id="intro", sequence=1, changes=[
+            {"id": "c1", "before": "old", "after": "new", "reason": "clarify wording"},
+        ])
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        receipt = tx.apply(*approved)
+
+        patch = (
+            b"--- a/parts/intro.md\n+++ b/parts/intro.md\n@@ -1 +1 @@\n"
+            b"-heading\rold\rend\r\n\\ No newline at end of file\n"
+            b"+heading\rnew\rend\r\n\\ No newline at end of file\n"
+        )
+        diff_path = f"revisions/intro/01_author_polish_{approved[1]}.diff"
+        self.assertTrue((self.root / diff_path).read_bytes().endswith(patch))
+        self.assertEqual(receipt["diff"].encode("utf-8"), patch)
+        self.assertEqual((self.root / self.part).read_bytes(), b"heading\rnew\rend\r")
         self.assertTrue(tx.verify(*approved)["ok"])
 
     def test_waive_only_keeps_current_content_and_records_reason(self):
         proposal = self.one_change(operation_type="author_polish")
-        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "WAIVE", "reason": "保持术语。"}]})
+        proposal["changes"].append({"id": "c2", "before": "保留讨论。", "after": "更新讨论。"})
+        decisions = [
+            {"id": "c1", "decision": "WAIVE", "reason": "保持术语。"},
+            {"id": "c2", "decision": "WAIVE", "reason": "沿用讨论。"},
+        ]
+        approved = self.approve(proposal, {"decisions": decisions})
         path = self.root / self.part
         before = path.read_bytes(), path.stat().st_mtime_ns
         receipt = tx.apply(*approved)
         self.assertEqual(receipt["diff"], "")
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
-        self.assertEqual(receipt["decisions"], [{"id": "c1", "decision": "WAIVE", "reason": "保持术语。"}])
+        self.assertEqual(receipt["decisions"], decisions)
+        stem = f"revisions/intro/01_author_polish_{approved[1]}"
+        self.assertEqual((self.root / f"{stem}.md").read_bytes(), before[0])
+        diff_path = f"{stem}.diff"
+        artifact = (self.root / diff_path).read_bytes()
+        notes = artifact.decode("utf-8")
+        self.assertIn("# 正文未改动", notes)
+        self.assertNotIn("--- a/", notes)
+        for item in decisions:
+            self.assertIn(f"# {item['id']} WAIVE", notes)
+            self.assertIn(f"#     {item['reason']}", notes)
+        self.assertEqual(receipt["files"][diff_path], digest(artifact))
         self.assertTrue(tx.verify(*approved)["ok"])
 
     def test_waive_overlap_blocks_an_effective_accept_or_merge_before_any_write(self):
@@ -227,6 +273,8 @@ class PaperRevisionTransactionTests(unittest.TestCase):
         expected = "# 引言\r\n原有结论。\r\n更新讨论。\r\n需合并。".encode("utf-8")
         self.assertEqual((self.root / self.part).read_bytes(), expected)
         self.assertEqual([item["decision"] for item in receipt["decisions"]], ["ACCEPT", "MERGE", "WAIVE", "WAIVE"])
+        diff_path = f"revisions/intro/01_revise_{approved[1]}.diff"
+        self.assertEqual((self.root / diff_path).read_text(encoding="utf-8").count("理由未填写"), 2)
         self.assertTrue(tx.verify(*approved)["ok"])
 
     def test_waive_inside_full_sentence_rewrite_blocks_before_write(self):
@@ -355,17 +403,59 @@ class PaperRevisionTransactionTests(unittest.TestCase):
         before = self.snapshot()
         original_write = tx._atomic_write
 
-        def fail_changelog(path, contents):
-            if path.name == "changelog.md":
-                raise OSError("simulated file replacement failure")
-            original_write(path, contents)
+        for failing_path in (f"revisions/intro/01_revise_{approved[1]}.diff", tx.CHANGELOG):
+            with self.subTest(path=failing_path):
+                def fail_write(path, contents):
+                    if path == self.root / failing_path:
+                        raise OSError("simulated file replacement failure")
+                    original_write(path, contents)
 
-        with patch.object(tx, "_atomic_write", side_effect=fail_changelog):
-            with self.assertRaisesRegex(OSError, "simulated"):
-                tx.apply(*approved)
-        self.assertEqual(self.snapshot(), before)
+                with patch.object(tx, "_atomic_write", side_effect=fail_write):
+                    with self.assertRaisesRegex(OSError, "simulated"):
+                        tx.apply(*approved)
+                self.assertEqual(self.snapshot(), before)
         tx.apply(*approved)
         self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_existing_diff_blocks_revision_before_any_write(self):
+        proposal = self.one_change()
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        diff_path = f"revisions/intro/01_revise_{approved[1]}.diff"
+        self.put(diff_path, b"preexisting diff")
+        before = self.snapshot()
+        with self.assertRaisesRegex(tx.TransactionError, f"Baseline drift: {diff_path}"):
+            tx.apply(*approved)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_legacy_pending_and_committed_revisions_replay_in_original_format(self):
+        proposal = self.one_change()
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        approval = tx._load_approval(*approved)
+        legacy = tx._plan(approval, legacy_revision=True)
+        snapshot_path = f"revisions/intro/01_revise_{approved[1]}.md"
+        diff_path = f"revisions/intro/01_revise_{approved[1]}.diff"
+        self.assertNotIn(diff_path, legacy.receipt["files"])
+        self.put(tx.PENDING, canonical(legacy.receipt))
+        self.put(snapshot_path, legacy.writes[snapshot_path])
+
+        self.assertEqual(tx.apply(*approved), legacy.receipt)
+        self.assertFalse((self.root / tx.PENDING).exists())
+        self.assertFalse((self.root / diff_path).exists())
+        self.assertEqual(tx.verify(*approved)["files"], legacy.receipt["files"])
+        self.assertEqual(tx.apply(*approved), legacy.receipt)
+        self.put(diff_path, b"untracked extra diff alongside legacy snapshot\n")
+        self.assertEqual(tx.verify(*approved)["files"], legacy.receipt["files"])
+
+    def test_removing_diff_and_hash_does_not_verify_as_legacy(self):
+        proposal = self.one_change()
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        receipt = tx.apply(*approved)
+        diff_path = f"revisions/intro/01_revise_{approved[1]}.diff"
+        (self.root / diff_path).unlink()
+        del receipt["files"][diff_path]
+        self.put(receipt["receipt_path"], canonical(receipt))
+        with self.assertRaisesRegex(tx.TransactionError, "independently replayed"):
+            tx.verify(*approved)
 
     def test_interrupted_transaction_recovers_under_the_original_approval(self):
         proposal = self.one_change()
@@ -373,6 +463,8 @@ class PaperRevisionTransactionTests(unittest.TestCase):
         plan = tx._plan(tx._load_approval(*approved))
         self.put(tx.PENDING, canonical(plan.receipt))
         self.put(self.part, plan.writes[self.part])
+        diff_path = f"revisions/intro/01_revise_{approved[1]}.diff"
+        self.put(diff_path, plan.writes[diff_path])
 
         unrelated = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]},
                                  checkpoint_id="other")

@@ -10,7 +10,8 @@
     "category": "research",
     "goal": "按材料和作者意图选择补证据、拆分原稿、论证修订或保留作者思路的润色。写入前逐项审批，写入后核验回执。",
     "schedule": {
-      "max_calls_per_turn": 8,
+      "max_calls_per_turn": 10,
+      "max_context_chars": 120000,
       "default_max_retries": 0,
       "omit_skipped_inputs": true,
       "fail_on_compaction": true
@@ -132,7 +133,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "plan": "sol_revision_plan"},
-          "system_prompt": "逐项审查修订候选的论证、证据定位、数字、单位、符号、图表与引文。区分明确错误、待核查问题和可选补充。输出单个 JSON 对象，含 status、findings、candidates、evidence 和 action。status=ready 表示候选和证据足以交给作者。need_sol 表示可通过一次定向检索核实关键问题，action 指明问题、允许的资料范围和完成条件。auto_fix 表示只需一次依据现有证据的修正，action 写出具体改动及证据。missing_evidence 表示现有材料无法支撑关键修改，并列出需要作者提供的材料。候选机制使用与证据相符的表述。"
+          "system_prompt": "逐项审查修订候选的论证、证据定位、数字、单位、符号、图表与引文。区分明确错误、待核查问题和可选补充。输出单个 JSON 对象，含 status、findings、candidates、evidence 和 action。status=ready 时一并给出 protected_items，列出必须保留的数字、单位、符号、图表与数据的对应关系、核心物理边界及证据限定。按原文顺序给出精炼的 candidates，每项含准确原文 before、经核实的候选文字 after 和证据定位 evidence。保留执笔所需的上下文，使 Neon 只凭本轮输出即可改写。need_sol 表示可通过一次定向检索核实关键问题，action 指明问题、允许的资料范围和完成条件。auto_fix 表示只需一次依据现有证据的修正，action 写出具体改动及证据。missing_evidence 表示现有材料无法支撑关键修改，并列出需要作者提供的材料。候选机制使用与证据相符的表述。"
         }
       },
       {
@@ -144,7 +145,7 @@
           "field": "status",
           "field_type": "string",
           "routes": {
-            "ready": "sol_prepare_revision",
+            "ready": "neon_revise_draft",
             "need_sol": "sol_search_once",
             "auto_fix": "sol_auto_fix_once"
           },
@@ -191,7 +192,7 @@
         "id": "astra_review_r2",
         "type": "model",
         "label": "Astra 复审一次",
-        "position": {"x": 1890, "y": 415},
+        "position": {"x": 1890, "y": 525},
         "config": {
           "role": "reviewer",
           "card_id": "astra",
@@ -202,14 +203,44 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "plan": "sol_revision_plan", "review_r1": "astra_review_r1", "search": "sol_search_once", "auto_fix": "sol_auto_fix_once"},
-          "system_prompt": "复核第一轮审阅和本轮的检索或修正。逐项确认哪些问题已解决、依据是什么、哪些主张要缩小或保留待核实。输出单个 JSON 对象，含 status、candidates、evidence 和 unresolved。本轮候选已有证据并可交作者选择时，返回 status=ready。其余使用 status=missing_evidence 并明确需要作者补足什么。保留经核实的候选措辞和必要限定。"
+          "system_prompt": "复核第一轮审阅和本轮的检索或修正。逐项确认哪些问题已解决、依据是什么、哪些主张要缩小或保留待核实。输出单个 JSON 对象，含 status、candidates、evidence 和 unresolved。证据足以支撑本轮候选时返回 status=ready，并在 protected_items 汇齐仍有效的首轮保护项和本轮核实的数字、单位、符号、图表与数据的对应关系、核心物理边界及证据限定。按原文顺序给出精炼的 candidates，每项含准确原文 before、复审后的候选文字 after 和证据定位 evidence。保留执笔所需的上下文，使 Neon 只凭本轮复审输出即可改写。证据不足时返回 status=missing_evidence 并明确需要作者补足什么。"
         }
       },
       {
         "id": "route_review_r2",
         "type": "router",
         "label": "复审通过或返回缺口",
-        "position": {"x": 2160, "y": 415},
+        "position": {"x": 2160, "y": 525},
+        "config": {
+          "field": "status",
+          "field_type": "string",
+          "routes": {"ready": "neon_revise_draft"},
+          "default": "final_revision_review"
+        }
+      },
+      {
+        "id": "neon_revise_draft",
+        "type": "model",
+        "label": "Neon 依据审阅结果执笔",
+        "position": {"x": 2700, "y": 415},
+        "config": {
+          "role": "planner",
+          "card_id": "neon",
+          "capability_preset": "read_only",
+          "reuse_agy_session": false,
+          "include_history": false,
+          "include_thread_context": false,
+          "parse_wrapped_json": true,
+          "validate_resolved_card": true,
+          "allowed_providers": ["agy_cli", "openai_compat"],
+          "system_prompt": "根据收到的一轮审阅输出和其中的 candidates 起草修订。按原稿语言和本轮范围直接陈述论点，删去防御性表述、重复免责套话和机械连接词。准确保留 protected_items、必要证据限定和影响结论的不利结果。区分观测、模型结果、候选机制和已验证机制，按证据强度表述主张。输出单个 JSON 对象，含 status、comparisons、reference_section 和 unresolved。comparisons 按原文顺序逐处给出 before（精确原文）、after（建议文字）、reason（改动理由）和 evidence（已有证据定位）。reference_section 按原文顺序组织本轮范围内的参考稿，沿用输入中的相关上下文。可核对且可交作者逐项选择时返回 status=ready。原文、关键事实或证据不足以支撑改写时返回 status=missing_evidence，并在 unresolved 中列明受影响的主张和所需材料。"
+        }
+      },
+      {
+        "id": "route_revise_draft",
+        "type": "router",
+        "label": "执笔完成或返回缺口",
+        "position": {"x": 2970, "y": 415},
         "config": {
           "field": "status",
           "field_type": "string",
@@ -260,7 +291,7 @@
           "include_thread_context": false,
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
-          "allowed_providers": ["agy_cli"],
+          "allowed_providers": ["agy_cli", "openai_compat"],
           "inputs": {"intake": "sol_intake", "facts": "astra_fact_check"},
           "system_prompt": "按作者自己的论证顺序、术语、语气和章节范围润色。先给逐处对照 comparisons，每项含原句、建议句、原因和出处，再给 reference_section，作为可读的轻度润色全节参考稿。按 Astra 核实的事实、数字、单位、公式、符号和证据限定组织措辞。删去空泛自谦和重复限定，保留研究范围。完整中文专题或章节通常以 1500–3000 字为目标，原稿较短或用户仅要局部修改时延续原有篇幅和结构。输出单个 JSON 对象，含 status、comparisons、reference_section 和 unresolved。status=ready 表示局部对照可以逐项送作者确认。缺口影响事实时返回 status=missing_evidence。"
         }
@@ -281,7 +312,7 @@
         "id": "sol_prepare_revision",
         "type": "model",
         "label": "Sol 整理作者逐项审批稿",
-        "position": {"x": 2430, "y": 525},
+        "position": {"x": 3240, "y": 525},
         "config": {
           "role": "executor",
           "card_id": "sol",
@@ -291,15 +322,15 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "inputs": {"intake": "sol_intake", "plan": "sol_revision_plan", "review_r1": "astra_review_r1", "review_r2": "astra_review_r2", "facts": "astra_fact_check", "polish": "neon_author_polish"},
-          "system_prompt": "把可核实候选整理为单个 JSON 审批稿。revise 采用复审候选（如已有复审）或首轮直接通过的候选。author_polish 采用 Neon 的逐处比较并保留参考全节 reference_section，遵照 Astra 的事实核查。准备好时包含 status=ready、operation_type（revise 或 author_polish）、source={path,sha256}、evidence={本地证据相对路径:SHA-256}、section_id、sequence、baselines 和 changes=[{id,before,after,reason,evidence},...]。sequence 是下一未使用的修订序号。baselines 必须包括 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {sha256,text}。manifest 或 changelog 尚不存在时用 null。以原始字节计算哈希并解码出完整 UTF-8 文本，保留换行。逐项使用在当前区段中只匹配一次、互不重叠的原文片段，before 和 after 保留确切文字。全节参考稿供比较，逐项批准的确切文本进入写入。将审核依据定位到已有文件和证据中的具体位置，保留复核意见、必要限定和不利结果。材料缺失、无可审批改动或替换匹配不唯一时返回 status=missing_evidence 和具体问题。所有步骤在只读权限内完成。"
+          "inputs": {"intake": "sol_intake", "review_r1": "astra_review_r1", "review_r2": "astra_review_r2", "draft": "neon_revise_draft", "facts": "astra_fact_check", "polish": "neon_author_polish"},
+          "system_prompt": "把可核实候选整理为单个 JSON 审批稿。revise 采用 neon_revise_draft 的逐处修改 comparisons 和 reference_section，逐项对照通过审查的一轮（有复审时用复审）的 protected_items 和证据。核查数字、单位、符号、图表与数据的对应关系、核心物理边界及必要证据限定。发现遗漏、改动或主张超出证据时返回 status=missing_evidence，并列明涉及的原文、拟稿偏差和核对依据。author_polish 采用 Neon 的逐处比较并保留参考全节 reference_section，遵照 Astra 的事实核查。准备好时包含 status=ready、operation_type（revise 或 author_polish）、source={path,sha256}、evidence={本地证据相对路径:SHA-256}、section_id、sequence、baselines、reference_section 和 changes=[{id,before,after,reason,evidence},...]。sequence 是下一未使用的修订序号。baselines 必须包括 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {sha256,text}。manifest 或 changelog 尚不存在时用 null。以原始字节计算哈希并解码出完整 UTF-8 文本，保留换行。逐项使用在当前区段中只匹配一次、互不重叠的原文片段，before 和 after 保留确切文字。参考稿供比较，逐项批准的确切文本进入写入。将审核依据定位到已有文件和证据中的具体位置，保留复核意见、必要限定和不利结果。材料缺失、无可审批改动或替换匹配不唯一时返回 status=missing_evidence 和具体问题。所有步骤在只读权限内完成。"
         }
       },
       {
         "id": "route_handoff",
         "type": "router",
         "label": "审批稿就绪后交给作者",
-        "position": {"x": 2700, "y": 525},
+        "position": {"x": 3510, "y": 525},
         "config": {
           "field": "status",
           "field_type": "string",
@@ -311,14 +342,14 @@
         "id": "final_revision_review",
         "type": "final_output",
         "label": "交付审阅发现和待补材料",
-        "position": {"x": 2970, "y": 915},
+        "position": {"x": 3780, "y": 915},
         "config": {}
       },
       {
         "id": "gate_author_decision",
         "type": "human_gate",
         "label": "作者审批拆分或逐项决定修订",
-        "position": {"x": 2970, "y": 315},
+        "position": {"x": 3780, "y": 315},
         "config": {
           "require_checkpoint_id": true,
           "prompt": "核对原稿路径、证据、具体改动和文件基线。完整拆分确认区段及范围后，可直接批准。修订或润色请在批准输入中填入 JSON 对象，包含 decisions 数组。每个改动 ID 必须有一项决定，decision 取 ACCEPT、MERGE 或 WAIVE。ACCEPT 采用建议文本，MERGE 通过 text 提供确切替换文本，WAIVE 保留原文并通过 reason 说明理由。可选择拒绝或要求继续调整。"
@@ -328,7 +359,7 @@
         "id": "sol_apply_write",
         "type": "model",
         "label": "Sol 应用已批准的改动并核验",
-        "position": {"x": 3240, "y": 315},
+        "position": {"x": 4050, "y": 315},
         "config": {
           "role": "executor",
           "card_id": "sol",
@@ -348,7 +379,7 @@
         "id": "final_written",
         "type": "final_output",
         "label": "交付写入和核验回执",
-        "position": {"x": 3510, "y": 315},
+        "position": {"x": 4320, "y": 315},
         "config": {}
       }
     ],
@@ -364,14 +395,14 @@
       {"id": "edge_09", "source": "route_partition", "target": "final_partition_preview"},
       {"id": "edge_10", "source": "sol_revision_plan", "target": "astra_review_r1"},
       {"id": "edge_11", "source": "astra_review_r1", "target": "route_review_r1"},
-      {"id": "edge_12", "source": "route_review_r1", "target": "sol_prepare_revision"},
+      {"id": "edge_12", "source": "route_review_r1", "target": "neon_revise_draft"},
       {"id": "edge_13", "source": "route_review_r1", "target": "sol_search_once"},
       {"id": "edge_14", "source": "route_review_r1", "target": "sol_auto_fix_once"},
       {"id": "edge_15", "source": "route_review_r1", "target": "final_revision_review"},
       {"id": "edge_16", "source": "sol_search_once", "target": "astra_review_r2"},
       {"id": "edge_17", "source": "sol_auto_fix_once", "target": "astra_review_r2"},
       {"id": "edge_18", "source": "astra_review_r2", "target": "route_review_r2"},
-      {"id": "edge_19", "source": "route_review_r2", "target": "sol_prepare_revision"},
+      {"id": "edge_19", "source": "route_review_r2", "target": "neon_revise_draft"},
       {"id": "edge_20", "source": "route_review_r2", "target": "final_revision_review"},
       {"id": "edge_21", "source": "astra_fact_check", "target": "route_facts"},
       {"id": "edge_22", "source": "route_facts", "target": "neon_author_polish"},
@@ -383,7 +414,10 @@
       {"id": "edge_28", "source": "route_handoff", "target": "gate_author_decision"},
       {"id": "edge_29", "source": "route_handoff", "target": "final_revision_review"},
       {"id": "edge_30", "source": "gate_author_decision", "target": "sol_apply_write"},
-      {"id": "edge_31", "source": "sol_apply_write", "target": "final_written"}
+      {"id": "edge_31", "source": "sol_apply_write", "target": "final_written"},
+      {"id": "edge_32", "source": "neon_revise_draft", "target": "route_revise_draft"},
+      {"id": "edge_33", "source": "route_revise_draft", "target": "sol_prepare_revision"},
+      {"id": "edge_34", "source": "route_revise_draft", "target": "final_revision_review"}
     ]
   }
 }

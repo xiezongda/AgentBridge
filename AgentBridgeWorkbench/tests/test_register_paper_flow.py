@@ -5,6 +5,7 @@ from contextlib import closing, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -56,7 +57,10 @@ class RegisterPaperFlowTests(unittest.TestCase):
                 "name": "My edited paper workflow", "workflow": existing["workflow"],
             }, group_ids=["custom"])
 
-        with patch.object(WorkbenchStore, "create_template", side_effect=AssertionError("must read first")):
+        with (
+            patch.object(WorkbenchStore, "create_template", side_effect=AssertionError("must read first")),
+            patch.object(WorkbenchStore, "update_template", side_effect=AssertionError("update requires opt-in")),
+        ):
             result = register_paper_flow.register(self.database)
         self.assertEqual(result, {
             "template_id": self.flow_id, "status": "preserved_modified",
@@ -65,6 +69,59 @@ class RegisterPaperFlowTests(unittest.TestCase):
         with closing(WorkbenchStore(self.database)) as store:
             self.assertEqual(store.get_template(self.flow_id), local)
             self.assertEqual(store.flow_group_map()[self.flow_id], ["custom"])
+
+    def test_cli_update_applies_packaged_fields_and_preserves_group_membership(self):
+        register_paper_flow.register(self.database)
+        with closing(WorkbenchStore(self.database)) as store:
+            existing = store.get_template(self.flow_id)
+            existing["workflow"]["schedule"]["max_calls_per_turn"] = 9
+            group = store.create_flow_group("Paper reviews")
+            group_ids = ["custom", group["id"]]
+            store.update_template(self.flow_id, {
+                "name": "My edited paper workflow",
+                "workflow": existing["workflow"],
+                "local_note": "Review group metadata",
+            }, group_ids=group_ids)
+
+        command = [
+            sys.executable, "-B", "-X", "utf8", str(ROOT / "scripts" / "register_paper_flow.py"),
+            "--db", str(self.database), "--update",
+        ]
+        for expected_result in (
+            {
+                "template_id": self.flow_id, "status": "updated",
+                "changed_fields": ["name", "workflow.schedule.max_calls_per_turn"],
+            },
+            {"template_id": self.flow_id, "status": "unchanged"},
+        ):
+            with self.subTest(status=expected_result["status"]):
+                completed = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=10)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout), expected_result)
+
+        with closing(WorkbenchStore(self.database)) as store:
+            expected = {**register_paper_flow.load_template(), "local_note": "Review group metadata"}
+            self.assertEqual(store.get_template(self.flow_id), expected)
+            self.assertEqual(store.flow_group_map()[self.flow_id], group_ids)
+
+    def test_update_on_ungrouped_v2_template_preserves_empty_groups(self):
+        with closing(WorkbenchStore(self.database)) as store:
+            blank = store.get_template("blank")
+            store.create_template({
+                "id": self.flow_id,
+                "name": "Legacy blank flow",
+                "workflow": blank["workflow"],
+            })
+            self.assertEqual(store.flow_group_map().get(self.flow_id, []), [])
+
+        preserved = register_paper_flow.register(self.database)
+        self.assertEqual(preserved["status"], "preserved_modified")
+        updated = register_paper_flow.register(self.database, update=True)
+        self.assertEqual(updated["status"], "updated")
+        repeated = register_paper_flow.register(self.database, update=True)
+        self.assertEqual(repeated["status"], "unchanged")
+        with closing(WorkbenchStore(self.database)) as store:
+            self.assertEqual(store.flow_group_map().get(self.flow_id, []), [])
 
     def test_concurrent_registration_creates_one_record(self):
         WorkbenchStore(self.database).close()

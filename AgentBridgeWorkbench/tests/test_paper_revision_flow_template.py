@@ -98,7 +98,7 @@ class PaperRevisionFlowTests(unittest.TestCase):
 
     def test_scope_limits_and_only_one_write_node(self):
         self.assertEqual(self.workflow["schedule"], {
-            "max_calls_per_turn": 8, "default_max_retries": 0,
+            "max_calls_per_turn": 10, "max_context_chars": 120000, "default_max_retries": 0,
             "omit_skipped_inputs": True, "fail_on_compaction": True,
         })
         models = {node["id"]: node["config"] for node in self.workflow["nodes"] if node["type"] == "model"}
@@ -110,9 +110,19 @@ class PaperRevisionFlowTests(unittest.TestCase):
             self.assertIs(config["include_history"], False)
             self.assertIs(config["parse_wrapped_json"], True)
             self.assertIs(config["validate_resolved_card"], True)
-            expected_provider = "agy_cli" if config["card_id"] == "neon" else "codex_cli"
-            self.assertEqual(config["allowed_providers"], [expected_provider])
-        self.assertIs(models["neon_author_polish"]["reuse_agy_session"], False)
+            providers = ["agy_cli", "openai_compat"] if config["card_id"] == "neon" else ["codex_cli"]
+            self.assertEqual(config["allowed_providers"], providers)
+        for node_id in ("neon_revise_draft", "neon_author_polish"):
+            config = models[node_id]
+            self.assertEqual(config["card_id"], "neon")
+            self.assertEqual(config["role"], "planner")
+            self.assertEqual(config["capability_preset"], "read_only")
+            self.assertIs(config["reuse_agy_session"], False)
+        self.assertNotIn("inputs", models["neon_revise_draft"])
+        self.assertEqual(models["sol_prepare_revision"]["inputs"], {
+            "intake": "sol_intake", "review_r1": "astra_review_r1", "review_r2": "astra_review_r2",
+            "draft": "neon_revise_draft", "facts": "astra_fact_check", "polish": "neon_author_polish",
+        })
         self.assertEqual(models["sol_apply_write"]["requires_gates"], ["gate_author_decision"])
         self.assertEqual(models["sol_apply_write"]["approval_handoff"], "readonly_record_v1")
         self.assertEqual(models["sol_apply_write"]["write_result_validation"], "receipt_v1")
@@ -176,27 +186,46 @@ class PaperRevisionFlowTests(unittest.TestCase):
         for sequence, (review_status, selected, input_name) in enumerate(branches, 1):
             with self.subTest(review_status=review_status):
                 new_text = f"第 {sequence} 次修订。"
+                comparison = {
+                    "before": current_text, "after": new_text, "reason": "聚焦论点", "evidence": "结果段",
+                }
+                draft = {"status": "ready", "comparisons": [comparison],
+                         "reference_section": f"# 引言\n{new_text}", "unresolved": []}
+                review_r1 = {"status": review_status, "protected_items": ["首轮证据限定"],
+                             "candidates": [{**comparison, "after": "首轮候选。"}]}
+                review_r2 = {"status": "ready", "protected_items": ["复审证据限定"],
+                             "candidates": [comparison]}
                 proposal = self.proposal(
                     "revise", section_id="intro", sequence=sequence,
-                    changes=[{"id": "c1", "before": current_text, "after": new_text}],
+                    changes=[{"id": "c1", **comparison}], reference_section=draft["reference_section"],
                     baselines={path: self.baseline(path) for path in (
                         "parts/intro.md", "paper_manifest.md", "revisions/changelog.md",
                     )},
                 )
                 pending = self.run_branch("revise", {
                     "sol_revision_plan": {"outline": "methods, results, conclusion"},
-                    "astra_review_r1": {"status": review_status},
+                    "astra_review_r1": review_r1,
                     "sol_search_once": {"evidence": "verified"},
                     "sol_auto_fix_once": {"fixes": "narrowed"},
-                    "astra_review_r2": {"status": "ready"},
+                    "astra_review_r2": review_r2,
+                    "neon_revise_draft": draft,
                     "sol_prepare_revision": proposal,
                 })
                 calls = ["sol_intake", "sol_revision_plan", "astra_review_r1"]
+                review_route, chosen_review = "route_review_r1", review_r1
+                prepare_inputs = {"intake": {"mode": "revise"}, "review_r1": review_r1, "draft": draft}
                 if selected:
                     calls.extend([selected, "astra_review_r2"])
                     payload = self.contexts["astra_review_r2"]["payload"]
                     self.assertEqual(set(payload) & {"search", "auto_fix"}, {input_name})
-                self.assertEqual(self.calls, [*calls, "sol_prepare_revision"])
+                    review_route, chosen_review = "route_review_r2", review_r2
+                    prepare_inputs["review_r2"] = review_r2
+                neon_context = self.contexts["neon_revise_draft"]
+                self.assertEqual(neon_context["upstream"], {review_route: chosen_review})
+                self.assertEqual(neon_context["payload"], chosen_review)
+                self.assertEqual(self.contexts["sol_prepare_revision"]["payload"], prepare_inputs)
+                calls.extend(["neon_revise_draft", "sol_prepare_revision"])
+                self.assertEqual(self.calls, calls)
                 self.assertEqual(pending["status"], "awaiting_human")
                 self.assertEqual(pending["preview"], proposal)
                 result = self.decide(
@@ -204,8 +233,8 @@ class PaperRevisionFlowTests(unittest.TestCase):
                     user_input={"decisions": [{"id": "c1", "decision": "ACCEPT"}]},
                 )
                 self.assertEqual(result["output"]["status"], "written")
-                self.assertEqual(self.calls, [*calls, "sol_prepare_revision", "sol_apply_write"])
-                self.assertLessEqual(result["checkpoint"]["calls_used"], 8)
+                self.assertEqual(self.calls, [*calls, "sol_apply_write"])
+                self.assertEqual(result["checkpoint"]["calls_used"], 8 if selected else 6)
                 self.assertEqual(part.read_bytes(), self.intro.replace("原有论证。".encode(), new_text.encode()))
                 self.assertEqual(self.source.read_bytes(), self.intro + self.results)
                 current_text = new_text
@@ -222,7 +251,29 @@ class PaperRevisionFlowTests(unittest.TestCase):
         self.assertEqual(result["output"], unresolved)
         self.assertEqual(self.calls, ["sol_intake", "sol_revision_plan", "astra_review_r1", "sol_search_once", "astra_review_r2"])
 
-    def test_author_polish_passes_facts_and_only_writes_approved_local_edit(self):
+    def test_neon_or_sol_evidence_gap_returns_review_without_entering_author_gate(self):
+        unresolved = {"status": "missing_evidence", "unresolved": ["单位与审查记录冲突"]}
+        review = {"status": "ready", "protected_items": ["单位 nm"], "candidates": [
+            {"before": "原有论证。", "after": "厚度为 10 nm。", "evidence": "表 1"},
+        ]}
+        draft = {"status": "ready", "comparisons": [
+            {"before": "原有论证。", "after": "厚度为 10 cm。", "reason": "改写", "evidence": "表 1"},
+        ], "reference_section": "厚度为 10 cm。", "unresolved": []}
+        for failing_node in ("neon_revise_draft", "sol_prepare_revision"):
+            with self.subTest(failing_node=failing_node):
+                responses = {"sol_revision_plan": {}, "astra_review_r1": review,
+                             "neon_revise_draft": draft}
+                responses[failing_node] = unresolved
+                result = self.run_branch("revise", responses)
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(result["output"], unresolved)
+                self.assertEqual(result["checkpoint"]["outputs"]["final_revision_review"], unresolved)
+                self.assertNotIn("awaiting_gate", result["checkpoint"])
+                self.assertEqual(self.calls[-1], failing_node)
+                self.assertFalse(self.approvals.exists())
+
+    def test_author_polish_accepts_compatible_provider_and_only_writes_approved_local_edit(self):
+        self.registry.upsert_card({"id": "neon", "provider": "openai_compat", "base_url": "https://example.test/v1"})
         part = self.project / "parts" / "intro.md"
         part.parent.mkdir()
         part.write_bytes(self.intro)
@@ -233,13 +284,18 @@ class PaperRevisionFlowTests(unittest.TestCase):
             "sha256": sha256(self.intro).hexdigest(), "text": self.intro.decode(),
         }
         facts = {"status": "ready", "protected_items": ["保持原有术语"]}
+        polish = {"status": "ready", "comparisons": [comparison], "reference_section": "润色参考全文。"}
         pending = self.run_branch("author_polish", {
             "astra_fact_check": facts,
-            "neon_author_polish": {"status": "ready", "comparisons": [comparison], "reference_section": "润色参考全文。"},
+            "neon_author_polish": polish,
             "sol_prepare_revision": proposal,
         })
         self.assertEqual(self.calls, ["sol_intake", "astra_fact_check", "neon_author_polish", "sol_prepare_revision"])
+        self.assertEqual(pending["checkpoint"]["active_bindings"]["neon_author_polish"]["provider"], "openai_compat")
         self.assertEqual(self.contexts["neon_author_polish"]["payload"]["facts"], facts)
+        self.assertEqual(self.contexts["sol_prepare_revision"]["payload"], {
+            "intake": {"mode": "author_polish"}, "facts": facts, "polish": polish,
+        })
         self.assertEqual(pending["preview"], proposal)
         author_choice = {"decisions": [{"id": "c1", "decision": "MERGE", "text": "作者决定。"}]}
         result = self.decide(pending, checkpoint_id=pending["checkpoint_id"],
