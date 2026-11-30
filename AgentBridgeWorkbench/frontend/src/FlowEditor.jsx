@@ -266,6 +266,11 @@ function NodeInspector({ node, workflow, models, registry, update, remove, renam
   if (isV3(workflow)) return <aside className="inspector">
     <div className="panel-heading"><h2>{nodeMeta[node.type]?.label ?? node.type}</h2><button className="icon-button danger" title="删除节点" onClick={remove}><Trash2 size={16} /></button></div>
     <V3NodeFields key={node.id} node={node} workflow={workflow} models={models} registry={registry} update={update} rename={rename} />
+    {node.type === 'model' && <div className="inspector-fields">
+      <OptionalFlag label="跨轮上下文" field="include_thread_context"
+        value={node.config?.include_thread_context ?? node.include_thread_context}
+        onChange={(value) => update('include_thread_context', value)} />
+    </div>}
   </aside>
   const config = node.config ?? {}
   const modelCard = models.find((card) => card.id === config.model_card_id)

@@ -7,13 +7,18 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from inspect import Parameter, signature
 import json
+from math import isfinite
+import os
+from pathlib import Path
 import re
+import stat
+from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
 from uuid import uuid4
 
 from .adapters import AdapterRegistry, agy_prompt_fits
-from .graph import REFERENCE_SCOPE, build_node_prompt, thread_model_nodes, validate_workflow
+from .graph import REFERENCE_SCOPE, build_node_prompt, thread_model_nodes, validate_v3_options, validate_workflow
 from .models import (
     DEFAULT_SCHEDULE, SCHEDULE_MINIMUMS, WORKSPACE_DEFAULTS, is_integer_at_least, model_timeout_s,
     normalize_workflow,
@@ -44,6 +49,9 @@ NODE_TYPES = frozenset({"user_input", "context", "model", "tool", "human_gate", 
 DECISIONS = ("approve", "reject", "revise")
 _MISSING = object()
 _ROLE_ID = re.compile(r"[a-z][a-z0-9_]*")
+_FENCE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$")
+_APPROVAL_SCHEMA = "readonly_record_v1"
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 _PERMISSION_FIELDS = {
     "agy_mode": ("agy_cli", "agy_mode"),
     "enable_plugins_and_skills": ("agy_cli", "enable_plugins_and_skills"),
@@ -63,7 +71,9 @@ _CONFIG_FIELDS = frozenset({
     "project_id", "profile", "tool_name",
     "payload", "requires_gates", "prompt", "prompt_summary", "field", "field_type", "routes",
     "default", "requires_verifier", "inputs", "text", "data", "capability_preset", "expert_overrides", "workspace",
-    "workdir", *_PERMISSION_FIELDS, *_LOCKED_WORKSPACE_FIELDS,
+    "workdir", "parse_wrapped_json", "include_thread_context", "validate_resolved_card", "allowed_providers",
+    "require_checkpoint_id", "approval_handoff", "write_result_validation",
+    *_PERMISSION_FIELDS, *_LOCKED_WORKSPACE_FIELDS,
 })
 _UNSUPPORTED_OVERRIDE_FIELDS = frozenset({
     "capabilities", "capability_overrides", "permissions", "permission_overrides", "workspace_overrides",
@@ -175,6 +185,28 @@ def _graph(workflow):
     return nodes, incoming, outgoing, order
 
 
+def _reachable_execution_nodes(nodes, incoming, order, active, state):
+    """Follow known router decisions and keep paths through pending gates eligible."""
+    reachable = set()
+    skipped = set(state["skipped"])
+    routes, decisions = state["route_targets"], state["decisions"]
+    for node_id in order:
+        if node_id not in active or node_id in skipped:
+            continue
+        sources = incoming[node_id]
+        if sources and not any(
+            source in reachable
+            and (nodes[source]["type"] != "router" or routes.get(source) == node_id)
+            for source in sources
+        ):
+            continue
+        if any(gate not in reachable or decisions.get(gate, {}).get("decision", "approve") != "approve"
+               for gate in nodes[node_id]["config"].get("requires_gates", [])):
+            continue
+        reachable.add(node_id)
+    return reachable
+
+
 def _validate_node(node, workflow):
     if not isinstance(node, dict):
         raise ValueError("Each node must be an object")
@@ -274,6 +306,7 @@ def validate_workflow_v3(workflow):
         raise ValueError("Workflow edges must be an array")
     for node in workflow["nodes"]:
         _validate_node(node, workflow)
+    validate_v3_options(workflow)
     node_ids = {node["id"] for node in workflow["nodes"]}
     if len(node_ids) != len(workflow["nodes"]):
         raise ValueError("Duplicate node ids")
@@ -329,6 +362,13 @@ def validate_workflow_v3(workflow):
             raise ValueError(f"Node {node_id}: requires_gates must name ancestor human gates")
         if kind == "tool" and not gates and _capabilities(workflow, config)["tool_policy"]["workspace_write"]:
             raise ValueError(f"Tool {node_id}: workspace write requires an ancestor human gate")
+        if config.get("approval_handoff") == _APPROVAL_SCHEMA:
+            settings = _capabilities(workflow, config)
+            can_write = (settings["tool_policy"]["workspace_write"] if kind == "tool"
+                         else settings["agy_cli"]["agy_mode"] == "accept-edits"
+                         or settings["codex_cli"]["sandbox_mode"] == "workspace-write")
+            if not can_write:
+                raise ValueError(f"Node {node_id}: approval_handoff requires workspace_edit capability")
     if not any(node["type"] == "final_output" for node in nodes.values()):
         raise ValueError("Workflow must contain a final_output node")
     return workflow
@@ -479,18 +519,119 @@ def _merge_overrides(saved, updates):
     return result
 
 
-def _structured(value):
-    if isinstance(value, str):
+def _unique_object(pairs):
+    result = {}
+    for key, item in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = item
+    return result
+
+
+def _reject_constant(value):
+    raise ValueError(f"Nonfinite JSON number: {value}")
+
+
+def _finite_number(value):
+    result = float(value)
+    if not isfinite(result):
+        _reject_constant(value)
+    return result
+
+
+def _strict_json(value):
+    return json.loads(value, object_pairs_hook=_unique_object, parse_constant=_reject_constant, parse_float=_finite_number)
+
+
+def _fenced_json(value):
+    """Separate prose from Markdown fences and select the final JSON fence."""
+    exterior = []
+    start = 0
+    opened = None
+    last_json = _MISSING
+    for match in _FENCE.finditer(value):
+        delimiter, info = match.groups()
+        if opened is None:
+            exterior.append(value[start:match.start()])
+            is_json = info.strip().lower() == "json"
+            opened = delimiter, match.end(), is_json
+            if is_json:
+                last_json = None
+        else:
+            marker, body_start, is_json = opened
+            if delimiter[0] == marker[0] and len(delimiter) >= len(marker) and not info.strip():
+                if is_json:
+                    last_json = value[body_start:match.start()]
+                opened = None
+                start = match.end()
+    if opened is None:
+        exterior.append(value[start:])
+    return last_json, exterior
+
+
+def _external_objects(value):
+    """Yield outer objects and reject unfinished or mismatched candidates."""
+    matching = {"{": "}", "[": "]"}
+    stack = []
+    quoted = escaped = False
+    for index, char in enumerate(value):
+        if not stack:
+            if char in matching:
+                start = index
+                stack.append(matching[char])
+            elif char in "}]":
+                raise ValueError("Mismatched JSON delimiters")
+            continue
+        if quoted:
+            if char == '"' and not escaped:
+                quoted = False
+            escaped = char == "\\" and not escaped
+        elif char == '"':
+            quoted = True
+        elif char in matching:
+            stack.append(matching[char])
+        elif char == stack[-1]:
+            stack.pop()
+            if not stack and value[start] == "{":
+                yield value[start:index + 1]
+        elif char in "}]":
+            raise ValueError("Mismatched JSON delimiters")
+    if stack:
+        raise ValueError("Unclosed JSON candidate")
+
+
+def _structured(value, *, parse_wrapped_json=False):
+    if not isinstance(value, str):
+        return value
+    try:
+        return _strict_json(value)
+    except (ValueError, RecursionError):
+        if not parse_wrapped_json:
+            return value
+    fence, exterior = _fenced_json(value)
+    if fence is not _MISSING:
+        if fence is None:
+            return value
         try:
-            return json.loads(value)
-        except ValueError:
-            pass
+            return _strict_json(fence)
+        except (ValueError, RecursionError):
+            return value
+    try:
+        candidates = (candidate for prose in exterior for candidate in _external_objects(prose))
+        candidate = next(candidates, None)
+        if candidate is not None and next(candidates, None) is None:
+            return _strict_json(candidate)
+    except (ValueError, RecursionError):
+        pass
     return value
 
 
 def _route(config, value):
-    selected = _structured(value)
-    for segment in config["field"].split("."):
+    parse_wrapped = config.get("parse_wrapped_json", False)
+    selected = _structured(value, parse_wrapped_json=parse_wrapped)
+    for index, segment in enumerate(config["field"].split(".")):
+        if index == 1 and parse_wrapped and config.get("inputs"):
+            selected = _structured(selected, parse_wrapped_json=True)
         selected = selected.get(segment, _MISSING) if isinstance(selected, dict) else _MISSING
     field_types = {"boolean": (bool,), "number": (int, float), "string": (str,), "null": (type(None),)}
     field_type = config.get("field_type")
@@ -498,11 +639,22 @@ def _route(config, value):
         return config.get("default")
     if isinstance(selected, str):
         key = selected
+    elif type(selected) is float and not isfinite(selected):
+        return config.get("default")
     elif selected is None or type(selected) in (bool, int, float):
         key = json.dumps(selected)
     else:
         return config.get("default")
     return config["routes"].get(key, config.get("default"))
+
+
+def _router_source(config, upstream):
+    first_field = config["field"].partition(".")[0]
+    if config.get("inputs"):
+        return config["inputs"].get(first_field)
+    if len(upstream) == 1:
+        return next(iter(upstream))
+    return first_field if first_field in upstream else None
 
 
 def _demo_model(node, resolved, prompt, context):
@@ -550,6 +702,160 @@ def _verification_passed(receipt):
 def _node_workdir(workflow, config, state):
     return (state["workdir"] or config.get("workdir") or (config.get("workspace") or {}).get("workdir")
             or (workflow.get("workspace") or {}).get("workdir") or workflow.get("workdir"))
+
+
+def _resolve_existing_dir(workdir):
+    if isinstance(workdir, (str, Path)) and str(workdir).strip():
+        try:
+            path = Path(workdir).expanduser().resolve(strict=True)
+            if path.is_dir():
+                return path
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return None
+
+
+def _gate_downstream_nodes(workflow, checkpoint, gate_id):
+    """Return active nodes reachable from gate_id once this gate is approved."""
+    nodes, incoming, _, order = _graph(workflow)
+    finals = [node_id for node_id in order if nodes[node_id]["type"] == "final_output"]
+    active = set(finals)
+    for node_id in reversed(order):
+        if node_id in active:
+            active.update(incoming[node_id])
+    skipped = set(checkpoint.get("skipped", ()))
+    routes = checkpoint.get("route_targets", {})
+    decisions = {**checkpoint.get("decisions", {}), gate_id: {"decision": "approve"}}
+    downstream = {gate_id}
+    for node_id in order:
+        if node_id == gate_id or node_id not in active or node_id in skipped:
+            continue
+        sources = incoming[node_id]
+        if not any(source in downstream and routes.get(source, node_id) == node_id for source in sources):
+            continue
+        if any(decisions.get(req, {}).get("decision", "approve") != "approve"
+               for req in nodes[node_id]["config"].get("requires_gates", [])):
+            continue
+        downstream.add(node_id)
+    downstream.discard(gate_id)
+    return [nodes[node_id] for node_id in order if node_id in downstream]
+
+
+def _approval_workdirs(workflow, checkpoint, *, require_live_workdir=False):
+    """Resolve all writer directories before claiming a gate or creating approval files."""
+    gate_id = checkpoint["awaiting_gate"]["node_id"]
+    workdirs = {}
+    for node in workflow["nodes"]:
+        config = node["config"]
+        if config.get("approval_handoff") != _APPROVAL_SCHEMA or config.get("requires_gates") != [gate_id]:
+            continue
+        path = _resolve_existing_dir(_node_workdir(workflow, config, checkpoint))
+        if path is not None:
+            workdirs[node["id"]] = path
+            continue
+        raise ValueError(f"Write approval for node {node['id']} requires an existing project directory (workdir).")
+    if require_live_workdir:
+        for node in _gate_downstream_nodes(workflow, checkpoint, gate_id):
+            config = node["config"]
+            preset = config.get("capability_preset", workflow.get("capability_preset", "read_only"))
+            needs_workdir = (
+                (node["type"] == "model" and preset == "workspace_edit" and gate_id in config.get("requires_gates", []))
+                or (node["type"] == "tool" and config.get("tool_name") == "run_verifier")
+            )
+            if needs_workdir and _resolve_existing_dir(_node_workdir(workflow, config, checkpoint)) is None:
+                raise ValueError(f"Write approval for node {node['id']} requires an existing project directory (workdir).")
+    return workdirs
+
+
+def _canonical_record(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _verify_frozen_record(path, expected_digest):
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+        raise ValueError("Approval record must be a read-only regular file")
+    content = path.read_bytes()
+    if sha256(content).hexdigest() != expected_digest:
+        raise ValueError("Approval record digest does not match the frozen approval")
+    return content
+
+
+def _publish_frozen_record(path, content, digest):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        if not os.path.lexists(path):
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            temporary.chmod(0o444)
+            try:
+                if os.name == "nt":
+                    temporary.rename(path)  # Windows rename cannot replace an existing destination.
+                else:
+                    os.link(temporary, path)
+            except FileExistsError:
+                pass
+        _verify_frozen_record(path, digest)
+    finally:
+        if temporary is not None and temporary.exists():
+            if os.name == "nt":
+                temporary.chmod(0o600)
+            temporary.unlink()
+
+
+def _freeze_approval(gate, decision, workdir, approval_dir):
+    root = Path(approval_dir).resolve() if approval_dir is not None else workdir / ".agentbridge-approvals"
+    if approval_dir is None and root.is_symlink():
+        raise ValueError("Project approval directory must not be a symbolic link")
+    record = {
+        "schema": _APPROVAL_SCHEMA,
+        "gate_id": gate["node_id"],
+        "checkpoint_id": gate["checkpoint_id"],
+        "workdir": str(workdir),
+        "preview": gate["preview"],
+        "user_choice": decision,
+    }
+    op_id = sha256(_canonical_record(record)).hexdigest()
+    content = _canonical_record({**record, "op_id": op_id})
+    record_sha256 = sha256(content).hexdigest()
+    path = root / f"{op_id}.json"
+    _publish_frozen_record(path, content, record_sha256)
+    return {
+        "schema": _APPROVAL_SCHEMA, "path": str(path), "op_id": op_id,
+        "record_sha256": record_sha256, "gate_id": gate["node_id"], "checkpoint_id": gate["checkpoint_id"],
+    }
+
+
+def _validate_write_approval(workflow, node_id, config, state):
+    approval = state.get("write_approvals", {}).get(node_id)
+    if not isinstance(approval, dict) or approval.get("schema") != _APPROVAL_SCHEMA:
+        raise ValueError("Missing frozen write approval")
+    op_id, digest, path = (approval.get(key) for key in ("op_id", "record_sha256", "path"))
+    if (not all(isinstance(value, str) and _SHA256.fullmatch(value) for value in (op_id, digest))
+            or not isinstance(path, str) or not Path(path).is_absolute() or Path(path).name != f"{op_id}.json"
+            or approval.get("gate_id") != config["requires_gates"][0]):
+        raise ValueError("Invalid frozen write approval reference")
+    record = _strict_json(_verify_frozen_record(Path(path), digest))
+    if (not isinstance(record, dict) or any(record.get(key) != approval.get(key)
+            for key in ("op_id", "schema", "checkpoint_id", "gate_id"))
+            or record.get("user_choice", {}).get("decision") != "approve"):
+        raise ValueError("Frozen approval record does not match the pending write")
+    workdir = _node_workdir(workflow, config, state)
+    if workdir is None or record.get("workdir") != str(Path(workdir).resolve()):
+        raise ValueError("Write workdir does not match the frozen approval")
+    return approval
+
+
+def _require_write_receipt(result, approval):
+    if not isinstance(result, dict) or result.get("status") != "written":
+        raise ValueError("Writer did not return a successful receipt_v1")
+    for field in ("op_id", "record_sha256"):
+        if result.get(field) != approval[field]:
+            raise ValueError(f"Writer receipt {field} does not match the frozen approval")
 
 
 def _build_zotero_template():
@@ -765,7 +1071,7 @@ class WorkflowV3Executor:
 
     def run(
         self, workflow, user_input, *, model_overrides=None, workdir=None, history=None, project_id=None,
-        flow_id=None, thread_context=None, continuation_context=None,
+        flow_id=None, thread_context=None, continuation_context=None, continuation_feedback=None,
     ):
         workflow = validate_workflow_v3(workflow)
         state = {
@@ -782,6 +1088,8 @@ class WorkflowV3Executor:
             state["thread_context"] = self._safe(thread_context)
         if continuation_context is not None:
             state["continuation_context"] = self._safe(continuation_context)
+        if continuation_feedback is not None:
+            state["continuation_feedback"] = self._safe(continuation_feedback)
         if thread_context is not None or continuation_context is not None:
             state["thread_context_nodes"] = sorted(thread_model_nodes(flow_id, workflow))
         return self._execute(workflow, state)
@@ -826,7 +1134,8 @@ class WorkflowV3Executor:
         })
         return self._execute(workflow, state)
 
-    def resume(self, workflow, checkpoint, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None):
+    def resume(self, workflow, checkpoint, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None,
+               approval_dir=None):
         if decision not in DECISIONS:
             raise ValueError("decision must be approve, reject, or revise")
         workflow = validate_workflow_v3(workflow)
@@ -836,6 +1145,9 @@ class WorkflowV3Executor:
         if checkpoint_id is not None and checkpoint_id != gate["checkpoint_id"]:
             raise ValueError("Stale checkpoint_id")
         node_id = gate["node_id"]
+        gate_node = next(node for node in workflow["nodes"] if node["id"] == node_id)
+        if gate_node["config"].get("require_checkpoint_id") and checkpoint_id is None:
+            raise ValueError("Pass the pending checkpoint_id to decide this human gate")
         incoming = _overrides(model_overrides)
         base_overrides = {
             slot: (
@@ -859,7 +1171,17 @@ class WorkflowV3Executor:
             run_id = _approved_zotero_run_id(workflow, state["outputs"], gate["preview"])
             if run_id is not None:
                 state["approved_run_id"] = run_id
-        state["outputs"][node_id] = gate["preview"]
+        workdirs = _approval_workdirs(workflow, checkpoint)
+        approved_writers = {
+            writer_id: _freeze_approval(gate, state["decisions"][node_id], workdir, approval_dir)
+            for writer_id, workdir in workdirs.items()
+        }
+        gate_output = gate["preview"]
+        if approved_writers:
+            state.setdefault("write_approvals", {}).update(approved_writers)
+            refs = next(iter(approved_writers.values())) if len(approved_writers) == 1 else approved_writers
+            gate_output = {"write_approval": refs}
+        state["outputs"][node_id] = gate_output
         return self._execute(workflow, state)
 
     @staticmethod
@@ -882,6 +1204,15 @@ class WorkflowV3Executor:
                 active.update(incoming[node_id])
         outputs, routes, trace = state["outputs"], state["route_targets"], state["trace"]
         skipped = set(state["skipped"])
+        reference_key = next((key for key in ("thread_context", "continuation_context") if state.get(key)), None)
+        reference_targets = {
+            node_id for node_id in state.get("thread_context_nodes", [])
+            if node_id in active and nodes[node_id]["type"] == "model"
+            and nodes[node_id]["config"].get("include_thread_context") is not False
+        }
+        if reference_key:
+            reference_targets.update(node_id for node_id in active if nodes[node_id]["type"] == "model"
+                                     and nodes[node_id]["config"].get("include_thread_context") is True)
         for node_id in order:
             if node_id not in active or node_id in outputs or node_id in skipped:
                 continue
@@ -925,7 +1256,11 @@ class WorkflowV3Executor:
             if not sources:
                 payload = state["user_input"]
             if config.get("inputs"):
-                payload = {key: outputs.get(source) for key, source in config["inputs"].items()}
+                omit_skipped = workflow.get("schedule", {}).get("omit_skipped_inputs", False)
+                payload = {
+                    key: outputs.get(source) for key, source in config["inputs"].items()
+                    if not omit_skipped or source in outputs
+                }
             if kind == "human_gate":
                 checkpoint_id = uuid4().hex
                 state["awaiting_gate"] = {
@@ -934,8 +1269,21 @@ class WorkflowV3Executor:
                 }
                 trace.append({"node_id": node_id, "type": kind, "event": "awaiting_human", "checkpoint_id": checkpoint_id})
                 return self._result(state, "awaiting_human")
+            node_reference = None
+            if kind == "model" and reference_key:
+                include_reference = config.get("include_thread_context")
+                if include_reference is None:
+                    include_reference = node_id in reference_targets
+                    if not include_reference and not (reference_targets and reference_targets.intersection(
+                        _reachable_execution_nodes(nodes, incoming, order, active, state)
+                    )):
+                        include_reference = state.setdefault("context_model_id", node_id) == node_id
+                if include_reference:
+                    node_reference = reference_key
             try:
-                value, details = self._invoke(workflow, node, payload, upstream, state, round_limits=round_limits)
+                value, details = self._invoke(
+                    workflow, node, payload, upstream, state, round_limits=round_limits, reference_key=node_reference,
+                )
             except Exception as exc:
                 error_text = sanitize_error_text(self._safe(str(exc) or type(exc).__name__))
                 state["failed_node"] = {
@@ -955,7 +1303,7 @@ class WorkflowV3Executor:
         output = next(iter(values.values())) if len(values) == 1 else values or None
         return self._result(state, "completed", output)
 
-    def _invoke(self, workflow, node, payload, upstream, state, *, round_limits):
+    def _invoke(self, workflow, node, payload, upstream, state, *, round_limits, reference_key=None):
         node_id, kind, config = node["id"], node["type"], node["config"]
         if kind == "user_input":
             return state["user_input"], {}
@@ -964,7 +1312,10 @@ class WorkflowV3Executor:
                 return config["text"], {}
             return {"input": payload, "context": config.get("data", {})}, {}
         if kind == "router":
-            target = _route(config, payload)
+            if _router_source(config, upstream) in state.get("invalid_structured_outputs", ()):
+                target = config.get("default")
+            else:
+                target = _route(config, payload)
             if verifier := config.get("requires_verifier"):
                 receipt = state["outputs"].get(verifier)
                 if not _verification_passed(receipt):
@@ -981,13 +1332,21 @@ class WorkflowV3Executor:
             return payload, {}
         capabilities = _capabilities(workflow, config)
         preset = config.get("capability_preset", workflow.get("capability_preset", "read_only"))
+        write_approval = None
+        if config.get("approval_handoff") == _APPROVAL_SCHEMA:
+            write_approval = _validate_write_approval(workflow, node_id, config, state)
         demo = workflow == ZOTERO_V3_TEMPLATE["workflow"]
         if kind == "tool":
             name = config["tool_name"]
             data = payload if isinstance(payload, dict) else {"input": payload}
             data = {**config.get("payload", {}), **data}
+            if write_approval:
+                data["write_approval"] = write_approval
             try:
                 result = self._invoke_tool(workflow, node, name, data, capabilities, state, demo=demo)
+                if config.get("write_result_validation") == "receipt_v1":
+                    _validate_write_approval(workflow, node_id, config, state)
+                    _require_write_receipt(result, write_approval)
             except Exception as exc:
                 raise RuntimeError(self._safe(str(exc) or type(exc).__name__)) from None
             return result, {
@@ -1008,6 +1367,8 @@ class WorkflowV3Executor:
         }
         if profile := config.get("profile", workflow.get("profile")):
             options["profile"] = profile
+        if config.get("validate_resolved_card") and "card_id" not in config:
+            options["include_role_card"] = True
         resolved = self.registry.resolve_role(role, **options)
         binding = self._safe({
             **{key: resolved[key] for key in ("role", "card_id", "model_id", "provider", "effort", "source")},
@@ -1022,14 +1383,14 @@ class WorkflowV3Executor:
             "human_feedback": state["decisions"], "capabilities": capabilities, "workdir": workdir,
             "history": state["history"] if config.get("include_history", True) else [],
         })
-        reference_key = next((key for key in ("thread_context", "continuation_context") if state.get(key)), None)
+        if write_approval:
+            context["write_approval"] = deepcopy(write_approval)
+        continuation_feedback = state.get("continuation_feedback")
+        if continuation_feedback is not None and state.get("continuation_feedback_node", node_id) == node_id:
+            context["continuation_feedback"] = deepcopy(continuation_feedback)
         if reference_key:
-            targets = state.get("thread_context_nodes", [])
-            if not targets:
-                targets = [state.setdefault("context_model_id", node_id)]
-            if node_id in targets:
-                context[reference_key] = deepcopy(state[reference_key])
-                context["reference_scope"] = REFERENCE_SCOPE
+            context[reference_key] = deepcopy(state[reference_key])
+            context["reference_scope"] = REFERENCE_SCOPE
         card = resolved["card"]
         metric_id = uuid4().hex
         meta = {"usage": normalize_usage(None), "prompt_chars": 0, "output_chars": 0, "started_at": started_at}
@@ -1056,7 +1417,19 @@ class WorkflowV3Executor:
         final_usage = None
         error_text = None
         launched = [False]
+
+        def mark_launch():
+            launched[0] = True
+            if "continuation_feedback" in context:
+                state.setdefault("continuation_feedback_node", node_id)
+
         try:
+            if config.get("validate_resolved_card"):
+                expected = config.get("card_id", resolved.get("role_card_id"))
+                if not expected or resolved["card_id"] != expected:
+                    raise ValueError(f"Resolved card does not match the configured role card: {expected!r}")
+            if "allowed_providers" in config and card["provider"] not in config["allowed_providers"]:
+                raise ValueError(f"Resolved provider {card['provider']!r} is outside allowed_providers")
             timeout_s = model_timeout_s(config, resolved.get("timeout_s"), workflow.get("schedule", {}))
             deadline = min(started + timeout_s, round_limits.deadline)
             if time.monotonic() >= deadline:
@@ -1067,34 +1440,31 @@ class WorkflowV3Executor:
                 max_chars = workflow.get("schedule", {}).get("max_context_chars", DEFAULT_SCHEDULE["max_context_chars"])
                 retry_note = state.get("retry_notes", {}).get(node_id)
                 fits = lambda prompt: len(prompt) <= max_chars
-                if "legacy_v2" in workflow:
-                    prompt_text = build_node_prompt(
-                        node, workflow, context["upstream"], context["history"], max_context_chars=max_chars,
-                        provider=card.get("provider"), thread_context=context.get("thread_context"),
-                        continuation_context=context.get("continuation_context"),
-                        human_feedback=self._compact_feedback(context["human_feedback"]),
-                        retry_note=retry_note, fits=fits,
-                    )["prompt"]
-                else:
-                    prompt_text = self._model_prompt(config, context, retry_note, max_chars, fits)
+                self._render_model_prompt(workflow, node, context, retry_note, max_chars, card["provider"], fits, meta)
                 if retry_note:
                     context["retry_note"] = retry_note
-                meta["prompt_chars"] = len(prompt_text)
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Model deadline exceeded before execution.")
                 round_limits.reserve_call()
-                launched[0] = True
+                mark_launch()
                 emit_running()
                 result = runner(deepcopy(node), resolved, config.get("system_prompt", ""), context)
                 out_text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
                 meta["output_chars"] = len(out_text)
+                if config.get("parse_wrapped_json") and isinstance(result, str):
+                    parsed = _structured(result, parse_wrapped_json=True)
+                    if isinstance(parsed, (dict, list)):
+                        result = parsed
             else:
                 result, final_usage = self._invoke_adapter(
                     workflow, node, resolved, context, meta, timeout_s=timeout_s, deadline=deadline,
                     on_start=emit_running, on_usage=emit_running,
                     on_recovery=lambda recovery: emit_running(recovery=recovery), state=state,
-                    round_limits=round_limits, on_launch=lambda: launched.__setitem__(0, True),
+                    round_limits=round_limits, on_launch=mark_launch,
                 )
+            if config.get("write_result_validation") == "receipt_v1":
+                _validate_write_approval(workflow, node_id, config, state)
+                _require_write_receipt(result, write_approval)
             safe_result = self._safe(result, card)
         except Exception as exc:
             failed_usage = getattr(exc, "usage", None)
@@ -1121,10 +1491,14 @@ class WorkflowV3Executor:
             "latency_ms": latency_ms,
             "prompt_chars": meta["prompt_chars"],
             "output_chars": meta["output_chars"],
+            **({"prompt_compacted": meta["prompt_compacted"]} if "prompt_compacted" in meta else {}),
+            **({"reference_entries_omitted": meta["reference_entries_omitted"]} if "reference_entries_omitted" in meta else {}),
             "model_launched": launched[0],
         }
         if failed:
             raise _ModelInvocationError(error_text, details) from None
+        if meta.get("invalid_structured_output"):
+            state.setdefault("invalid_structured_outputs", []).append(node_id)
         return safe_result, details
 
     def _emit_metric(
@@ -1249,13 +1623,16 @@ class WorkflowV3Executor:
         return compact
 
     @classmethod
-    def _model_prompt(cls, config, context, retry_note, max_chars, fits):
+    def _model_prompt(cls, config, context, retry_note, max_chars, fits, meta=None, strict=False):
         system = config.get("system_prompt", "")
         prefix = f"{system}\n\n" if system.strip() else ""
         payload = context["payload"]
         required = {"input": cls._compact_payload(payload, 2)}
         if context["human_feedback"]:
             required["human_feedback"] = cls._compact_feedback(context["human_feedback"])
+        for key in ("continuation_feedback", "write_approval"):
+            if key in context:
+                required[key] = context[key]
         if retry_note:
             required["retry_note"] = retry_note
         history = None
@@ -1272,7 +1649,11 @@ class WorkflowV3Executor:
             for count in range(len(reference), 0, -1):
                 candidate = render({**data, "reference_scope": REFERENCE_SCOPE, reference_key: reference[:count]})
                 if fits(candidate):
+                    if meta is not None and count < len(reference):
+                        meta["reference_entries_omitted"] = len(reference) - count
                     return candidate
+            if meta is not None and reference:
+                meta["reference_entries_omitted"] = len(reference)
             return prompt
 
         model_input = {**required, "input": payload}
@@ -1281,6 +1662,11 @@ class WorkflowV3Executor:
         prompt = render(model_input)
         if fits(prompt):
             return add_reference(model_input, prompt)
+        if meta is not None:
+            meta["prompt_compacted"] = True
+            meta["prompt_chars"] = len(prompt)
+        if strict:
+            raise ValueError(f"Required inputs exceed the workflow prompt budget ({max_chars} characters or provider limit)")
 
         best = render(required)
         if not fits(best):
@@ -1326,6 +1712,34 @@ class WorkflowV3Executor:
                 high = mid - 1
         return add_reference(best_data, best)
 
+    def _render_model_prompt(self, workflow, node, context, retry_note, max_chars, provider, fits, meta):
+        strict = workflow.get("schedule", {}).get("fail_on_compaction", False)
+        if strict:
+            meta["prompt_compacted"] = False
+        if "legacy_v2" not in workflow:
+            prompt = self._model_prompt(node["config"], context, retry_note, max_chars, fits, meta, strict)
+        else:
+            try:
+                rendered = build_node_prompt(
+                    node, workflow, context["upstream"], context["history"], max_context_chars=max_chars,
+                    provider=provider, thread_context=context.get("thread_context"),
+                    continuation_context=context.get("continuation_context"),
+                    human_feedback=self._compact_feedback(context["human_feedback"]),
+                    continuation_feedback=context.get("continuation_feedback"),
+                    write_approval=context.get("write_approval"),
+                    retry_note=retry_note, fits=fits, strict_compaction=strict,
+                )
+            except ValueError as exc:
+                if strict:
+                    meta["prompt_compacted"] = True
+                    meta["prompt_chars"] = getattr(exc, "prompt_chars", 0)
+                raise
+            prompt = rendered["prompt"]
+            if rendered["truncated"] and not strict:
+                meta["prompt_compacted"] = True
+        meta["prompt_chars"] = len(prompt)
+        return prompt
+
     def _invoke_adapter(
         self, workflow, node, resolved, context, meta, *, timeout_s, deadline,
         on_start, on_usage, on_recovery, state, round_limits, on_launch=None,
@@ -1364,19 +1778,7 @@ class WorkflowV3Executor:
             )
 
         retry_note = state.get("retry_notes", {}).get(node["id"])
-        if "legacy_v2" in workflow:
-            if {"thread_context", "continuation_context"}.intersection(state):
-                prompt = build_node_prompt(
-                    node, workflow, context["upstream"], context["history"], max_context_chars=max_chars,
-                    provider=provider, thread_context=context.get("thread_context"),
-                    continuation_context=context.get("continuation_context"),
-                    human_feedback=self._compact_feedback(context["human_feedback"]), retry_note=retry_note, fits=fits,
-                )["prompt"]
-            else:
-                prompt = self._unbound_converted_prompt(node, workflow, context, max_chars, provider, retry_note, fits)
-        else:
-            prompt = self._model_prompt(config, context, retry_note, max_chars, fits)
-        meta["prompt_chars"] = len(prompt)
+        prompt = self._render_model_prompt(workflow, node, context, retry_note, max_chars, provider, fits, meta)
         invoke = self.adapter_registry.invoke
         try:
             parameters = signature(invoke).parameters
@@ -1393,6 +1795,8 @@ class WorkflowV3Executor:
             else:
                 max_attempts = min(max_attempts, round_limits.calls_remaining)
         recovery_settings = {"deadline": deadline, "on_recovery": on_recovery}
+        if provider == "agy_cli" and workflow.get("schedule", {}).get("fail_on_compaction"):
+            recovery_settings["truncate_prompt"] = False
         if max_attempts is not None:
             recovery_settings["max_attempts"] = max_attempts
         reserve_in_adapter = "before_attempt" in parameters
@@ -1431,19 +1835,27 @@ class WorkflowV3Executor:
         if isinstance(result, dict) and "output_text" in result:
             output_text = result["output_text"]
             meta["output_chars"] = len(output_text or "")
-            if "legacy_v2" in workflow:
-                return output_text, usage
-            parsed = _structured(output_text)
+            if config.get("parse_wrapped_json"):
+                parsed = _structured(output_text, parse_wrapped_json=True)
+            elif "legacy_v2" in workflow or not isinstance(output_text, str):
+                parsed = output_text
+            else:
+                try:
+                    parsed = _strict_json(output_text)
+                except (ValueError, RecursionError):
+                    try:
+                        parsed = json.loads(output_text)
+                    except (ValueError, RecursionError):
+                        parsed = output_text
+                    if isinstance(parsed, (dict, list)):
+                        # Keep legacy values available to downstream consumers, but routing must
+                        # distinguish them from strictly parsed values after duplicate keys collapse.
+                        meta["invalid_structured_output"] = True
+                        try:
+                            _prompt_json(parsed)
+                        except (ValueError, RecursionError):
+                            parsed = output_text
             return (parsed if isinstance(parsed, (dict, list)) else output_text), usage
         raw_out = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         meta["output_chars"] = len(raw_out)
         return result, usage
-
-    @classmethod
-    def _unbound_converted_prompt(cls, node, workflow, context, max_chars, provider, retry_note, fits):
-        """Keep the V2 prompt layout while enforcing budget on rendered required sections."""
-        return build_node_prompt(
-            node, workflow, context["upstream"], context["history"], max_context_chars=max_chars,
-            provider=provider, human_feedback=cls._compact_feedback(context["human_feedback"]),
-            retry_note=retry_note, fits=fits,
-        )["prompt"]

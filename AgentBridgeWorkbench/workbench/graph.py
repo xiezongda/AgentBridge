@@ -9,6 +9,7 @@ from .models import (
     EFFORTS,
     FAILURE_POLICIES,
     NODE_TYPES,
+    PROVIDERS,
     SANDBOX_MODES,
     SCHEDULE_MINIMUMS,
     has_choice,
@@ -20,6 +21,12 @@ from .models import (
 
 
 REFERENCE_SCOPE = "Use prior turns as background only. Follow the current request, workflow instructions, and gate approval."
+
+
+class PromptCompactionError(ValueError):
+    def __init__(self, prompt_chars):
+        super().__init__("Required inputs exceed the workflow prompt budget")
+        self.prompt_chars = prompt_chars
 
 
 def _nonempty_text(value):
@@ -48,6 +55,54 @@ def _validate_schedule(workflow, errors):
             errors.append(f"schedule.{field} must be an integer >= {minimum}")
     if not has_choice(schedule["failure_policy"], FAILURE_POLICIES):
         errors.append("schedule.failure_policy must be stop_on_error or continue_on_error")
+
+
+def validate_v3_options(workflow):
+    """Validate opt-in V3 settings without normalizing away omitted fields."""
+    schedule = workflow.get("schedule", {})
+    for field in ("omit_skipped_inputs", "fail_on_compaction"):
+        if field in schedule and type(schedule[field]) is not bool:
+            raise ValueError(f"schedule.{field} must be a boolean")
+
+    nodes = {node["id"]: node for node in workflow["nodes"]}
+    boolean_options = {
+        "parse_wrapped_json": ("model", "router"),
+        "include_thread_context": ("model",),
+        "validate_resolved_card": ("model",),
+        "require_checkpoint_id": ("human_gate",),
+    }
+    for node_id, node in nodes.items():
+        kind, config = node["type"], node["config"]
+        prefix = f"Node {node_id}"
+        for field, field_kinds in boolean_options.items():
+            if field not in config:
+                continue
+            if kind not in field_kinds or type(config[field]) is not bool:
+                raise ValueError(f"{prefix}: {field} must be a boolean on {' or '.join(field_kinds)} nodes")
+
+        if "allowed_providers" in config or config.get("validate_resolved_card"):
+            providers = config.get("allowed_providers")
+            if (kind != "model" or not isinstance(providers, list) or not providers
+                    or not all(has_choice(provider, PROVIDERS) for provider in providers)
+                    or len(providers) != len(set(providers))):
+                raise ValueError(f"{prefix}: allowed_providers must be a nonempty list of distinct model providers")
+
+        handoff = config.get("approval_handoff", "off")
+        validation = config.get("write_result_validation", "off")
+        if handoff not in ("off", "readonly_record_v1"):
+            raise ValueError(f"{prefix}: invalid approval_handoff")
+        if validation not in ("off", "receipt_v1"):
+            raise ValueError(f"{prefix}: invalid write_result_validation")
+        if ({"approval_handoff", "write_result_validation"} & config.keys()) and kind not in {"model", "tool"}:
+            raise ValueError(f"{prefix}: approval handoff and receipt validation require a model or tool node")
+        if validation == "receipt_v1" and handoff != "readonly_record_v1":
+            raise ValueError(f"{prefix}: write_result_validation receipt_v1 requires approval_handoff readonly_record_v1")
+        if handoff == "readonly_record_v1":
+            gates = config.get("requires_gates", [])
+            if (not isinstance(gates, list) or len(gates) != 1 or not isinstance(gates[0], str)
+                    or nodes.get(gates[0], {}).get("type") != "human_gate"
+                    or not nodes[gates[0]]["config"].get("require_checkpoint_id")):
+                raise ValueError(f"{prefix}: readonly_record_v1 requires one human gate with require_checkpoint_id")
 
 
 def _validate_workspace(workflow, errors):
@@ -252,6 +307,7 @@ def thread_model_nodes(flow_id, workflow):
 def build_node_prompt(
     node, workflow, upstream_outputs, conversation_history, *, max_context_chars, provider=None,
     thread_context=None, continuation_context=None, human_feedback=None, retry_note=None, fits=None,
+    continuation_feedback=None, write_approval=None, strict_compaction=False,
 ):
     """Build a node prompt from its current inputs and the selected conversation turns."""
     config = node_config(node)
@@ -273,9 +329,13 @@ def build_node_prompt(
         sections.append("[Current conversation history]\n" + "\n\n".join(map(_history_text, history)))
     limit = min(max_context_chars, 14000) if provider == "agy_cli" else max_context_chars
     reference = thread_context or continuation_context
-    if reference or human_feedback or retry_note or fits is not None:
+    if any((reference, human_feedback, retry_note, continuation_feedback, write_approval, strict_compaction)) or fits is not None:
         label = "Shared thread history" if thread_context else "Same-session continuation"
-        prompt, truncated = _fit_node_prompt(system, sections, reference, label, human_feedback, retry_note, limit, fits)
+        prompt, truncated = _fit_node_prompt(
+            system, sections, reference, label, human_feedback, retry_note, limit, fits,
+            continuation_feedback=continuation_feedback, write_approval=write_approval,
+            strict_compaction=strict_compaction,
+        )
     else:
         prompt, truncated = truncate_context("\n\n".join(filter(None, [system, *sections])), limit)
     return {
@@ -286,7 +346,10 @@ def build_node_prompt(
     }
 
 
-def _fit_node_prompt(system, sections, reference, label, human_feedback, retry_note, limit, fits):
+def _fit_node_prompt(
+    system, sections, reference, label, human_feedback, retry_note, limit, fits, *,
+    continuation_feedback=None, write_approval=None, strict_compaction=False,
+):
     def join(*parts):
         return "\n\n".join(filter(None, parts))
 
@@ -297,14 +360,32 @@ def _fit_node_prompt(system, sections, reference, label, human_feedback, retry_n
         "[Human feedback]\n" + json.dumps(human_feedback, ensure_ascii=False, separators=(",", ":"))
         if human_feedback else ""
     )
+    previous_decision = (
+        "[Previous gate feedback]\n" + json.dumps(continuation_feedback, ensure_ascii=False, separators=(",", ":"))
+        if continuation_feedback else ""
+    )
+    approval = (
+        "[Write approval]\n" + json.dumps(write_approval, ensure_ascii=False, separators=(",", ":"))
+        if write_approval else ""
+    )
     retry = f"Retry instructions:\n{retry_note}" if retry_note else ""
-    tail = join(feedback, retry)
+    tail = join(feedback, previous_decision, approval, retry)
     active = join(system, *sections)
     reference_label = f"[{label}]\n{REFERENCE_SCOPE}\n"
     reference_text = reference_label + "\n\n".join(reference) if reference else ""
     prompt = join(active, reference_text, tail)
     if within_budget(prompt):
         return prompt, False
+
+    if strict_compaction:
+        required = join(active, tail)
+        if not within_budget(required):
+            raise PromptCompactionError(len(required))
+        for count in range(len(reference or ()) - 1, 0, -1):
+            candidate = join(active, reference_label + "\n\n".join(reference[:count]), tail)
+            if within_budget(candidate):
+                return candidate, True
+        return required, True
 
     required = join(system, tail)
     if not within_budget(required):

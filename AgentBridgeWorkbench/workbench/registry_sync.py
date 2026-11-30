@@ -562,7 +562,7 @@ class SharedRegistryBridge:
         return self._apply_profile(name, bindings, activate=False)
 
     def resolve_role(self, role, *, project_id=None, card_override=None, effort_override=None, profile=None,
-                     workbench_cards=()):
+                     workbench_cards=(), include_role_card=False):
         """Return effective settings and the internal adapter card with its credentials."""
         if role is not None:
             _identifier(role, "role")
@@ -599,7 +599,8 @@ class SharedRegistryBridge:
         return {"role": role, "card_id": card_id, "provider": card["provider"], "model_id": card["model_id"],
                 "executable": card.get("executable"), "effort": effort, "timeout_s": card["timeout_s"],
                 "card": card, "card_redacted": _display_card(card, _Redactor(_card_secrets(catalog.values()))),
-                "source": source, "effort_source": effort_source}
+                "source": source, "effort_source": effort_source,
+                **({"role_card_id": binding.get("card_id")} if include_role_card else {})}
 
     def sync_with_workbench_store(self, store):
         """Publish local-only cards and use shared settings when an ID exists on both sides."""

@@ -323,7 +323,7 @@ def agy_prompt_fits(card, prompt, *, effort, timeout_s, resume_conversation_id=N
 def build_agy_command(
     executable, model_id, prompt, timeout_s, *, agy_project=None, extra_dirs=None,
     agy_mode="plan", enable_plugins_and_skills=False, effort=None, agy_agent=None,
-    prompt_note="", resume_conversation_id=None,
+    prompt_note="", resume_conversation_id=None, truncate_prompt=True,
 ):
     """Bound the full Windows command line while keeping the final CLI note intact."""
     args, prompt = _agy_command_parts(
@@ -335,6 +335,8 @@ def build_agy_command(
     full_prompt = prompt + note
     if _agy_command_fits(args, full_prompt):
         return [*args, full_prompt]
+    if not truncate_prompt:
+        raise ValueError("AGY prompt exceeds the escaped Windows command limit (strict prompt mode)")
 
     suffix = f"\n{_TRUNCATION_MARKER}{note}"
     if _windows_command_length([*args, suffix]) >= _AGY_ARGV_LIMIT:
@@ -1484,7 +1486,7 @@ class AdapterRegistry:
     def invoke(
         self, card, prompt, *, effort, timeout_s, sandbox_mode, workdir=None,
         node_id=None, on_usage=None, resume_conversation_id=None, deadline=None, on_recovery=None,
-        max_attempts=None, before_attempt=None,
+        max_attempts=None, before_attempt=None, truncate_prompt=True,
     ):
         invocation = _Invocation(card, timeout_s, deadline, max_attempts, before_attempt, on_usage, on_recovery)
         workdir = workdir if workdir is not None else card.get("workdir")
@@ -1496,6 +1498,7 @@ class AdapterRegistry:
             elif invocation.provider == "agy_cli":
                 result = self._invoke_agy(
                     card, prompt, effort, sandbox_mode, workdir, node_id, resume_conversation_id, invocation,
+                    truncate_prompt=truncate_prompt,
                 )
             elif invocation.provider == "codex_cli":
                 result = self._invoke_codex(card, prompt, effort, sandbox_mode, workdir, node_id, invocation)
@@ -1512,7 +1515,8 @@ class AdapterRegistry:
             invocation.emit("exhausted")
             raise
 
-    def _invoke_agy(self, card, prompt, effort, sandbox_mode, workdir, node_id, conversation_id, invocation):
+    def _invoke_agy(self, card, prompt, effort, sandbox_mode, workdir, node_id, conversation_id, invocation,
+                    *, truncate_prompt=True):
         note = _agy_prompt_note(card)
         can_replay = (card.get("agy_mode") or "plan") == "plan" and sandbox_mode == "read-only"
         if not can_replay:
@@ -1524,7 +1528,7 @@ class AdapterRegistry:
             # AGY takes whole seconds. The subprocess enforces the precise remaining bound.
             argv = build_agy_command(
                 card["executable"], card["model_id"], prompt, max(1, int(remaining)),
-                prompt_note=note, **_agy_card_options(card, effort, conversation_id),
+                prompt_note=note, truncate_prompt=truncate_prompt, **_agy_card_options(card, effort, conversation_id),
             )
             invocation.start_attempt()
             try:

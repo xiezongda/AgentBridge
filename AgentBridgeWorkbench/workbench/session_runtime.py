@@ -16,12 +16,13 @@ from .storage import ConflictError
 from .telemetry import normalize_usage, summarize_metrics, summarize_trace_usage
 from .tool_plugins import ToolPluginRegistry
 from .workflow_v3 import (
-    DECISIONS, ZOTERO_V3_TEMPLATE, WorkflowNodeExecutionError, WorkflowV3Executor, _json_data,
+    DECISIONS, ZOTERO_V3_TEMPLATE, WorkflowNodeExecutionError, WorkflowV3Executor, _approval_workdirs, _json_data,
     _overrides, _prompt_json, validate_workflow_v3,
 )
 
 
 _LEGACY_FLOW_CATEGORIES = ("literature", "research", "engineering", "custom")
+_CONTINUABLE_STATUSES = frozenset({"completed", "partial", "revision_requested"})
 _CONTEXT_TURNS = 3
 _CONTEXT_ITEM_CHARS = 768
 _CONTEXT_CHARS = 2400
@@ -370,7 +371,7 @@ class SessionRuntime:
             "awaiting_gate": gate or None, "gate_id": gate.get("node_id"),
             "prompt_summary": gate.get("prompt_summary"), "preview": gate.get("preview"),
             "failed_node": failed_node, "can_retry": can_retry,
-            "can_continue": record["status"] in {"completed", "partial"},
+            "can_continue": record["status"] in _CONTINUABLE_STATUSES,
             "created_at": metadata["created_at"], "turn": metadata["turn"], "history": metadata["history"],
             "gate_decisions": metadata.get("gate_decisions", []),
             "error_message": metadata.get("error_message"),
@@ -476,6 +477,7 @@ class SessionRuntime:
                 workdir=metadata["workdir"], history=history, project_id=metadata.get("project_id"),
                 flow_id=record["flow_id"], thread_context=metadata.get("thread_context"),
                 continuation_context=metadata.get("continuation_context"),
+                continuation_feedback=metadata.get("continuation_feedback"),
             )
         return self._run_legacy(record, user_input, overrides)
 
@@ -542,6 +544,9 @@ class SessionRuntime:
             gate = checkpoint["awaiting_gate"]
             if gate["checkpoint_id"] != record["checkpoint_id"]:
                 raise ConflictError("Stored checkpoint no longer matches the pending human gate")
+            gate_config = next(node["config"] for node in workflow["nodes"] if node["id"] == gate["node_id"])
+            if checkpoint_id is None and gate_config.get("require_checkpoint_id"):
+                raise ConflictError("Pass the pending checkpoint_id to decide this human gate")
             if (checkpoint_id is None and decision == "approve" and gate["node_id"] == "gate_confirm_write"
                     and workflow != ZOTERO_V3_TEMPLATE["workflow"] and any(
                         node["type"] == "tool" and node["config"].get("tool_name") in {"zotero_apply", "zotero_figure_apply"}
@@ -550,16 +555,23 @@ class SessionRuntime:
                 raise ConflictError("Pass the pending checkpoint_id to approve a Zotero write preview")
             overrides = self._model_overrides(workflow, model_overrides)
             user_input = self._safe(user_input)
+            approval_options = {}
+            if decision == "approve":
+                live_tools = (
+                    self.executor.tool_runner is None
+                    and self.store.get_tool_settings().get("zotero_mode") == "live"
+                )
+                if _approval_workdirs(workflow, checkpoint, require_live_workdir=live_tools):
+                    approval_options["approval_dir"] = self.registry.path.resolve().parent / ".agentbridge-approvals"
             pending_id = record["checkpoint_id"]
             record["metadata"].setdefault("gate_decisions", []).append({
                 "checkpoint_id": pending_id, "gate_id": gate["node_id"],
                 "decision": decision, "user_input": user_input,
             })
-
             def execute():
                 return self.executor.resume(
                     workflow, checkpoint, decision=decision, checkpoint_id=pending_id,
-                    user_input=user_input, model_overrides=overrides,
+                    user_input=user_input, model_overrides=overrides, **approval_options,
                 )
         elif record["status"] in {"completed", "partial"} and checkpoint_id is None and decision == "approve" and _new_input(user_input):
             return self._continue(record, user_input, model_overrides, legacy_resume=True)
@@ -576,9 +588,24 @@ class SessionRuntime:
         """Run a fresh turn with this session's workflow snapshot and a new context snapshot."""
         return self._continue(self._get(session_id), user_input, model_overrides, harness=harness)
 
+    @staticmethod
+    def _revision_feedback(record):
+        """Find the decision that ended this turn, scoped to its exact gate claim."""
+        event = next((event for event in reversed(record["trace"])
+                      if event.get("type") == "human_gate" and event.get("event") == "decision"), None)
+        if not event or event.get("decision") != "revise":
+            return None
+        metadata = record["metadata"]
+        for decision in reversed(metadata.get("gate_decisions", [])):
+            if (decision["gate_id"] == event["node_id"]
+                    and decision["checkpoint_id"] == event["checkpoint_id"]
+                    and decision["decision"] == "revise"):
+                return {**decision, "source_turn": metadata["turn"]}
+        return None
+
     def _continue(self, record, user_input, model_overrides, *, harness=None, legacy_resume=False):
-        if record["status"] not in {"completed", "partial"}:
-            raise ConflictError("Only a completed or partial session can start another turn.")
+        if record["status"] not in _CONTINUABLE_STATUSES:
+            raise ConflictError("Only completed, partial, or revision-requested sessions can start another turn.")
         user_input = self._safe(user_input)
         if record["workflow_snapshot"].get("format_version") != 3:
             if not isinstance(user_input, str) or not user_input.strip():
@@ -587,6 +614,12 @@ class SessionRuntime:
             raise ValueError("A non-empty user input is required to continue a session.")
         overrides = self._model_overrides(record["workflow_snapshot"], model_overrides)
         metadata = record["metadata"]
+        metadata.pop("continuation_feedback", None)
+        if record["status"] == "revision_requested":
+            feedback = self._revision_feedback(record)
+            if feedback is not None:
+                metadata["continuation_feedback"] = feedback
+        metadata.pop("continuation_context", None)
         if harness is not None:
             metadata["harness"] = self._harness(harness)
         thread_id = metadata.get("thread_id")
@@ -602,9 +635,6 @@ class SessionRuntime:
                 summary, deliverables = _output_details(turn["final_response"])
                 excerpts.append(_reference_excerpt(turn["user_message"], summary, deliverables))
             metadata["continuation_context"] = _bounded_reference(excerpts)
-        else:
-            metadata.pop("continuation_context", None)
-
         metadata["turn"] += 1
         metadata["history"].append({"user_message": user_input})
         record.update(status="running", checkpoint_id=None, checkpoint=None, trace=[], active_bindings={}, output=None)

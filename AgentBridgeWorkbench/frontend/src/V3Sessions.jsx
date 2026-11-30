@@ -93,7 +93,8 @@ function SessionDetail({ session, models, busy, resume, retry, continueTurn, thr
   const checkpointId = session.checkpoint_id ?? gate?.checkpoint_id
   const pending = session.status === 'awaiting_human'
   const canRetry = Boolean(session.can_retry && session.status === 'failed')
-  const canContinue = session.can_continue ?? ['completed', 'partial'].includes(session.status)
+  const revisionRequested = session.status === 'revision_requested'
+  const canContinue = session.can_continue ?? (revisionRequested || ['completed', 'partial'].includes(session.status))
   const gateId = session.gate_id ?? gate?.gate_id ?? gate?.node_id
   const prompt = session.prompt_summary ?? gate?.prompt_summary
   const usage = session.usage_summary
@@ -161,13 +162,44 @@ function SessionDetail({ session, models, busy, resume, retry, continueTurn, thr
       event.preventDefault()
       if (!busy && nextInput.trim() && await continueTurn(nextInput)) setNextInput('')
     }}>
-      <label>下一轮输入<textarea rows={3} value={nextInput} onChange={(event) => setNextInput(event.target.value)} disabled={busy} required /></label>
+      <label>下一轮输入<textarea rows={3} value={nextInput} onChange={(event) => setNextInput(event.target.value)} disabled={busy} required
+        placeholder={revisionRequested ? '补充修改要求。上一轮的审批意见会自动带入。' : undefined} /></label>
       <div className="v3-actions"><button className="primary-button" disabled={busy || !nextInput.trim()}><Play size={15} />开始下一轮</button></div>
     </form>}
   </article>
 }
 
 const draftId = '__v3_draft__'
+
+function approvalWorkdirField(flow) {
+  if (!flow) return {}
+  const workflow = flow.workflow
+  if (!Array.isArray(workflow?.nodes)) return {
+    placeholder: '填写本机项目目录',
+    hint: '审批写入需要已存在的项目目录。请确认流程或写入节点已配置目录，或在此填写。',
+  }
+
+  const writerConfigs = workflow.nodes.flatMap((node) => {
+    const config = { ...node, ...node.config }
+    const preset = config.capability_preset || workflow.capability_preset || 'read_only'
+    const gatedWorkspaceModel = node.type === 'model' && preset === 'workspace_edit' && Array.isArray(config.requires_gates) && config.requires_gates.length > 0
+    const verifierTool = node.type === 'tool' && config.tool_name === 'run_verifier'
+    const handoffWriter = (node.type === 'model' || node.type === 'tool') && config.approval_handoff === 'readonly_record_v1'
+    return handoffWriter || gatedWorkspaceModel || verifierTool ? [config] : []
+  })
+  if (writerConfigs.length === 0) return {}
+
+  const workflowWorkdir = workflow.workspace?.workdir || workflow.workdir
+  const missingWorkdir = writerConfigs.some((config) => !(config.workdir || config.workspace?.workdir || workflowWorkdir))
+  if (missingWorkdir) return {
+    placeholder: '填写已存在的项目目录',
+    hint: '此流程的审批写入需要工作目录。请在启动会话前填写本机已存在的项目目录。',
+  }
+  return {
+    placeholder: '可留空，沿用已配置的目录',
+    hint: '审批写入沿用流程或节点配置的目录。填写此处可为本次会话指定其他目录。目录须在本机存在。',
+  }
+}
 
 export default function V3Sessions({ draft, onOpen, onBack, entry }) {
   const [flows, setFlows] = useState([])
@@ -194,6 +226,7 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
   const [executionStartedAt, setExecutionStartedAt] = useState(null)
   const [error, setError] = useState('')
   const chosen = (flowId === draftId && draft ? { id: draftId, workflow: draft.workflow } : flows.find((flow) => flow.id === flowId)) ?? flows[0]
+  const { placeholder: workdirPlaceholder = '可留空，使用默认目录', hint: workdirHint } = approvalWorkdirField(chosen)
   const selectedSessionId = session?.session_id
   const runningSessions = session?.status === 'running' || sessions?.some((record) => record.status === 'running')
   const now = useElapsedClock(executionStartedAt != null)
@@ -457,8 +490,12 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
           thread={threadInfo?.id === threadId ? threadInfo.thread : null}
           error={threadInfo?.id === threadId ? threadInfo.error : ''} />}
         <label>用户输入<textarea rows={3} value={input} onChange={(event) => setInput(event.target.value)} /></label>
-        <label>工作目录<input value={workdir} onChange={(event) => setWorkdir(event.target.value)} placeholder="可留空，使用默认目录" /></label>
-        {registry && chosen?.workflow?.nodes.some((node) => node.type === 'model') && <details className="v3-node-options">
+        <div>
+          <label>工作目录<input value={workdir} onChange={(event) => setWorkdir(event.target.value)}
+            placeholder={workdirPlaceholder} aria-describedby={workdirHint ? 'run-workdir-hint' : undefined} /></label>
+          {workdirHint && <small id="run-workdir-hint">{workdirHint}</small>}
+        </div>
+        {registry && chosen?.workflow?.nodes?.some((node) => node.type === 'model') && <details className="v3-node-options">
           <summary>流程默认模型和推理等级</summary>
           <ModelEfforts rows={chosen.workflow.nodes.filter((node) => node.type === 'model').map((node) => ({
             id: node.id, label: node.label,

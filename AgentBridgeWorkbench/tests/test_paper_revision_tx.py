@@ -1,0 +1,418 @@
+"""Offline tests of approval-bound paper writes and independent replay."""
+
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from scripts import paper_revision_tx as tx
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+def digest(contents):
+    return hashlib.sha256(contents).hexdigest()
+
+
+class PaperRevisionTransactionTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve() / "论文项目"
+        self.root.mkdir()
+        self.approvals = self.root.parent / "frozen approvals"
+        self.approvals.mkdir()
+        self.source = "源稿.md"
+        self.evidence = "evidence/数据.bin"
+        self.part = "parts/intro.md"
+        self.original = "revisions/intro/00_partition_orig.md"
+        self.put(self.source, "# 引言\r\n原有结论。\r\n保留讨论。\r\n需合并。".encode("utf-8"))
+        self.put(self.evidence, b"\xff\x00\x01")
+
+    def put(self, relative, contents):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+
+    def snapshot(self):
+        return {path.relative_to(self.root).as_posix(): path.read_bytes()
+                for path in self.root.rglob("*") if path.is_file()}
+
+    def baseline(self, relative):
+        path = self.root / relative
+        if not path.exists():
+            return None
+        contents = path.read_bytes()
+        return {"sha256": digest(contents), "text": contents.decode("utf-8")}
+
+    def proposal(self, operation_type, **fields):
+        return {
+            "operation_type": operation_type,
+            "source": {"path": self.source, "sha256": digest((self.root / self.source).read_bytes())},
+            "evidence": {self.evidence: digest((self.root / self.evidence).read_bytes())},
+            "baselines": {path: self.baseline(path) for path in (tx.MANIFEST, tx.CHANGELOG, self.part)},
+            **fields,
+        }
+
+    def approve(self, proposal, author_input="", *, decision="approve", checkpoint_id="checkpoint1"):
+        unsigned = {
+            "schema": "readonly_record_v1", "gate_id": "gate_confirm_write",
+            "checkpoint_id": checkpoint_id, "workdir": str(self.root), "preview": proposal,
+            "user_choice": {"decision": decision, "user_input": author_input},
+        }
+        op_id = digest(canonical(unsigned))
+        contents = canonical({**unsigned, "op_id": op_id})
+        path = self.approvals / f"{op_id}.json"
+        path.write_bytes(contents)
+        path.chmod(stat.S_IREAD)
+        return self.approvals, op_id, digest(contents)
+
+    def partition_proposal(self, split):
+        return self.proposal("partition", sections=[
+            {"section_id": "intro", "start_byte": 0, "end_byte": split},
+            {"section_id": "results", "start_byte": split, "end_byte": (self.root / self.source).stat().st_size},
+        ])
+
+    def one_change(self, *, operation_type="revise", before="原有结论。", after="修改结论。"):
+        self.put(self.part, (self.root / self.source).read_bytes())
+        return self.proposal(operation_type, section_id="intro", sequence=1,
+                             changes=[{"id": "c1", "before": before, "after": after}])
+
+    def test_partition_reconstructs_lf_and_crlf_chinese_byte_for_byte(self):
+        for ending in ("\n", "\r\n"):
+            with self.subTest(ending=ending):
+                # Each run has its own paper root and independent approval.
+                self.root = self.root.parent / ("crlf" if ending == "\r\n" else "lf")
+                first = ("\ufeff# 引言" + ending + "事实一" + ending + ending).encode("utf-8")
+                second = ("# 结果" + ending + "含图表说明😀").encode("utf-8")
+                self.put(self.source, first + second)
+                self.put(self.evidence, b"\xff\x00\x01")
+                proposal = self.partition_proposal(len(first))
+                approved = self.approve(proposal)
+                self.approve(proposal, checkpoint_id="other-checkpoint")
+
+                receipt = tx.apply(*approved)
+                self.assertEqual(receipt["sections"], ["intro", "results"])
+                self.assertEqual((self.root / self.part).read_bytes(), first)
+                self.assertEqual((self.root / self.original).read_bytes(), first)
+                self.assertEqual((self.root / "parts/results.md").read_bytes(), second)
+                self.assertEqual((self.root / "revisions/results/00_partition_orig.md").read_bytes(), second)
+                self.assertEqual((self.root / self.source).read_bytes(), first + second)
+                self.assertEqual((self.root / self.evidence).read_bytes(), b"\xff\x00\x01")
+                self.assertEqual(tx.verify(*approved)["diff"], receipt["diff"])
+
+                part_time = (self.root / self.part).stat().st_mtime_ns
+                snapshot = self.snapshot()
+                self.assertEqual(tx.apply(*approved), receipt)
+                self.assertEqual(self.snapshot(), snapshot)
+                self.assertEqual((self.root / self.part).stat().st_mtime_ns, part_time)
+
+    def test_partition_rejects_byte_gaps_and_split_utf8_before_writing(self):
+        for split in (3, 4):
+            with self.subTest(split=split):
+                proposal = self.partition_proposal(split)
+                if split == 4:
+                    proposal["sections"][1]["start_byte"] += 1
+                approved = self.approve(proposal)
+                snapshot = self.snapshot()
+                with self.assertRaises(tx.TransactionError):
+                    tx.apply(*approved)
+                self.assertEqual(self.snapshot(), snapshot)
+
+    def test_revision_replays_accept_merge_and_waive_with_exact_text(self):
+        self.put(self.part, (self.root / self.source).read_bytes())
+        self.put(tx.MANIFEST, "# 清单\r\n现有说明。".encode("utf-8"))
+        self.put(tx.CHANGELOG, "# 修订日志\r\n".encode("utf-8"))
+        proposal = self.proposal("revise", section_id="intro", sequence=2, changes=[
+            {"id": "c1", "before": "原有结论。\r\n", "after": "更新结论。\r\n"},
+            {"id": "c2", "before": "需合并。", "after": "模型措辞。"},
+            {"id": "c3", "before": "保留讨论。", "after": "删掉讨论。"},
+        ])
+        author_reason = "证据暂待补充。\n保留原文。"
+        decisions = {"decisions": [
+            {"id": "c2", "decision": "MERGE", "text": " 作者合并内容。 "},
+            {"id": "c3", "decision": "WAIVE", "reason": author_reason},
+            {"id": "c1", "decision": "ACCEPT"},
+        ]}
+        approved = self.approve(proposal, json.dumps(decisions, ensure_ascii=False))
+        receipt = tx.apply(*approved)
+
+        expected = "# 引言\r\n更新结论。\r\n保留讨论。\r\n 作者合并内容。 ".encode("utf-8")
+        self.assertEqual((self.root / self.part).read_bytes(), expected)
+        self.assertEqual((self.root / f"revisions/intro/02_revise_{approved[1]}.md").read_bytes(), expected)
+        self.assertEqual(receipt["decisions"][-1]["reason"], author_reason)
+        self.assertIn("-原有结论。\r\n+更新结论。\r\n", receipt["diff"])
+        self.assertIn("+ 作者合并内容。 \n\\ No newline at end of file\n", receipt["diff"])
+        self.assertNotIn("模型措辞。", receipt["diff"])
+        self.assertIn("现有说明。\r\n\r\n", (self.root / tx.MANIFEST).read_bytes().decode("utf-8"))
+        self.assertIn("WAIVE:\r\n  > 证据暂待补充。\r\n  > 保留原文。",
+                      (self.root / tx.CHANGELOG).read_bytes().decode("utf-8"))
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_waive_only_keeps_current_content_and_records_reason(self):
+        proposal = self.one_change(operation_type="author_polish")
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "WAIVE", "reason": "保持术语。"}]})
+        path = self.root / self.part
+        before = path.read_bytes(), path.stat().st_mtime_ns
+        receipt = tx.apply(*approved)
+        self.assertEqual(receipt["diff"], "")
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
+        self.assertEqual(receipt["decisions"], [{"id": "c1", "decision": "WAIVE", "reason": "保持术语。"}])
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_waive_overlap_blocks_an_effective_accept_or_merge_before_any_write(self):
+        self.put(tx.MANIFEST, b"Existing manifest\n")
+        self.put(tx.CHANGELOG, b"Existing changelog\n")
+        for operation_type, decision, fields in (
+            ("revise", "ACCEPT", {}),
+            ("author_polish", "MERGE", {"text": "作者指定文本。"}),
+        ):
+            with self.subTest(operation_type=operation_type, decision=decision):
+                proposal = self.one_change(operation_type=operation_type, before="原有结论。")
+                proposal["changes"].insert(0, {"id": "c2", "before": "结论。\r\n保留", "after": "无需写入"})
+                approval = self.approve(proposal, {"decisions": [
+                    {"id": "c1", "decision": decision, **fields},
+                    {"id": "c2", "decision": "WAIVE", "reason": "保留重叠原文。"},
+                ]})
+                snapshot = self.snapshot()
+                error = "WAIVE change c2 overlaps approved change c1 in the frozen section"
+                with (
+                    patch.object(tx, "_project_lock", wraps=tx._project_lock) as lock,
+                    patch.object(tx, "_atomic_write", wraps=tx._atomic_write) as write,
+                ):
+                    with self.assertRaisesRegex(tx.TransactionError, error):
+                        tx.apply(*approval)
+                    lock.assert_not_called()
+                    write.assert_not_called()
+                approval_dir, op_id, record_sha256 = approval
+                result = subprocess.run(
+                    [sys.executable, "-B", str(REPO / "scripts/paper_revision_tx.py"), "apply",
+                     "--approval-dir", str(approval_dir), "--op-id", op_id,
+                     "--record-sha256", record_sha256],
+                    capture_output=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(json.loads(result.stdout), {"status": "blocked", "ok": False, "error": error})
+                self.assertEqual(self.snapshot(), snapshot)
+                self.assertFalse((self.root / "revisions/.transactions").exists())
+
+    def test_overlapping_waives_allow_edits_elsewhere_and_noop_merges(self):
+        proposal = self.one_change(before="保留讨论。", after="更新讨论。")
+        proposal["changes"].extend([
+            {"id": "c2", "before": "原有结论。", "after": "候选文字。"},
+            {"id": "c3", "before": "原有结论。", "after": "另一候选。"},
+            {"id": "c4", "before": "结论。", "after": "还一个候选。"},
+        ])
+        approved = self.approve(proposal, {"decisions": [
+            {"id": "c1", "decision": "ACCEPT"},
+            {"id": "c2", "decision": "MERGE", "text": "原有结论。"},
+            {"id": "c3", "decision": "WAIVE", "reason": "保留原有结论。"},
+            {"id": "c4", "decision": "WAIVE", "reason": "保留措辞。"},
+        ]})
+        receipt = tx.apply(*approved)
+        expected = "# 引言\r\n原有结论。\r\n更新讨论。\r\n需合并。".encode("utf-8")
+        self.assertEqual((self.root / self.part).read_bytes(), expected)
+        self.assertEqual([item["decision"] for item in receipt["decisions"]], ["ACCEPT", "MERGE", "WAIVE", "WAIVE"])
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_waive_inside_full_sentence_rewrite_blocks_before_write(self):
+        self.put(self.part, b"Prior work.")
+        self.put(tx.MANIFEST, b"Manifest\n")
+        self.put(tx.CHANGELOG, b"Changelog\n")
+        proposal = self.proposal(
+            "revise", section_id="intro", sequence=1,
+            changes=[
+                {"id": "c1", "before": "Prior work.", "after": "New result."},
+                {"id": "c2", "before": "Prior", "after": "Earlier"},
+            ],
+        )
+        approval = self.approve(proposal, {"decisions": [
+            {"id": "c1", "decision": "ACCEPT"},
+            {"id": "c2", "decision": "WAIVE", "reason": "Keep exact term."},
+        ]})
+        snapshot = self.snapshot()
+        with self.assertRaisesRegex(tx.TransactionError, "WAIVE change c2 overlaps approved change c1"):
+            tx.apply(*approval)
+        self.assertEqual(self.snapshot(), snapshot)
+
+    def test_input_and_artifact_drift_cause_zero_project_writes(self):
+        proposal = self.one_change()
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        for relative in (self.part, self.source, self.evidence, tx.MANIFEST, tx.CHANGELOG):
+            with self.subTest(relative=relative):
+                before = self.snapshot()
+                self.put(relative, b"drift")
+                drifted = self.snapshot()
+                with self.assertRaisesRegex(tx.TransactionError, "drift"):
+                    tx.apply(*approved)
+                self.assertEqual(self.snapshot(), drifted)
+                self.assertFalse((self.root / "revisions/.transactions").exists())
+                if relative in before:
+                    self.put(relative, before[relative])
+                else:
+                    (self.root / relative).unlink()
+
+    def test_nonexact_or_incomplete_author_choices_are_blocked(self):
+        proposal = self.one_change()
+        snapshot = self.snapshot()
+        for author_input in (
+            {"decisions": []},
+            {"decisions": [{"id": "c1", "decision": "WAIVE", "reason": " "}]},
+            {"decisions": [{"id": "c1", "decision": "MERGE"}]},
+            {"decisions": [{"id": "c1", "decision": "ACCEPT"}, {"id": "c1", "decision": "ACCEPT"}]},
+            '{"decisions":[],"decisions":[{"id":"c1","decision":"ACCEPT"}]}',
+        ):
+            with self.subTest(author_input=author_input):
+                with self.assertRaises(tx.TransactionError):
+                    tx.apply(*self.approve(proposal, author_input))
+                self.assertEqual(self.snapshot(), snapshot)
+
+    def test_unapproved_or_wrong_record_hash_is_blocked(self):
+        proposal = self.one_change()
+        snapshot = self.snapshot()
+        author = {"decisions": [{"id": "c1", "decision": "ACCEPT"}]}
+        with self.assertRaisesRegex(tx.TransactionError, "approved decision"):
+            tx.apply(*self.approve(proposal, author, decision="reject"))
+        approval_dir, op_id, record_sha256 = self.approve(proposal, author)
+        with self.assertRaisesRegex(tx.TransactionError, "hash"):
+            tx.apply(approval_dir, op_id, "0" * 64)
+        (approval_dir / f"{op_id}.json").chmod(stat.S_IREAD | stat.S_IWRITE)
+        with self.assertRaisesRegex(tx.TransactionError, "read-only"):
+            tx.apply(approval_dir, op_id, record_sha256)
+        self.assertEqual(self.snapshot(), snapshot)
+
+    def test_repeated_apply_returns_original_receipt_after_a_later_revision(self):
+        author = {"decisions": [{"id": "c1", "decision": "ACCEPT"}]}
+        first_approval = self.approve(self.one_change(after="第一次修订。"), author)
+        first = tx.apply(*first_approval)
+        second_approval = self.approve(self.proposal(
+            "author_polish", section_id="intro", sequence=2,
+            changes=[{"id": "c1", "before": "第一次修订。", "after": "第二次修订。"}],
+        ), author, checkpoint_id="checkpoint2")
+        tx.apply(*second_approval)
+        self.assertTrue(tx.verify(*second_approval)["ok"])
+        subsequent = self.snapshot()
+        self.assertEqual(tx.apply(*first_approval), first)
+        self.assertEqual(self.snapshot(), subsequent)
+
+    def test_concurrent_approvals_from_one_baseline_serialize(self):
+        author = {"decisions": [{"id": "c1", "decision": "ACCEPT"}]}
+        first = self.approve(self.one_change(after="甲版。"), author)
+        second = self.approve(self.one_change(after="乙版。"), author, checkpoint_id="checkpoint2")
+
+        def attempt(approval):
+            try:
+                tx.apply(*approval)
+                return approval
+            except tx.TransactionError as exc:
+                self.assertIn("Baseline drift", str(exc))
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            winners = [item for item in executor.map(attempt, (first, second)) if item is not None]
+        self.assertEqual(len(winners), 1)
+        self.assertTrue(tx.verify(*winners[0])["ok"])
+
+    def test_verifier_detects_protected_output_and_receipt_tampering(self):
+        proposal = self.one_change()
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        receipt = tx.apply(*approved)
+        self.assertTrue(tx.verify(*approved)["ok"])
+        for path in (self.source, self.evidence, *receipt["files"], receipt["receipt_path"]):
+            with self.subTest(path=path):
+                original = (self.root / path).read_bytes()
+                self.put(path, b"tampered")
+                with self.assertRaises(tx.TransactionError):
+                    tx.verify(*approved)
+                self.put(path, original)
+
+        self.put(self.part, b"tampered")
+        receipt["files"][self.part] = digest(b"tampered")
+        receipt["diff"] = ""
+        self.put(receipt["receipt_path"], canonical(receipt))
+        with self.assertRaisesRegex(tx.TransactionError, "independently replayed"):
+            tx.verify(*approved)
+        with self.assertRaisesRegex(tx.TransactionError, "Existing receipt"):
+            tx.apply(*approved)
+
+    def test_write_failure_rolls_back_content_and_can_retry(self):
+        proposal = self.one_change()
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        before = self.snapshot()
+        original_write = tx._atomic_write
+
+        def fail_changelog(path, contents):
+            if path.name == "changelog.md":
+                raise OSError("simulated file replacement failure")
+            original_write(path, contents)
+
+        with patch.object(tx, "_atomic_write", side_effect=fail_changelog):
+            with self.assertRaisesRegex(OSError, "simulated"):
+                tx.apply(*approved)
+        self.assertEqual(self.snapshot(), before)
+        tx.apply(*approved)
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_interrupted_transaction_recovers_under_the_original_approval(self):
+        proposal = self.one_change()
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        plan = tx._plan(tx._load_approval(*approved))
+        self.put(tx.PENDING, canonical(plan.receipt))
+        self.put(self.part, plan.writes[self.part])
+
+        unrelated = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]},
+                                 checkpoint_id="other")
+        before_retry = self.snapshot()
+        with self.assertRaisesRegex(tx.TransactionError, "operation is pending"):
+            tx.apply(*unrelated)
+        self.assertEqual(self.snapshot(), before_retry)
+        self.assertEqual(tx.apply(*approved), plan.receipt)
+        self.assertFalse((self.root / tx.PENDING).exists())
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_cli_applies_and_verifies_from_a_different_working_directory(self):
+        proposal = self.one_change()
+        _, op_id, record_sha256 = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        for command, status in (("apply", "written"), ("verify", "verified")):
+            with self.subTest(command=command):
+                result = subprocess.run(
+                    [sys.executable, "-B", str(REPO / "scripts/paper_revision_tx.py"), command,
+                     "--approval-dir", str(self.approvals), "--op-id", op_id,
+                     "--record-sha256", record_sha256],
+                    cwd=self.root.parent, capture_output=True, encoding="utf-8", check=True,
+                )
+                self.assertEqual(json.loads(result.stdout)["status"], status)
+
+    def test_cli_reports_blocked_on_stdout_without_writing(self):
+        proposal = self.one_change()
+        _, op_id, record_sha256 = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        self.put(self.part, b"drift")
+        snapshot = self.snapshot()
+        result = subprocess.run(
+            [sys.executable, "-B", str(REPO / "scripts/paper_revision_tx.py"), "apply",
+             "--approval-dir", str(self.approvals), "--op-id", op_id, "--record-sha256", record_sha256],
+            capture_output=True, encoding="utf-8", check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), {
+            "status": "blocked", "ok": False, "error": f"Baseline drift: {self.part}",
+        })
+        self.assertEqual(self.snapshot(), snapshot)
+
+
+if __name__ == "__main__":
+    unittest.main()
