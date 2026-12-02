@@ -20,8 +20,9 @@ if str(PROJECT_DIR) not in sys.path:
 from workbench.adapters import AdapterRegistry
 from workbench.executor import WorkflowExecutor
 from workbench.registry_sync import SafeArgumentParser, SharedRegistryBridge, mcp_config_snippet
-from workbench.session_runtime import SessionRuntime
+from workbench.session_runtime import SessionRuntime, graceful_worker_signals
 from workbench.storage import WorkbenchStore
+from workbench.worker import WorkerInterrupted
 
 
 def _default_db_path() -> Path:
@@ -153,6 +154,8 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
     parser.add_argument("--v3-resume", metavar="SESSION_ID", help="Resume a paused workflow session")
     parser.add_argument("--v3-retry", metavar="SESSION_ID", help="Retry a failed workflow session from its failed node")
     parser.add_argument("--v3-continue", metavar="SESSION_ID", help="Send a new turn to a finished workflow session")
+    parser.add_argument("--v3-cleanup", action="store_true", help="Close workflow sessions with exited or stale workers")
+    parser.add_argument("--v3-cancel", metavar="SESSION_ID", help="Cancel a paused session or one without a live worker")
     parser.add_argument("--thread", metavar="THREAD_ID", help="Attach a new run to an existing shared Workbench thread")
     parser.add_argument("--harness", help="Source label for a new turn, such as Codex or Antigravity")
     parser.add_argument("--decision", choices=("approve", "reject", "revise"), default="approve")
@@ -162,7 +165,8 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
     parser.add_argument("--mcp-config", action="store_true", help="Print portable global MCP server registration JSON")
     args = parser.parse_args(argv)
     session_actions = (args.v3_start, args.v3_resume, args.v3_retry, args.v3_continue)
-    info_actions = (args.mcp_config, args.list_threads, args.list_templates, args.list_models)
+    info_actions = (args.mcp_config, args.list_threads, args.list_templates, args.list_models,
+                    args.v3_cleanup, args.v3_cancel)
     has_execution_args = any((
         any(session_actions), args.thread is not None, bool(args.template), bool(args.bundle),
         bool(args.conversation_id), bool(args.save_title), args.prompt is not None,
@@ -173,7 +177,7 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
 
     if sum(bool(flag) for flag in info_actions) > 1 or (any(info_actions) and has_execution_args):
         print(
-            "Error: Listing/config flags (--list-threads, --list-templates, --list-models, --mcp-config) "
+            "Error: Listing, configuration, and session cleanup flags "
             "cannot be combined with each other or with execution options",
             file=sys.stderr,
         )
@@ -185,6 +189,7 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
 
     registry = SharedRegistryBridge(args.registry)
     store = None
+    runtime = None
 
     def redact(value, captured_cards=()):
         local_cards = store.list_model_cards() if store is not None else ()
@@ -195,6 +200,13 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
 
     try:
         store = WorkbenchStore(args.db, registry=registry)
+        if args.v3_cleanup or args.v3_cancel:
+            runtime = SessionRuntime(store, registry, recover_on_startup=False)
+            if args.v3_cancel:
+                print_json(runtime.cancel_session(args.v3_cancel))
+            else:
+                print_json({"interrupted_sessions": runtime.cleanup_stale_sessions()})
+            return 0
         if any(session_actions) or args.thread is not None:
             if sum(bool(action) for action in session_actions) > 1:
                 raise ValueError("Specify only one of --v3-start, --v3-resume, --v3-retry, or --v3-continue")
@@ -317,7 +329,11 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
         return 2
     finally:
         if store is not None:
-            store.close()
+            try:
+                if runtime is not None:
+                    runtime.interrupt_owned_sessions()
+            finally:
+                store.close()
 
 
 def main() -> int:
@@ -325,7 +341,13 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
-    return run_cli()
+    try:
+        with graceful_worker_signals():
+            return run_cli()
+    except WorkerInterrupted as exc:
+        return 128 + exc.signum
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

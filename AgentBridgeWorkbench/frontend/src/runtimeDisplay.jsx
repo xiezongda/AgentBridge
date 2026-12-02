@@ -3,7 +3,8 @@ import { useEffect, useState } from 'react'
 const statusLabels = {
   running: '运行中', completed: '已完成', failed: '失败', partial: '部分完成', skipped: '已跳过',
   awaiting_human: '等待审批', rejected: '已拒绝', revision_requested: '已请求修改',
-  timed_out: '已超时', cancelled: '已取消', retried: '已重试', idle: '待运行', unknown: '未知状态',
+  timed_out: '已超时', cancelled: '已取消', interrupted: '已中断', retried: '已重试',
+  idle: '待运行', unknown: '未知状态',
 }
 
 const statusAliases = {
@@ -29,6 +30,7 @@ export function metricStatus(item) {
   if (item.status) return item.status
   if (item.partial > 0 || (item.completed > 0 && item.failed > 0)) return 'partial'
   if (item.unknown > 0) return 'unknown'
+  if (item.interrupted > 0 && item.interrupted === item.failed) return 'interrupted'
   if (item.failed > 0) return 'failed'
   if (item.completed > 0) return 'completed'
   if (item.skipped > 0) return 'skipped'

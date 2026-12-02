@@ -35,6 +35,10 @@ _PROCESS_CLEANUP_S = 1
 _TEMPORARY_HTTP_CODES = {429, 502, 503, 504}
 _AGY_ARGV_LIMIT = 15_000
 _TRUNCATION_MARKER = "[context truncated]"
+_AGY_UNSUPPORTED_STDIN_RE = re.compile(
+    r"(?:flag provided but not defined|unknown|unrecognized|unsupported)[^\r\n]*\binput-format\b",
+    re.IGNORECASE,
+)
 
 # AGY print mode cannot ask a human to approve tool calls: terminal commands are
 # auto-denied, and a turn that only attempted a denied command ends with an
@@ -258,10 +262,7 @@ def _agy_command_parts(
     agy_mode="plan", enable_plugins_and_skills=False, effort=None, agy_agent=None,
     resume_conversation_id=None,
 ):
-    args = [
-        os.fspath(executable), "--model", model_id, "--output-format", "json",
-        "--mode", agy_mode,
-    ]
+    args = [os.fspath(executable), "--model", model_id, "--mode", agy_mode]
     if resume_conversation_id:
         args.extend(("--resume", str(resume_conversation_id)))
     if agy_mode == "plan":
@@ -282,12 +283,22 @@ def _agy_command_parts(
         args.extend(("--effort", effort))
     if agy_agent:
         args.extend(("--agent", agy_agent))
-    args.extend(("--print-timeout", f"{timeout_s}s", "--print"))
+    args.extend(("--print-timeout", f"{timeout_s}s"))
     return args, prompt
 
 
+def _agy_print_command(args, prompt=None):
+    if prompt is None:
+        return [*args, "--input-format", "stream-json", "--output-format", "stream-json", "--print="]
+    return [*args, "--output-format", "json", "--print", prompt]
+
+
 def _agy_command_fits(args, prompt):
-    return len(prompt) < _AGY_ARGV_LIMIT and _windows_command_length([*args, prompt]) < _AGY_ARGV_LIMIT
+    return (
+        len(prompt) < _AGY_ARGV_LIMIT
+        and "\0" not in prompt
+        and _windows_command_length(_agy_print_command(args, prompt)) < _AGY_ARGV_LIMIT
+    )
 
 
 def _agy_card_options(card, effort, resume_conversation_id):
@@ -307,8 +318,8 @@ def _agy_prompt_note(card):
     return AGY_TEXT_ONLY_NOTE if card.get("agy_text_only", is_plan) else ""
 
 
-def agy_prompt_fits(card, prompt, *, effort, timeout_s, resume_conversation_id=None, max_chars=None):
-    """Check the actual prompt and Windows command bounds, including the text-only retry."""
+def agy_prompt_fits(card, prompt, *, effort, timeout_s, resume_conversation_id=None, max_chars=None, argv_only=False):
+    """Check the prompt budget and available command space, including the text-only retry."""
     args, prompt = _agy_command_parts(
         card["executable"], card["model_id"], prompt, timeout_s,
         **_agy_card_options(card, effort, resume_conversation_id),
@@ -317,7 +328,10 @@ def agy_prompt_fits(card, prompt, *, effort, timeout_s, resume_conversation_id=N
     if note:
         note += AGY_TEXT_ONLY_RETRY_NOTE
     full_prompt = prompt + note
-    return (max_chars is None or len(full_prompt) <= max_chars) and _agy_command_fits(args, full_prompt)
+    return (max_chars is None or len(full_prompt) <= max_chars) and (
+        _agy_command_fits(args, full_prompt)
+        or (not argv_only and _windows_command_length(_agy_print_command(args)) < _AGY_ARGV_LIMIT)
+    )
 
 
 def build_agy_command(
@@ -334,23 +348,23 @@ def build_agy_command(
     note = prompt_note or ""
     full_prompt = prompt + note
     if _agy_command_fits(args, full_prompt):
-        return [*args, full_prompt]
+        return _agy_print_command(args, full_prompt)
     if not truncate_prompt:
         raise ValueError("AGY prompt exceeds the escaped Windows command limit (strict prompt mode)")
 
     suffix = f"\n{_TRUNCATION_MARKER}{note}"
-    if _windows_command_length([*args, suffix]) >= _AGY_ARGV_LIMIT:
+    if _windows_command_length(_agy_print_command(args, suffix)) >= _AGY_ARGV_LIMIT:
         raise ValueError("AGY executable and model arguments leave no room for the prompt")
 
     low, high = 0, min(max(0, len(prompt) - 1), _AGY_ARGV_LIMIT - 1)
     while low < high:
         middle = (low + high + 1) // 2
         bounded_prompt = prompt[:middle] + suffix
-        if _windows_command_length([*args, bounded_prompt]) < _AGY_ARGV_LIMIT:
+        if _agy_command_fits(args, bounded_prompt):
             low = middle
         else:
             high = middle - 1
-    return [*args, prompt[:low] + suffix]
+    return _agy_print_command(args, prompt[:low] + suffix)
 
 
 def build_codex_command(
@@ -459,6 +473,22 @@ def parse_agy_stdout(stdout):
         "session_id": _first_field((body, payload), ("session_id", "sessionId", "conversation_id")),
         "usage": _first_field((body, payload), ("usage", "token_usage", "tokenUsage", "stats"), {}),
     }
+
+
+def _agy_stream_result(stdout):
+    """Return the terminal envelope for a single streamed turn."""
+    result = None
+    for line in _as_text(stdout).split("\n"):
+        if not line.strip():
+            continue
+        event = _json_object(line)
+        if not event:
+            return None
+        if event.get("event") == "result":
+            if result is not None or not isinstance(event.get("result"), Mapping):
+                return None
+            result = line
+    return result
 
 
 def _extract_agy_usage(*streams):
@@ -788,6 +818,18 @@ def _start_process(argv, **options):
     if os.name == "nt":
         proc._workbench_job = _WindowsJob.attach(proc)
     return proc
+
+
+def _write_process_stdin(stream, input_text):
+    if stream is None:
+        return
+    try:
+        with stream:
+            if input_text is not None:
+                stream.reconfigure(newline="\n")
+                stream.write(input_text)
+    except (OSError, ValueError):
+        pass
 
 
 def _close_process_job(proc):
@@ -1249,6 +1291,33 @@ class AdapterRegistry:
 
     def __init__(self, process_runner=None):
         self._process_runner = process_runner
+        self._cli_process_lock = threading.RLock()
+        self._active_cli_processes = set()
+        self._cli_shutting_down = False
+
+    def _start_cli_process(self, argv, **options):
+        with self._cli_process_lock:
+            if self._cli_shutting_down:
+                raise RuntimeError("Model CLI adapter is shutting down")
+            proc = _start_process(argv, **options)
+            self._active_cli_processes.add(proc)
+            return proc
+
+    def _release_cli_process(self, proc):
+        with self._cli_process_lock:
+            self._active_cli_processes.discard(proc)
+            _close_process_job(proc)
+
+    def interrupt_active_processes(self):
+        """Prevent CLI launches and stop the process trees owned by this adapter."""
+        with self._cli_process_lock:
+            if self._cli_shutting_down:
+                return
+            self._cli_shutting_down = True
+            deadline = time.monotonic() + _PROCESS_CLEANUP_S
+            # Keep the job handles open until cancellation has been requested.
+            for proc in self._active_cli_processes:
+                _kill_process_tree(proc, deadline)
 
     def _run_process(self, argv, *, input_text, timeout_s, workdir, node_id, deadline):
         options = {
@@ -1263,11 +1332,16 @@ class AdapterRegistry:
         }
         if self._process_runner is None or self._process_runner is subprocess.run:
             cleanup_start = _cleanup_start(deadline)
-            proc = _start_process(
-                argv, cwd=workdir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            proc = self._start_cli_process(
+                argv, cwd=workdir, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, encoding="utf-8", errors="replace",
             )
             try:
+                if input_text is not None:
+                    # On Windows communicate() writes stdin before enforcing its timeout.
+                    stdin, proc.stdin = proc.stdin, None
+                    threading.Thread(target=_write_process_stdin, args=(stdin, input_text), daemon=True).start()
                 stdout, stderr = proc.communicate(
                     timeout=max(0, cleanup_start - time.monotonic()),
                 )
@@ -1282,8 +1356,11 @@ class AdapterRegistry:
                         except subprocess.TimeoutExpired:
                             pass
                 raise
+            except (KeyboardInterrupt, SystemExit):
+                _kill_process_tree(proc, time.monotonic() + _PROCESS_CLEANUP_S)
+                raise
             finally:
-                _close_process_job(proc)
+                self._release_cli_process(proc)
             return proc.returncode, stdout, stderr
 
         # Test runners can declare just the process inputs they need, using seconds.
@@ -1341,11 +1418,14 @@ class AdapterRegistry:
             "shell": False,
         }
         cleanup_start = _cleanup_start(invocation.deadline)
-        proc = _start_process(argv, **kwargs)
+        proc = self._start_cli_process(argv, **kwargs)
         try:
             return self._monitor_codex(proc, argv[0], input_text, invocation, cleanup_start)
+        except (KeyboardInterrupt, SystemExit):
+            _kill_process_tree(proc, time.monotonic() + _PROCESS_CLEANUP_S)
+            raise
         finally:
-            _close_process_job(proc)
+            self._release_cli_process(proc)
 
     def _monitor_codex(self, proc, executable, input_text, invocation, cleanup_start):
         lines = Queue()
@@ -1358,22 +1438,6 @@ class AdapterRegistry:
         result_seen = False
         terminal_error = False
         exit_time = None
-
-        def _write_stdin():
-            if proc.stdin is None:
-                return
-            try:
-                if input_text is not None:
-                    # Send the same line endings that the workflow measured.
-                    proc.stdin.reconfigure(newline="\n")
-                    proc.stdin.write(input_text)
-            except (OSError, ValueError):
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except (OSError, ValueError):
-                    pass
 
         def _read_stream(name):
             stream = getattr(proc, name)
@@ -1435,7 +1499,7 @@ class AdapterRegistry:
                 reconnect_since = None
             invocation.report_usage(current_total)
 
-        threading.Thread(target=_write_stdin, daemon=True).start()
+        threading.Thread(target=_write_process_stdin, args=(proc.stdin, input_text), daemon=True).start()
         for name in open_streams:
             threading.Thread(target=_read_stream, args=(name,), daemon=True).start()
 
@@ -1488,6 +1552,7 @@ class AdapterRegistry:
         node_id=None, on_usage=None, resume_conversation_id=None, deadline=None, on_recovery=None,
         max_attempts=None, before_attempt=None, truncate_prompt=True,
     ):
+        """Keep truncate_prompt compatible with callers and always send the complete prompt."""
         invocation = _Invocation(card, timeout_s, deadline, max_attempts, before_attempt, on_usage, on_recovery)
         workdir = workdir if workdir is not None else card.get("workdir")
         if workdir and os.fspath(workdir) != ".":
@@ -1498,7 +1563,6 @@ class AdapterRegistry:
             elif invocation.provider == "agy_cli":
                 result = self._invoke_agy(
                     card, prompt, effort, sandbox_mode, workdir, node_id, resume_conversation_id, invocation,
-                    truncate_prompt=truncate_prompt,
                 )
             elif invocation.provider == "codex_cli":
                 result = self._invoke_codex(card, prompt, effort, sandbox_mode, workdir, node_id, invocation)
@@ -1515,8 +1579,7 @@ class AdapterRegistry:
             invocation.emit("exhausted")
             raise
 
-    def _invoke_agy(self, card, prompt, effort, sandbox_mode, workdir, node_id, conversation_id, invocation,
-                    *, truncate_prompt=True):
+    def _invoke_agy(self, card, prompt, effort, sandbox_mode, workdir, node_id, conversation_id, invocation):
         note = _agy_prompt_note(card)
         can_replay = (card.get("agy_mode") or "plan") == "plan" and sandbox_mode == "read-only"
         if not can_replay:
@@ -1526,13 +1589,26 @@ class AdapterRegistry:
         while True:
             remaining = invocation.require_time()
             # AGY takes whole seconds. The subprocess enforces the precise remaining bound.
-            argv = build_agy_command(
+            args, prepared_prompt = _agy_command_parts(
                 card["executable"], card["model_id"], prompt, max(1, int(remaining)),
-                prompt_note=note, truncate_prompt=truncate_prompt, **_agy_card_options(card, effort, conversation_id),
+                **_agy_card_options(card, effort, conversation_id),
             )
+            full_prompt = prepared_prompt + note
+            input_text = None
+            if _agy_command_fits(args, full_prompt):
+                argv = _agy_print_command(args, full_prompt)
+            else:
+                argv = _agy_print_command(args)
+                if _windows_command_length(argv) >= _AGY_ARGV_LIMIT:
+                    raise ValueError("AGY CLI options exceed the escaped Windows command limit for stdin transport")
+                input_text = json.dumps({"event": "user", "message": {"content": full_prompt}}, ensure_ascii=False) + "\n"
+                try:
+                    input_text.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise ValueError("AGY stdin prompt must be valid UTF-8") from exc
             invocation.start_attempt()
             try:
-                stdout, _ = self._execute(argv, None, workdir, node_id, invocation)
+                stdout, _ = self._execute(argv, input_text, workdir, node_id, invocation)
                 invocation.report_usage(_extract_agy_usage(stdout))
                 result = parse_agy_stdout(stdout)
             except (AgyDeniedActionsError, AgyConversationUnavailableError, AgyTemporaryRateLimitError,
@@ -1603,6 +1679,7 @@ class AdapterRegistry:
 
     def _execute(self, argv, input_text, workdir, node_id, invocation):
         provider = invocation.provider
+        agy_stream_input = provider == "agy_cli" and input_text is not None
         try:
             if (
                 provider == "codex_cli"
@@ -1626,6 +1703,8 @@ class AdapterRegistry:
                 if provider == "codex_cli":
                     partial = _extract_partial_codex_usage(stdout)
                 elif provider == "agy_cli":
+                    if agy_stream_input:
+                        stdout = _agy_stream_result(stdout)
                     partial = _extract_agy_usage(stdout, getattr(exc, "stderr", None))
             invocation.report_usage(partial)
             raise wrapped from exc
@@ -1646,6 +1725,12 @@ class AdapterRegistry:
             returncode = result.returncode
             stdout = result.stdout
             stderr = result.stderr
+        if agy_stream_input:
+            if returncode and _AGY_UNSUPPORTED_STDIN_RE.search(_as_text(stderr)):
+                raise ValueError("AGY CLI does not support stdin stream-json transport for oversized prompts")
+            stdout = _agy_stream_result(stdout)
+            if not returncode and stdout is None:
+                raise ValueError("AGY stdin stream-json did not return a single valid terminal result")
         if returncode:
             detail = _as_text(stderr).strip() or _as_text(stdout).strip()
             if provider == "agy_cli":

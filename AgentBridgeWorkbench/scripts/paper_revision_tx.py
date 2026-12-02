@@ -1,4 +1,4 @@
-"""Apply and verify a Workbench-approved Markdown paper operation."""
+"""Preflight, apply, and verify a Workbench Markdown paper operation."""
 
 from __future__ import annotations
 
@@ -18,6 +18,13 @@ from tempfile import NamedTemporaryFile, gettempdir
 
 
 APPROVAL_SCHEMA = "readonly_record_v1"
+SECTION_MERGE = "section_merge"
+PATCH = "patch"
+REVISION_TYPES = ("revise", "author_polish", "direct_apply")
+FINAL_TEXT_FIELDS = {"final_text", "final_text_path"}
+AUTHOR_DRAFT_FIELDS = {"author_draft_verbatim", "author_draft_path"}
+SECTION_MERGE_AUTHOR_FIELDS = FINAL_TEXT_FIELDS | {"mode", "decisions"}
+_NO_AUTHOR_INPUT = object()
 MANIFEST = "paper_manifest.md"
 CHANGELOG = "revisions/changelog.md"
 PENDING = "revisions/.transactions/pending.json"
@@ -55,6 +62,7 @@ class Revision:
     decisions: list[dict]
     diff_path: str
     decision_notes: list[str]
+    provenance: dict[str, str]
 
 
 def _json_bytes(value):
@@ -102,6 +110,10 @@ def _path(root, relative):
     return path
 
 
+def _path_key(path):
+    return os.path.normcase(path)
+
+
 def _read(root, relative):
     path = _path(root, relative)
     try:
@@ -138,19 +150,24 @@ def _load_approval(approval_dir, op_id, record_sha256):
     choice = _object(record.get("user_choice"), "user_choice")
     if choice.get("decision") != "approve":
         raise TransactionError("The manuscript operation requires an approved decision")
-    workdir = record.get("workdir")
-    if not isinstance(workdir, str) or not Path(workdir).is_absolute():
-        raise TransactionError("Frozen approval requires an absolute workdir")
-    root = Path(workdir).resolve(strict=True)
-    if root != Path(workdir) or not root.is_dir():
-        raise TransactionError("Frozen workdir must be a paper project directory")
+    root = _workdir(record.get("workdir"))
     return Approval(root, op_id, record_sha256, _object(record.get("preview"), "preview"),
                     choice.get("user_input"))
 
 
+def _workdir(workdir):
+    if not isinstance(workdir, (str, Path)) or not Path(workdir).is_absolute():
+        raise TransactionError("Paper transaction requires an absolute workdir")
+    path = Path(workdir)
+    root = path.resolve(strict=True)
+    if root != path or not root.is_dir():
+        raise TransactionError("Workdir must be a canonical paper project directory")
+    return root
+
+
 @contextmanager
 def _project_lock(root):
-    lock_id = _digest(os.path.normcase(str(root)).encode("utf-8"))
+    lock_id = _digest(_path_key(root).encode("utf-8"))
     # Lock metadata lives outside the manuscript tree, including on a drift rejection.
     lock_path = Path(gettempdir()) / f"agentbridge-paper-{lock_id}.lock"
     with lock_path.open("a+b") as handle:
@@ -178,25 +195,30 @@ def _protected_files(proposal):
     source = _object(proposal.get("source"), "source")
     source_path = _relative(source.get("path"))
     protected = {source_path: _require_digest(source.get("sha256"), "source.sha256")}
-    seen = {source_path.casefold()}
-    for path, digest in _object(proposal.get("evidence"), "evidence").items():
-        path = _relative(path)
-        if path.casefold() in seen:
-            raise TransactionError(f"Duplicate protected path {path}")
-        seen.add(path.casefold())
-        protected[path] = _require_digest(digest, f"evidence hash for {path}")
+    seen = {_path_key(source_path): source_path}
+    evidence = _object(proposal.get("evidence"), "evidence")
+    for path in sorted(_relative(path) for path in evidence):
+        digest = _require_digest(evidence[path], f"evidence hash for {path}")
+        alias = _path_key(path)
+        if alias in seen:
+            if protected[seen[alias]] != digest:
+                raise TransactionError(f"Conflicting SHA256 values for protected path {path}")
+            continue
+        seen[alias] = path
+        protected[path] = digest
     return source_path, protected
 
 
-def _read_protected(root, protected, source_path):
-    source = None
+def _read_protected(root, protected, keep=()):
+    retained = {_path_key(path) for path in keep if isinstance(path, str)}
+    contents_by_path = {}
     for path, digest in protected.items():
         contents = _read(root, path)
         if contents is None or _digest(contents) != digest:
             raise TransactionError(f"Protected file drift: {path}")
-        if path == source_path:
-            source = contents
-    return source
+        if _path_key(path) in retained:
+            contents_by_path[path] = contents
+    return contents_by_path
 
 
 def _baselines(proposal):
@@ -204,9 +226,10 @@ def _baselines(proposal):
     seen = set()
     for path, snapshot in _object(proposal.get("baselines"), "baselines").items():
         path = _relative(path)
-        if path.casefold() in seen:
+        alias = _path_key(path)
+        if alias in seen:
             raise TransactionError(f"Duplicate baseline path {path}")
-        seen.add(path.casefold())
+        seen.add(alias)
         if snapshot is None:
             baselines[path] = None
             continue
@@ -234,23 +257,44 @@ def _unique_object(pairs):
     value = {}
     for key, item in pairs:
         if key in value:
-            raise TransactionError(f"Duplicate author input key: {key}")
+            raise TransactionError(f"Duplicate JSON key: {key}")
         value[key] = item
     return value
 
 
-def _decision_rows(author_input):
+def _reject_misplaced_draft_fields(payload, fields):
+    if misplaced := payload.keys() & fields:
+        names = ", ".join(sorted(misplaced))
+        raise TransactionError(f"Use decision=revise to submit new draft fields for review: {names}")
+
+
+def _author_object(author_input):
     if isinstance(author_input, str) and author_input.strip():
         try:
             author_input = json.loads(author_input, object_pairs_hook=_unique_object)
         except json.JSONDecodeError as exc:
-            raise TransactionError("Author input must be a JSON object with decisions") from exc
+            raise TransactionError("Author input must be a JSON object") from exc
     if author_input is None or isinstance(author_input, str) and not author_input.strip():
+        return None
+    author = _object(author_input, "Author input")
+    _reject_misplaced_draft_fields(author, AUTHOR_DRAFT_FIELDS)
+    return author
+
+
+def _decision_rows(author_input):
+    if author_input is None:
         return []
-    rows = _object(author_input, "Author input").get("decisions")
+    if FINAL_TEXT_FIELDS & author_input.keys():
+        raise TransactionError("Author text requires an explicit section_merge mode")
+    rows = author_input.get("decisions")
     if not isinstance(rows, list):
         raise TransactionError("Author input requires a decisions list")
-    return [_object(row, "Author decision") for row in rows]
+    rows = [_object(row, "Author decision") for row in rows]
+    for row in rows:
+        _reject_misplaced_draft_fields(row, AUTHOR_DRAFT_FIELDS | FINAL_TEXT_FIELDS)
+        if row.get("text") is not None and row.get("decision") != "MERGE":
+            raise TransactionError("Use MERGE for explicitly confirmed replacement text or decision=revise for a new draft")
+    return rows
 
 
 def _partition(proposal, source, baselines, rows):
@@ -304,10 +348,70 @@ def _change_span(text, before, item):
     return start, start + len(before)
 
 
-def _revised_text(text, changes, rows):
+def _patch_comparison_ids(comparisons, changes, *, infer_missing_ids):
+    if not isinstance(comparisons, list):
+        raise TransactionError("Patch comparisons must be a list")
+    inferred = False
+    if infer_missing_ids:
+        ids_by_before = {}
+        for item, change in changes.items():
+            ids_by_before.setdefault(change["before"], []).append(item)
+        resolved = []
+        for comparison in comparisons:
+            comparison = _object(comparison, "comparison")
+            if "id" not in comparison:
+                before = comparison.get("before")
+                matches = ids_by_before.get(before, ()) if isinstance(before, str) else ()
+                if len(matches) != 1:
+                    raise TransactionError("An unnumbered comparison requires a unique exact before match to a proposed change")
+                comparison = {**comparison, "id": matches[0]}
+                inferred = True
+            resolved.append(comparison)
+        comparisons = resolved
+    comparisons = _indexed_rows(comparisons, "comparison")
+    if comparisons.keys() != changes.keys():
+        raise TransactionError("Patch comparisons must match the proposed change IDs exactly")
+    for item, change in changes.items():
+        comparison = comparisons[item]
+        after = comparison.get("after", comparison.get("proposed"))
+        if (comparison.get("proposed", after) != after
+                or (comparison.get("before"), after) != (change["before"], change["after"])):
+            raise TransactionError(
+                f"Displayed comparison {item} must match the exact patch before and after text. "
+                "Use section_merge if the displayed draft cannot be mapped to the frozen section."
+            )
+    return list(comparisons) if inferred else None
+
+
+def _patch_proposal(text, proposal):
+    changes = proposal.get("changes")
     if not isinstance(changes, list) or not changes:
         raise TransactionError("A revision requires a nonempty changes list")
-    proposals = _indexed_rows(changes, "proposed change")
+    changes = _indexed_rows(changes, "proposed change")
+    spans = {}
+    for item, change in changes.items():
+        before, after = change.get("before"), change.get("after")
+        if not isinstance(before, str) or not before or not isinstance(after, str):
+            raise TransactionError(f"Proposed change {item} requires exact before and after strings")
+        if change.get("proposed", after) != after:
+            raise TransactionError(f"Proposed change {item} has conflicting suggestion text")
+        spans[item] = _change_span(text, before, item)
+    comparison_ids = None
+    if "comparisons" in proposal:
+        comparison_ids = _patch_comparison_ids(
+            proposal["comparisons"], changes, infer_missing_ids=proposal["operation_type"] == "revise"
+        )
+    return changes, spans, comparison_ids
+
+
+def _check_proposed_overlaps(spans):
+    ordered = sorted(spans, key=spans.__getitem__)
+    for previous, item in zip(ordered, ordered[1:]):
+        if spans[item][0] < spans[previous][1]:
+            raise TransactionError(f"Proposed changes {previous} and {item} overlap in the frozen section")
+
+
+def _revised_text(text, proposals, spans, rows):
     decisions = _indexed_rows(rows, "author decision")
     if proposals.keys() != decisions.keys():
         raise TransactionError("Author approval must decide every proposed change exactly once")
@@ -316,9 +420,6 @@ def _revised_text(text, changes, rows):
     waived = []
     summary = []
     for item, change in proposals.items():
-        before, after = change.get("before"), change.get("after")
-        if not isinstance(before, str) or not before or not isinstance(after, str):
-            raise TransactionError(f"Proposed change {item} requires exact before and after strings")
         author = decisions[item]
         decision = author.get("decision")
         entry = {"id": item, "decision": decision}
@@ -327,28 +428,28 @@ def _revised_text(text, changes, rows):
             if not isinstance(reason, str) or not reason.strip():
                 raise TransactionError(f"WAIVE requires an author reason for {item}")
             entry["reason"] = reason
-            waived.append((item, before))
+            waived.append(item)
         elif decision in ("ACCEPT", "MERGE"):
-            replacement = after
+            replacement = change["after"]
             if decision == "MERGE":
                 replacement = author.get("text")
                 if not isinstance(replacement, str):
                     raise TransactionError(f"MERGE requires exact author text for {item}")
-            start, stop = _change_span(text, before, item)
+            start, stop = spans[item]
             applied.append((start, stop, replacement))
-            if replacement != before:
-                effective.append((start, stop, item))
+            if replacement != change["before"]:
+                effective.append(item)
         else:
             raise TransactionError(f"Invalid author decision for {item}")
         summary.append(entry)
-    if effective:
-        for item, before in waived:
-            start, stop = _change_span(text, before, item)
-            for changed_start, changed_stop, changed_item in effective:
-                if start < changed_stop and changed_start < stop:
-                    raise TransactionError(
-                        f"WAIVE change {item} overlaps approved change {changed_item} in the frozen section"
-                    )
+    for item in waived:
+        start, stop = spans[item]
+        for changed_item in effective:
+            changed_start, changed_stop = spans[changed_item]
+            if start < changed_stop and changed_start < stop:
+                raise TransactionError(
+                    f"WAIVE change {item} overlaps approved change {changed_item} in the frozen section"
+                )
     fragments = []
     end = 0
     for start, next_end, replacement in sorted(applied):
@@ -360,11 +461,7 @@ def _revised_text(text, changes, rows):
     return "".join(fragments).encode("utf-8"), summary
 
 
-def _revision(approval):
-    proposal = approval.proposal
-    operation_type = proposal["operation_type"]
-    baselines = _baselines(proposal)
-    rows = _decision_rows(approval.author_input)
+def _section_baseline(proposal, baselines):
     section_id = _identifier(proposal.get("section_id"), "section_id")
     sequence = proposal.get("sequence")
     if type(sequence) is not int or not 1 <= sequence <= 999999:
@@ -373,15 +470,98 @@ def _revision(approval):
     baseline = baselines.get(part)
     if baseline is None:
         raise TransactionError(f"Missing current section baseline for {part}")
-    after, summary = _revised_text(_text(baseline, part), proposal.get("changes"), rows)
-    stem = f"revisions/{section_id}/{sequence:02d}_{operation_type}_{approval.op_id}"
+    return section_id, sequence, part, baseline
+
+
+def _operation_type(proposal):
+    operation_type = proposal.get("operation_type")
+    if operation_type not in ("partition", *REVISION_TYPES, SECTION_MERGE):
+        raise TransactionError("operation_type must be partition, revise, author_polish, direct_apply, or section_merge")
+    return operation_type
+
+
+def _section_mode(proposal, author):
+    operation_type = proposal["operation_type"]
+    source_mode = proposal.get("source_mode", operation_type)
+    if source_mode not in REVISION_TYPES or operation_type not in (source_mode, SECTION_MERGE):
+        raise TransactionError("source_mode must match the revise, author_polish, or direct_apply route")
+    whole_section = operation_type in ("direct_apply", SECTION_MERGE)
+    mode = proposal.get("mode", SECTION_MERGE if whole_section else PATCH)
+    if mode not in (PATCH, SECTION_MERGE) or (whole_section and mode != SECTION_MERGE):
+        raise TransactionError("Revision mode must be patch or section_merge, with direct_apply using section_merge")
+    method = SECTION_MERGE if mode == SECTION_MERGE else "per_change"
+    if proposal.get("approval_method", method) != method:
+        raise TransactionError("Proposal approval_method must match its revision mode")
+    author_mode = author.get("mode") if author is not None else None
+    if author is not None and SECTION_MERGE in (mode, author_mode):
+        unexpected = author.keys() - SECTION_MERGE_AUTHOR_FIELDS
+        if unexpected:
+            fields = ", ".join(sorted(unexpected))
+            raise TransactionError(f"Use decision=revise to submit new draft fields for review: {fields}")
+        if mode == SECTION_MERGE and any(
+            field not in proposal or author[field] != proposal[field] for field in FINAL_TEXT_FIELDS & author.keys()
+        ):
+            raise TransactionError("Use decision=revise to submit text that differs from the frozen section")
+    if author_mode not in (None, PATCH, SECTION_MERGE) or (mode == SECTION_MERGE and author_mode == PATCH):
+        raise TransactionError("Author approval mode must match the proposal or explicitly select section_merge")
+    payload = proposal
+    if author_mode == SECTION_MERGE:
+        if mode == PATCH or FINAL_TEXT_FIELDS & author.keys():
+            payload = author
+        mode = method = SECTION_MERGE
+    elif author is not None and FINAL_TEXT_FIELDS & author.keys():
+        raise TransactionError("Author text requires an explicit section_merge mode")
+    if mode == PATCH and FINAL_TEXT_FIELDS & proposal.keys():
+        raise TransactionError("Final section text requires an explicit section_merge mode")
+    provenance = {}
+    if "source_mode" in proposal or "approval_method" in proposal or "mode" in proposal or mode == SECTION_MERGE:
+        provenance = {"source_mode": source_mode, "approval_method": method}
+    return mode, payload, provenance
+
+
+def _final_contents(payload, author, protected_contents):
+    if author is not None and author.get("decisions", []) != []:
+        raise TransactionError("section_merge approval replaces the whole section")
+    if ("final_text" in payload) == ("final_text_path" in payload):
+        raise TransactionError("section_merge requires exactly one of final_text or final_text_path")
+    if "final_text" in payload:
+        value = payload["final_text"]
+        if not isinstance(value, str):
+            raise TransactionError("final_text must be exact UTF-8 section text")
+        return value.encode("utf-8")
+    path = _relative(payload["final_text_path"])
+    alias = _path_key(path)
+    for protected_path, contents in protected_contents.items():
+        if _path_key(protected_path) == alias:
+            _text(contents, path)
+            return contents
+    raise TransactionError(f"final_text_path requires a frozen SHA256 in source or evidence: {path}")
+
+
+def _revision(approval, author, protected_contents):
+    proposal = approval.proposal
+    baselines = _baselines(proposal)
+    section_id, sequence, part, baseline = _section_baseline(proposal, baselines)
+    mode, payload, provenance = _section_mode(proposal, author)
+    if mode == SECTION_MERGE:
+        after = _final_contents(payload, author, protected_contents)
+        summary = []
+        notes = ["# 作者批准整节文本"]
+        if "final_text_path" in payload:
+            notes.append(f"# 定稿文件 {payload['final_text_path']}")
+    else:
+        text = _text(baseline, part)
+        changes, spans, _ = _patch_proposal(text, proposal)
+        rows = _decision_rows(author)
+        after, summary = _revised_text(text, changes, spans, rows)
+        notes = _decision_notes(summary, changes.values(), rows)
+    stem = f"revisions/{section_id}/{sequence:02d}_{proposal['operation_type']}_{approval.op_id}"
     revision = f"{stem}.md"
     _new_file(baselines, revision)
     writes = {revision: after}
     if after != baseline:
         writes[part] = after
-    notes = _decision_notes(summary, proposal["changes"], rows)
-    return Revision(baselines, section_id, writes, summary, f"{stem}.diff", notes)
+    return Revision(baselines, section_id, writes, summary, f"{stem}.diff", notes, provenance)
 
 
 def _decision_notes(decisions, changes, rows):
@@ -446,32 +626,108 @@ def _summary_lines(op_id, operation_type, sections, protected, source_path, deci
     return lines
 
 
+def _check_paths(root, tracked, writes, protected, receipt_path=None):
+    reserved = (PENDING,) if receipt_path is None else (receipt_path, PENDING)
+    aliases = {}
+    for path in (*tracked, *protected, *reserved):
+        alias = _path_key(path)
+        if alias in aliases and (aliases[alias] != path or path in writes or path in reserved):
+            raise TransactionError(f"Protected or aliased transaction path: {path}")
+        aliases[alias] = path
+        _path(root, path)
+
+
+def _read_baselines(root, baselines, replay_writes=None):
+    current = {}
+    for path, baseline in baselines.items():
+        contents = _read(root, path)
+        replayable = replay_writes is not None and path in replay_writes and contents == replay_writes[path]
+        if contents != baseline and not replayable:
+            raise TransactionError(f"Baseline drift: {path}")
+        current[path] = contents
+    return current
+
+
+def preflight(workdir, proposal, *, author_input=_NO_AUTHOR_INPUT):
+    """Validate a proposed operation against current files without taking a lock or writing."""
+    root = _workdir(workdir)
+    proposal = _object(proposal, "proposal")
+    operation_type = _operation_type(proposal)
+    source_path, protected = _protected_files(proposal)
+    baselines = _baselines(proposal)
+    author = None if author_input is _NO_AUTHOR_INPUT else _author_object(author_input)
+    provenance = {}
+    comparison_ids = None
+    if operation_type == "partition":
+        mode = "partition"
+        source = _read_protected(root, protected, (source_path,))[source_path]
+        sections, writes = _partition(proposal, source, baselines, _decision_rows(author))
+    else:
+        section_id, _, part, baseline = _section_baseline(proposal, baselines)
+        archive_dir = f"revisions/{section_id}"
+        archive_path = _path(root, archive_dir)
+        if archive_path.exists() and not archive_path.is_dir():
+            raise TransactionError(f"Expected an archive directory: {archive_dir}")
+        sections = [section_id]
+        mode, payload, provenance = _section_mode(proposal, author)
+        protected_contents = _read_protected(root, protected, (payload.get("final_text_path"),))
+        if mode == SECTION_MERGE:
+            after = _final_contents(payload, author, protected_contents)
+            writes = (part,) if after != baseline else ()
+        else:
+            text = _text(baseline, part)
+            changes, spans, comparison_ids = _patch_proposal(text, proposal)
+            if author_input is _NO_AUTHOR_INPUT:
+                _check_proposed_overlaps(spans)
+                writes = (part,)
+            else:
+                after, _ = _revised_text(text, changes, spans, _decision_rows(author))
+                writes = (part,) if after != baseline else ()
+    _check_paths(root, baselines, (*writes, MANIFEST, CHANGELOG), protected)
+    _read_baselines(root, baselines)
+    receipt = {"status": "ready", "ok": True, "operation_type": operation_type, "mode": mode,
+               "sections": sections, "protected": protected, **provenance}
+    if comparison_ids is not None:
+        receipt["comparison_ids"] = comparison_ids
+    return receipt
+
+
 def _plan(approval, revision=None, *, legacy_revision=False):
     proposal = approval.proposal
-    operation_type = proposal.get("operation_type")
-    if operation_type not in ("partition", "revise", "author_polish"):
-        raise TransactionError("operation_type must be partition, revise, or author_polish")
+    operation_type = _operation_type(proposal)
     source_path, protected = _protected_files(proposal)
-    source = _read_protected(approval.root, protected, source_path)
     decisions = []
+    provenance = {}
     if operation_type == "partition":
         baselines = _baselines(proposal)
-        rows = _decision_rows(approval.author_input)
+        rows = _decision_rows(_author_object(approval.author_input))
+        source = _read_protected(approval.root, protected, (source_path,))[source_path]
         sections, writes = _partition(proposal, source, baselines, rows)
     else:
         if revision is None:
-            revision = _revision(approval)
+            author = _author_object(approval.author_input)
+            _, payload, _ = _section_mode(proposal, author)
+            protected_contents = _read_protected(approval.root, protected, (payload.get("final_text_path"),))
+            revision = _revision(approval, author, protected_contents)
+        else:
+            _read_protected(approval.root, protected)
         baselines = revision.baselines.copy()
         sections = [revision.section_id]
         writes = revision.writes.copy()
         decisions = revision.decisions
+        provenance = revision.provenance
     write_diff = revision is not None and not legacy_revision
     diff = "".join(_unified_diff(path, baselines[path] or b"", after, legacy_format=not write_diff)
                    for path, after in writes.items() if path.startswith("parts/"))
     lines = _summary_lines(approval.op_id, operation_type, sections, protected, source_path, decisions)
+    if provenance:
+        lines += [f"- 来源模式 `{provenance['source_mode']}`", f"- 批准方式 `{provenance['approval_method']}`"]
     if write_diff:
         _new_file(baselines, revision.diff_path)
-        notes = "\n".join(revision.decision_notes) + "\n"
+        notes = []
+        if provenance:
+            notes += [f"# 来源模式 {provenance['source_mode']}", f"# 批准方式 {provenance['approval_method']}"]
+        notes = "\n".join(notes + revision.decision_notes) + "\n"
         contents = notes + "\n" + diff if diff else "# 正文未改动\n\n" + notes
         writes[revision.diff_path] = contents.encode("utf-8")
         lines.append(f"- 差异文件 `{revision.diff_path}`")
@@ -479,20 +735,15 @@ def _plan(approval, revision=None, *, legacy_revision=False):
     writes[CHANGELOG] = _append_record(baselines[CHANGELOG], "修订日志", lines)
     receipt_path = f"revisions/.transactions/{approval.op_id}/receipt.json"
     tracked = baselines | writes
-    aliases = {}
-    for path in (*tracked, *protected, receipt_path, PENDING):
-        alias = path.casefold()
-        if alias in aliases and (aliases[alias] != path or path in writes
-                                 or path in (receipt_path, PENDING)):
-            raise TransactionError(f"Protected or aliased transaction path: {path}")
-        aliases[alias] = path
-        _path(approval.root, path)
+    _check_paths(approval.root, tracked, writes, protected, receipt_path)
     receipt = {
         "status": "written", "op_id": approval.op_id, "record_sha256": approval.record_sha256,
         "operation_type": operation_type, "receipt_path": receipt_path, "protected": protected,
         "files": {path: _digest(data) if data is not None else None for path, data in sorted(tracked.items())},
         "sections": sections, "decisions": decisions, "diff": diff,
     }
+    if provenance:
+        receipt.update(provenance, next_step="await_author_section_signoff")
     return Plan(approval.root, baselines, writes, receipt)
 
 
@@ -500,11 +751,14 @@ def _plan(approval, revision=None, *, legacy_revision=False):
 def _locked_plan(approval):
     # Reject conflicts in the frozen revision before the project lock can create a file.
     revision = None
-    if approval.proposal.get("operation_type") in ("revise", "author_polish"):
-        revision = _revision(approval)
+    if _operation_type(approval.proposal) != "partition":
+        author = _author_object(approval.author_input)
+        mode, _, _ = _section_mode(approval.proposal, author)
+        if mode == PATCH:
+            revision = _revision(approval, author, {})
     with _project_lock(approval.root):
         plan = _plan(approval, revision)
-        if revision is not None:
+        if revision is not None and not revision.provenance:
             # Legacy operations recorded the same approval without a diff artifact.
             existing = _read(plan.root, plan.receipt["receipt_path"])
             if existing is None:
@@ -551,13 +805,7 @@ def _commit(plan):
     if pending is not None and pending != expected_receipt:
         raise TransactionError("A different paper operation is pending. Retry its approved operation ID first.")
 
-    current = {}
-    for path, baseline in plan.baselines.items():
-        contents = _read(root, path)
-        replayable = pending is not None and path in plan.writes and contents == plan.writes[path]
-        if contents != baseline and not replayable:
-            raise TransactionError(f"Baseline drift: {path}")
-        current[path] = contents
+    current = _read_baselines(root, plan.baselines, plan.writes if pending is not None else None)
 
     changed = []
     if pending is None:
@@ -604,16 +852,34 @@ def verify(approval_dir, op_id, record_sha256):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("apply", "verify"))
-    parser.add_argument("--approval-dir", type=Path, required=True)
-    parser.add_argument("--op-id", required=True)
-    parser.add_argument("--record-sha256", required=True)
+    parser.add_argument("command", choices=("preflight", "apply", "verify"))
+    parser.add_argument("--approval-dir", type=Path)
+    parser.add_argument("--op-id")
+    parser.add_argument("--record-sha256")
+    parser.add_argument("--workdir", type=Path)
+    parser.add_argument("--proposal", type=Path, help="JSON file, or - for standard input")
+    parser.add_argument("--with-author-input", action="store_true", help="Read a proposal and author_input JSON envelope")
     args = parser.parse_args(argv)
-    command = apply if args.command == "apply" else verify
+    required = ("workdir", "proposal") if args.command == "preflight" else ("approval_dir", "op_id", "record_sha256")
+    missing = [f"--{field.replace('_', '-')}" for field in required if getattr(args, field) is None]
+    if missing:
+        parser.error(f"the following arguments are required: {', '.join(missing)}")
     try:
-        result = command(args.approval_dir, args.op_id, args.record_sha256)
+        if args.command == "preflight":
+            contents = sys.stdin.buffer.read() if args.proposal == Path("-") else args.proposal.read_bytes()
+            proposal = json.loads(_text(contents, "proposal"), object_pairs_hook=_unique_object)
+            if args.with_author_input:
+                envelope = _object(proposal, "preflight envelope")
+                if envelope.keys() != {"proposal", "author_input"}:
+                    raise TransactionError("Preflight envelope requires proposal and author_input")
+                result = preflight(args.workdir, envelope["proposal"], author_input=envelope["author_input"])
+            else:
+                result = preflight(args.workdir, proposal)
+        else:
+            command = apply if args.command == "apply" else verify
+            result = command(args.approval_dir, args.op_id, args.record_sha256)
     except (OSError, ValueError) as exc:
-        status = "blocked" if args.command == "apply" else "verification_failed"
+        status = "verification_failed" if args.command == "verify" else "blocked"
         sys.stdout.buffer.write(_json_bytes({"status": status, "ok": False, "error": str(exc)}) + b"\n")
         return 1
     sys.stdout.buffer.write(_json_bytes(result) + b"\n")

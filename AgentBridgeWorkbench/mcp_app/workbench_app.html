@@ -93,7 +93,7 @@
       border: 1px solid var(--line); background: var(--field); color: var(--muted);
     }
     .badge.completed { color: var(--good); border-color: rgba(123, 200, 162, 0.45); }
-    .badge.awaiting_human, .badge.partial { color: var(--warn); border-color: rgba(244, 184, 121, 0.55); }
+    .badge.awaiting_human, .badge.partial, .badge.interrupted { color: var(--warn); border-color: rgba(244, 184, 121, 0.55); }
     .badge.failed, .badge.rejected, .badge.timed_out { color: var(--bad); border-color: rgba(245, 145, 134, 0.5); }
     .badge.running { color: var(--running); border-color: currentColor; background: color-mix(in srgb, var(--running) 12%, var(--field)); }
     .badge.unknown { border-style: dashed; }
@@ -142,7 +142,8 @@
       const STATUS_LABELS = {
         running: '运行中', awaiting_human: '等待审批', completed: '已完成',
         partial: '部分完成', failed: '失败', rejected: '已拒绝', revision_requested: '已请求修改',
-        skipped: '已跳过', timed_out: '已超时', cancelled: '已取消', retried: '已重试', idle: '待运行', unknown: '未知状态',
+        skipped: '已跳过', timed_out: '已超时', cancelled: '已取消', interrupted: '已中断',
+        retried: '已重试', idle: '待运行', unknown: '未知状态',
       };
       const STATUS_ALIASES = {
         complete: 'completed', successful: 'completed', success: 'completed', succeeded: 'completed',
@@ -150,6 +151,7 @@
       };
       const MODEL_WALL_CLOCK = '模型阶段墙钟耗时';
       const MODEL_WALL_CLOCK_DESCRIPTION = '从首个模型节点开始至最后一个模型节点结束，可能包括节点之间的等待。';
+      const GATE_REVIEW_FIELDS = ['comparisons', 'changes', 'review_notes', 'final_text'];
 
       const state = {
         connected: false,
@@ -166,6 +168,7 @@
         showFlowMonitor: true,
         selectedSessionId: '',
         gateFeedback: {},
+        fullGatePreviews: new Map(),
         launchInput: '',
         threadId: '',
         threadTitle: '',
@@ -378,6 +381,7 @@
         if (item.status) return item.status;
         if (item.partial > 0 || (item.completed > 0 && item.failed > 0)) return 'partial';
         if (item.unknown > 0) return 'unknown';
+        if (item.interrupted > 0 && item.interrupted === item.failed) return 'interrupted';
         if (item.failed > 0) return 'failed';
         if (item.completed > 0) return 'completed';
         if (item.skipped > 0) return 'skipped';
@@ -512,7 +516,39 @@
         }
       }
 
+      function fullGatePreview(session) {
+        const loaded = state.fullGatePreviews.get(session.session_id);
+        return loaded?.checkpoint_id === session.checkpoint_id ? loaded : null;
+      }
+
+      async function loadFullGatePreview(sessionId, checkpointId) {
+        if (state.busy) return;
+        state.busy = true;
+        state.notice = null;
+        render();
+        try {
+          const loaded = await callServerTool('get_session', { session_id: sessionId });
+          if (loaded.session_id !== sessionId || loaded.checkpoint_id !== checkpointId || loaded.status !== 'awaiting_human') {
+            state.snapshot = await callServerTool('app_workbench_snapshot', snapshotArgs());
+            throw new Error('审批检查点已更新，请查看当前预览。');
+          }
+          state.fullGatePreviews.set(sessionId, {
+            checkpoint_id: checkpointId, preview: loaded.preview, full_preview_sha256: loaded.full_preview_sha256,
+          });
+        } catch (err) {
+          state.notice = { err: true, text: err.message };
+        } finally {
+          state.busy = false;
+          render();
+        }
+      }
+
       async function decideGate(sessionId, checkpointId, decision) {
+        const session = state.snapshot?.sessions?.find((item) => item.session_id === sessionId)
+          || (state.activeSession?.session_id === sessionId ? state.activeSession : null);
+        if (state.busy || session?.checkpoint_id !== checkpointId || session.status !== 'awaiting_human') return;
+        const proof = fullGatePreview(session)?.full_preview_sha256 || session.full_preview_sha256;
+        if (decision === 'approve' && session.preview_core_truncated && !proof) return;
         state.busy = true;
         if (decision === 'approve') state.executionStartedAt = Date.now();
         state.notice = null;
@@ -524,7 +560,9 @@
             checkpoint_id: checkpointId,
             decision,
             user_input: feedback,
+            ...(decision === 'approve' && proof ? { full_preview_sha256: proof } : {}),
           });
+          state.fullGatePreviews.delete(sessionId);
           state.executionStartedAt = null;
           state.snapshot = await callServerTool('app_workbench_snapshot', snapshotArgs());
           state.notice = { ok: true, text: `已提交审批决定（${decision}）。` };
@@ -671,7 +709,7 @@
             <div class="kpis">
               <div class="kpi"><small>总 Token 消耗</small><strong>${fmtTok(t.total_tokens)}</strong><span>输入 ${fmtTok(t.input_tokens)} · 输出 ${fmtTok(t.output_tokens)}</span></div>
               <div class="kpi"><small>缓存命中率</small><strong>${Number(t.cache_hit_rate || 0).toFixed(1)}%</strong><span>未缓存 ${fmtTok(t.uncached_input_tokens)} · 已缓存 ${fmtTok(t.cached_input_tokens)}</span></div>
-              <div class="kpi"><small>节点调用次数</small><strong>${t.calls}</strong><span>成功 ${t.completed} · 失败 ${t.failed}${t.partial ? ` · 部分完成 ${t.partial}` : ''}${t.skipped ? ` · 已跳过 ${t.skipped}` : ''}${t.unknown ? ` · 未知状态 ${t.unknown}` : ''} · 思考 ${fmtTok(t.reasoning_tokens)}</span></div>
+              <div class="kpi"><small>节点调用次数</small><strong>${t.calls}</strong><span>成功 ${t.completed} · 失败 ${t.failed - (t.interrupted ?? 0)}${t.interrupted ? ` · 已中断 ${t.interrupted}` : ''}${t.partial ? ` · 部分完成 ${t.partial}` : ''}${t.skipped ? ` · 已跳过 ${t.skipped}` : ''}${t.unknown ? ` · 未知状态 ${t.unknown}` : ''} · 思考 ${fmtTok(t.reasoning_tokens)}</span></div>
               <div class="kpi"><small>节点累计耗时</small><strong>${fmtMs(t.total_latency_ms)}</strong><span>已结束节点均耗 ${fmtMs(t.avg_latency_ms)}</span></div>
             </div>
           </div>
@@ -741,6 +779,21 @@
         model_card: '模型库 · 模型卡默认值',
       };
 
+      function reviewPreview(value) {
+        if (value == null) return '';
+        if (typeof value === 'string') return value;
+        if (Array.isArray(value) || typeof value !== 'object') return JSON.stringify(value, null, 2);
+        const ordered = Object.create(null);
+        for (const key of GATE_REVIEW_FIELDS) {
+          if (Object.hasOwn(value, key)) ordered[key] = value[key];
+        }
+        for (const [key, item] of Object.entries(value)) {
+          if (key !== 'baselines' && !Object.hasOwn(ordered, key)) ordered[key] = item;
+        }
+        if (Object.hasOwn(value, 'baselines')) ordered.baselines = value.baselines;
+        return JSON.stringify(ordered, null, 2);
+      }
+
       function renderSessions(snap) {
         const baseSessions = snap.sessions || [];
         const sessions = (
@@ -756,6 +809,11 @@
         return sessions.map((s) => {
           const u = s.usage_summary || {};
           const waiting = s.status === 'awaiting_human' && s.checkpoint_id;
+          const fullPreview = waiting ? fullGatePreview(s) : null;
+          const preview = waiting ? reviewPreview(fullPreview ? fullPreview.preview : s.preview) : '';
+          const coreTruncated = s.preview_core_truncated && !fullPreview?.full_preview_sha256;
+          const baselineFolded = s.preview_baseline_text_folded && !fullPreview;
+          const detailsTruncated = s.preview_details_truncated && !fullPreview;
           const retryable = Boolean(s.can_retry && s.status === 'failed' && s.failed_node);
           const canContinue = s.can_continue ?? ['completed', 'partial'].includes(s.status);
           const selected = s.session_id === state.selectedSessionId;
@@ -782,13 +840,17 @@
                 <strong>待审批闸门：${esc(s.gate_id || '')}</strong>
                 <p>${esc(s.prompt_summary || '')}</p>
               </div>
-              ${s.preview ? `<pre>${esc(s.preview)}</pre>` : ''}
+              ${preview ? `<pre aria-label="${fullPreview ? '完整审批预览' : '审批预览'}" data-preview-checkpoint="${esc(s.checkpoint_id)}${fullPreview ? '-full' : ''}">${esc(preview)}</pre>` : ''}
+              ${coreTruncated ? '<p class="hint warning" role="status">审批核心内容已截断。请查看完整预览后批准。</p>' : ''}
+              ${baselineFolded ? '<p class="muted">基线原文已折叠，可在完整预览中查看。</p>' : ''}
+              ${detailsTruncated ? '<p class="muted">部分文件核对信息已折叠，可在完整预览中查看。</p>' : ''}
+              ${coreTruncated || baselineFolded || detailsTruncated ? `<div><button class="btn" data-full-gate-preview data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>查看完整预览</button></div>` : ''}
               <div class="field">
                 <label>审批意见（可选）</label>
                 <textarea rows="2" data-gate-input="${esc(s.session_id)}" placeholder="可留空">${esc(state.gateFeedback[s.session_id] || '')}</textarea>
               </div>
               <div class="row">
-                <button class="btn primary" data-gate-action="approve" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>批准并继续</button>
+                <button class="btn primary" data-gate-action="approve" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy || coreTruncated ? 'disabled' : ''}>批准并继续</button>
                 <button class="btn" data-gate-action="revise" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>要求修改</button>
                 <button class="btn danger" data-gate-action="reject" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>拒绝</button>
               </div>
@@ -925,6 +987,7 @@ ${esc(state.launchInput)}</textarea>
         const activeFlowRuns = selected ? (m.active_runs || []).filter((r) => r.flow_id === selected.id) : [];
         const flowTotalTok = flowNodes.reduce((acc, n) => acc + (n.total_tokens || 0), 0);
         const flowTotalMs = flowNodes.reduce((acc, n) => acc + (n.total_latency_ms || 0), 0);
+        const flowInterrupted = flowNodes.reduce((acc, n) => acc + (n.interrupted || 0), 0);
         const nodeRows = flowNodeRows(selected?.model_nodes || [], flowNodes, activeFlowRuns);
         const flowBindingsByNode = new Map();
         if (selected) {
@@ -967,7 +1030,7 @@ ${esc(state.launchInput)}</textarea>
               <label class="toggle-inline"><input type="checkbox" id="chk-flow-monitor" ${state.showFlowMonitor ? 'checked' : ''}><span>展示流程模型监控</span></label>
             </div>
             ${state.showFlowMonitor ? `
-              <div class="muted">总 Token <strong>${fmtTok(flowTotalTok)}</strong> · 节点累计耗时 <strong>${fmtMs(flowTotalMs)}</strong> · 模型节点 ${(selected.model_nodes || []).length} 个</div>
+              <div class="muted">总 Token <strong>${fmtTok(flowTotalTok)}</strong> · 节点累计耗时 <strong>${fmtMs(flowTotalMs)}</strong> · 模型节点 ${(selected.model_nodes || []).length} 个${flowInterrupted ? ` · 已中断 ${flowInterrupted}` : ''}</div>
               <div class="table-wrap"><table>
                 <thead><tr><th>节点</th><th>状态</th><th>模型 / 强度</th><th>调用</th><th>总 Token</th><th>缓存率</th><th>已结束节点均耗</th>${activeFlowRuns.length ? '<th>运行已耗时</th>' : ''}</tr></thead>
                 <tbody>
@@ -1016,6 +1079,8 @@ ${esc(state.launchInput)}</textarea>
 
       function render() {
         const root = document.getElementById('app');
+        const previewScroll = new Map(Array.from(root.querySelectorAll('[data-preview-checkpoint]'),
+          (el) => [el.dataset.previewCheckpoint, el.scrollTop]));
         root.querySelectorAll('[data-bill-id]').forEach((bill) => {
           if (bill.open) state.openBills.add(bill.dataset.billId);
           else state.openBills.delete(bill.dataset.billId);
@@ -1083,6 +1148,12 @@ ${esc(state.launchInput)}</textarea>
         });
         root.querySelectorAll('[data-gate-action]').forEach((el) => {
           el.addEventListener('click', () => decideGate(el.dataset.sid, el.dataset.cid, el.dataset.gateAction));
+        });
+        root.querySelectorAll('[data-full-gate-preview]').forEach((el) => {
+          el.addEventListener('click', () => loadFullGatePreview(el.dataset.sid, el.dataset.cid));
+        });
+        root.querySelectorAll('[data-preview-checkpoint]').forEach((el) => {
+          el.scrollTop = previewScroll.get(el.dataset.previewCheckpoint) ?? 0;
         });
         root.querySelectorAll('[data-retry-btn]').forEach((el) => {
           el.addEventListener('click', () => {

@@ -20,10 +20,15 @@ from .models import (
     require_text,
 )
 from .registry_sync import SharedRegistryBridge
+from .telemetry import metric_elapsed_ms
 from .workflow_v3 import CURATED_V3_TEMPLATES, ZOTERO_V3_TEMPLATE, validate_workflow_v3
 
 _PRIVATE_BUNDLE_FIELDS = frozenset({"workdir", "extra_dirs", "executable", "api_key", "api_key_env"})
 _V3_SESSION_TABLE_VERSION = 1
+_NODE_METRIC_RECOVERY_COLUMNS = {
+    "worker_pid": "INTEGER", "worker_host": "TEXT", "worker_start_id": "TEXT",
+    "updated_at": "TEXT", "finished_at": "TEXT", "recovery_timeout_s": "INTEGER",
+}
 _TOOL_SETTING_ENV = {
     "zotero_lib_dir": "ZOTERO_INTRO_LIB_DIR",
     "zotero_mode": "AGENTBRIDGE_ZOTERO_MODE",
@@ -220,6 +225,7 @@ class WorkbenchStore:
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS v3_sessions_by_update ON v3_sessions(updated_at);
+            CREATE INDEX IF NOT EXISTS running_v3_sessions ON v3_sessions(session_id) WHERE status = 'running';
             CREATE TABLE IF NOT EXISTS shared_threads (
                 thread_id TEXT PRIMARY KEY,
                 title TEXT NOT NULL,
@@ -269,12 +275,24 @@ class WorkbenchStore:
                 output_chars INTEGER NOT NULL,
                 latency_ms INTEGER NOT NULL,
                 error_message TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                worker_pid INTEGER,
+                worker_host TEXT,
+                worker_start_id TEXT,
+                updated_at TEXT,
+                finished_at TEXT,
+                recovery_timeout_s INTEGER
             );
             CREATE INDEX IF NOT EXISTS node_metrics_by_session ON node_metrics(session_id, created_at);
             CREATE INDEX IF NOT EXISTS node_metrics_by_created ON node_metrics(created_at DESC);
+            CREATE INDEX IF NOT EXISTS running_node_metrics ON node_metrics(session_id) WHERE status = 'running';
         """)
         with self._conn:
+            self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('node_metric_worker_columns')")
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(node_metrics)")}
+            for name, column_type in _NODE_METRIC_RECOVERY_COLUMNS.items():
+                if name not in columns:
+                    self._conn.execute(f"ALTER TABLE node_metrics ADD COLUMN {name} {column_type}")
             seeded = self._conn.execute(
                 "INSERT OR IGNORE INTO settings VALUES ('default_catalog_seeded')"
             ).rowcount
@@ -973,17 +991,31 @@ class WorkbenchStore:
             )
             return self.get_v3_session(record["session_id"])
 
-    def update_v3_session(self, record, *, expected_revision, thread_entry=None):
+    def update_v3_session(self, record, *, expected_revision, thread_entry=None, stop_metrics=False, inactive_since=None):
         """Compare and swap before a runner can execute a claimed checkpoint."""
         with self._lock, self._conn:
             result = self._conn.execute(
                 "UPDATE v3_sessions SET revision = revision + 1, flow_id = ?, workflow_snapshot = ?, status = ?, "
                 "checkpoint_id = ?, checkpoint_json = ?, trace_json = ?, active_bindings_json = ?, output_json = ?, "
-                "metadata_json = ?, updated_at = ? WHERE session_id = ? AND revision = ?",
-                (*self._v3_session_values(record), record["session_id"], expected_revision),
+                "metadata_json = ?, updated_at = ? WHERE session_id = ? AND revision = ? "
+                "AND (? IS NULL OR NOT EXISTS (SELECT 1 FROM node_metrics n "
+                "WHERE n.session_id = v3_sessions.session_id AND n.status = 'running' "
+                "AND (julianday(n.updated_at) > julianday(?) "
+                "OR julianday(n.created_at) + n.latency_ms / 86400000.0 > julianday(?))))",
+                (*self._v3_session_values(record), record["session_id"], expected_revision,
+                 inactive_since, inactive_since, inactive_since),
             )
             if result.rowcount != 1:
                 raise ConflictError("Session changed concurrently. Fetch its current checkpoint.")
+            if stop_metrics:
+                metadata = record["metadata"]
+                stopped = self._stop_session_metrics(
+                    record["session_id"], record["status"], metadata["finished_at"], metadata["error_message"],
+                )
+                if stopped:
+                    self._conn.execute("UPDATE v3_sessions SET trace_json = ? WHERE session_id = ?", (
+                        _encode([*record["trace"], *stopped]), record["session_id"],
+                    ))
             if thread_entry is not None and record["status"] in {"completed", "partial"}:
                 self._append_thread_entry(record, thread_entry)
             return self.get_v3_session(record["session_id"])
@@ -993,12 +1025,62 @@ class WorkbenchStore:
             row = self._conn.execute("SELECT * FROM v3_sessions WHERE session_id = ?", (session_id,)).fetchone()
             return self._v3_session(row)
 
-    def list_v3_sessions(self):
+    def list_v3_sessions(self, *, running_only=False):
+        where = "WHERE status = 'running' " if running_only else ""
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM v3_sessions ORDER BY updated_at DESC, rowid DESC")
+            rows = self._conn.execute(f"SELECT * FROM v3_sessions {where}ORDER BY updated_at DESC, rowid DESC")
             return [self._v3_session(row) for row in rows]
 
-    def record_node_metric(self, metric):
+    def _stop_session_metrics(self, session_id, status, finished_at, error_message):
+        rows = self._conn.execute(
+            "SELECT * FROM node_metrics WHERE session_id = ? AND status = 'running'", (session_id,),
+        ).fetchall()
+        stopped = []
+        for row in rows:
+            latency_ms = metric_elapsed_ms(row["created_at"], finished_at, row["latency_ms"])
+            self._conn.execute(
+                "UPDATE node_metrics SET status = ?, finished_at = ?, updated_at = ?, latency_ms = ?, error_message = ? "
+                "WHERE id = ?", (status, finished_at, _now(), latency_ms, error_message, row["id"]),
+            )
+            stopped.append({
+                "node_id": row["node_id"], "type": row["node_type"], "event": status, "metric_id": row["id"],
+                "started_at": row["created_at"], "finished_at": finished_at, "latency_ms": latency_ms,
+                "error_message": error_message,
+                "binding": {key: row[key] for key in ("role", "card_id", "model_id", "provider", "effort")},
+                "usage": {key: row[key] for key in (
+                    "input_tokens", "cached_input_tokens", "uncached_input_tokens", "output_tokens",
+                    "reasoning_tokens", "total_tokens",
+                )},
+                "prompt_chars": row["prompt_chars"], "output_chars": row["output_chars"],
+            })
+        return stopped
+
+    def list_running_node_metrics(self, *, session_id=None, unattached=False):
+        sql = "SELECT n.* FROM node_metrics n WHERE n.status = 'running'"
+        params = ()
+        if session_id is not None:
+            sql += " AND n.session_id = ?"
+            params = (session_id,)
+        if unattached:
+            sql += " AND NOT EXISTS (SELECT 1 FROM v3_sessions s WHERE s.session_id = n.session_id AND s.status = 'running')"
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(sql, params)]
+
+    def interrupt_unattached_metric(self, row, *, finished_at, error_message):
+        latency_ms = metric_elapsed_ms(row["created_at"], finished_at, row["latency_ms"])
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE node_metrics SET status = 'interrupted', finished_at = ?, updated_at = ?, "
+                "latency_ms = ?, error_message = ? WHERE id = ? AND status = 'running' AND updated_at IS ? "
+                "AND latency_ms = ? "
+                "AND NOT EXISTS (SELECT 1 FROM v3_sessions s WHERE s.session_id = node_metrics.session_id "
+                "AND s.status = 'running')",
+                (finished_at, _now(), latency_ms, error_message, row["id"], row["updated_at"], row["latency_ms"]),
+            )
+
+    def record_node_metric(self, metric, *, session_revision=None):
+        now = _now()
+        status = str(metric.get("status") or "completed")
         record = {
             "id": str(metric.get("id") or uuid4().hex),
             "session_id": str(metric.get("session_id") or ""),
@@ -1012,7 +1094,7 @@ class WorkbenchStore:
             "model_id": str(metric.get("model_id") or ""),
             "provider": str(metric.get("provider") or ""),
             "effort": str(metric.get("effort") or ""),
-            "status": str(metric.get("status") or "completed"),
+            "status": status,
             "input_tokens": max(0, int(metric.get("input_tokens") or 0)),
             "cached_input_tokens": max(0, int(metric.get("cached_input_tokens") or 0)),
             "uncached_input_tokens": max(0, int(metric.get("uncached_input_tokens") or 0)),
@@ -1023,18 +1105,28 @@ class WorkbenchStore:
             "output_chars": max(0, int(metric.get("output_chars") or 0)),
             "latency_ms": max(0, int(metric.get("latency_ms") or 0)),
             "error_message": str(metric.get("error_message") or ""),
-            "created_at": str(metric.get("created_at") or _now()),
+            "created_at": str(metric.get("created_at") or now),
+            "worker_pid": metric.get("worker_pid"),
+            "worker_host": metric.get("worker_host"),
+            "worker_start_id": metric.get("worker_start_id"),
+            "updated_at": now,
+            "finished_at": None if status == "running" else str(metric.get("finished_at") or now),
+            "recovery_timeout_s": metric.get("recovery_timeout_s"),
         }
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO node_metrics (id, session_id, flow_id, flow_name, node_id, node_label, node_type, "
                 "role, card_id, model_id, provider, effort, status, input_tokens, cached_input_tokens, "
                 "uncached_input_tokens, output_tokens, reasoning_tokens, total_tokens, prompt_chars, "
-                "output_chars, latency_ms, error_message, created_at) "
-                "VALUES (:id, :session_id, :flow_id, :flow_name, :node_id, :node_label, :node_type, "
+                "output_chars, latency_ms, error_message, created_at, worker_pid, worker_host, worker_start_id, "
+                "updated_at, finished_at, recovery_timeout_s) "
+                "SELECT :id, :session_id, :flow_id, :flow_name, :node_id, :node_label, :node_type, "
                 ":role, :card_id, :model_id, :provider, :effort, :status, :input_tokens, :cached_input_tokens, "
                 ":uncached_input_tokens, :output_tokens, :reasoning_tokens, :total_tokens, :prompt_chars, "
-                ":output_chars, :latency_ms, :error_message, :created_at) "
+                ":output_chars, :latency_ms, :error_message, :created_at, :worker_pid, :worker_host, :worker_start_id, "
+                ":updated_at, :finished_at, :recovery_timeout_s "
+                "WHERE :revision IS NULL OR EXISTS (SELECT 1 FROM v3_sessions WHERE session_id = :session_id "
+                "AND status = 'running' AND revision = :revision) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "status = excluded.status, "
                 "input_tokens = excluded.input_tokens, "
@@ -1046,8 +1138,10 @@ class WorkbenchStore:
                 "prompt_chars = excluded.prompt_chars, "
                 "output_chars = excluded.output_chars, "
                 "latency_ms = excluded.latency_ms, "
-                "error_message = excluded.error_message",
-                record,
+                "error_message = excluded.error_message, "
+                "updated_at = excluded.updated_at, finished_at = excluded.finished_at "
+                "WHERE node_metrics.status NOT IN ('interrupted', 'cancelled')",
+                {**record, "revision": session_revision},
             )
         return record
 
@@ -1059,12 +1153,15 @@ class WorkbenchStore:
         for col, val in (("session_id", session_id), ("flow_id", flow_id), ("card_id", card_id)):
             if val is not None:
                 text = require_text(val, col)
-                clauses.append(f"{col} = ?")
+                clauses.append(f"n.{col} = ?")
                 params.append(text)
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM node_metrics {where}ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                "SELECT n.*, s.status AS session_status, "
+                "json_extract(s.metadata_json, '$.finished_at') AS session_finished_at "
+                "FROM node_metrics n LEFT JOIN v3_sessions s ON s.session_id = n.session_id "
+                f"{where}ORDER BY n.created_at DESC, n.rowid DESC LIMIT ?",
                 (*params, limit),
             )
             return [dict(row) for row in rows]

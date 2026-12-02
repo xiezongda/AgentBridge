@@ -13,8 +13,8 @@ const dist = new URL('../frontend/dist/', import.meta.url)
 const mcpApp = new URL('../mcp_app/workbench_app.html', import.meta.url)
 let finished = false
 const startedAt = new Date(Date.now() - 4500).toISOString()
-const metricIds = ['running', 'partial', 'skipped', 'future_state']
-const nodeLabels = ['直播节点', '分步节点', '跳过节点', '未来节点']
+const metricIds = ['running', 'partial', 'skipped', 'future_state', 'interrupted']
+const nodeLabels = ['直播节点', '分步节点', '跳过节点', '未来节点', '中断节点']
 const flow = { id: 'offline-fixture', name: '离线流程', format_version: 3, group_ids: [] }
 flow.workflow = {
   name: flow.name, format_version: 3, schedule: { turn_timeout_s: 3600 }, edges: [],
@@ -36,6 +36,15 @@ const terminalTurn = {
     attempt_log: [{ status: 'retried', latency_ms: 100 }, { status: 'partial', latency_ms: 2400 }] },
     { node_id: 'skip', status: 'skipped' }, { node_id: 'future', status: 'future_state' }],
 }
+const reviewCore = {
+  comparisons: [{ id: 'C1', before: '原句一', after: '建议一' }, { id: 'C2', before: '原句二', after: '建议二' }],
+  changes: [{ id: 'P1', before: '磁盘原句', after: '磁盘修订建议' }],
+  review_notes: ['保留审阅意见'], final_text: '完整定稿末尾',
+}
+const fullCoreReview = { ...reviewCore, final_text: '终'.repeat(4200) + reviewCore.final_text }
+const gateProof = '5'.repeat(64)
+let coreCheckpoint = 'core-checkpoint-initial'
+const gateDecisions = []
 
 function nodeRows() {
   return metricIds.map((id, index) => {
@@ -45,7 +54,8 @@ function nodeRows() {
       id, status, node_id: id, node_label: nodeLabels[index], flow_id: flow.id, flow_name: flow.name,
       session_id: 'model-bill', card_id: 'card-active', role: 'executor', effort: 'medium',
       calls, completed: Number(status === 'completed'), running: Number(status === 'running'),
-      failed: 0, partial: Number(status === 'partial'), skipped: Number(status === 'skipped'),
+      failed: Number(status === 'interrupted'), interrupted: Number(status === 'interrupted'),
+      partial: Number(status === 'partial'), skipped: Number(status === 'skipped'),
       input_tokens: 10, cached_input_tokens: 0, uncached_input_tokens: 10, output_tokens: 10,
       reasoning_tokens: 0, total_tokens: 20, cache_hit_rate: 0, prompt_chars: 12345,
       avg_latency_ms: 2500, total_latency_ms: 2500, latency_ms: 2500, started_at: startedAt,
@@ -56,21 +66,38 @@ function nodeRows() {
 function metrics() {
   const nodes = nodeRows()
   const previousCard = { ...nodes[0], card_id: 'card-old', status: 'completed', running: 0, completed: 1 }
-  const totals = { ...nodes[0], calls: 3, total_latency_ms: 9000, cache_hit_rate: 10, partial: 1, skipped: 1, unknown: 1 }
+  const totals = { ...nodes[0], calls: 4, total_latency_ms: 9000, cache_hit_rate: 10,
+    failed: 1, interrupted: 1, partial: 1, skipped: 1, unknown: 1 }
   return {
-    totals, active_runs: nodes.filter((row) => row.status === 'running'), by_model: [], by_node: [...nodes, previousCard],
+    totals, active_runs: nodes.filter((row) => row.status === 'running'), by_model: [],
+    by_node: [...nodes.map((row) => row.interrupted ? { ...row, status: undefined } : row), previousCard],
     recent_sessions: [{ ...totals, status: finished ? 'partial' : 'running', session_id: 'model-bill', wall_clock_latency_ms: 5000, nodes }],
   }
 }
 
 function sessions() {
-  return nodeRows().map((node) => ({
+  const ordinary = nodeRows().map((node) => ({
     session_id: node.node_id, flow_id: flow.id, workflow_snapshot: flow.workflow,
     flow_name: node.node_label, status: node.status, updated_at: node.status,
     usage_summary: { ...node, nodes: [node], wall_clock_latency_ms: 5000 },
     trace: [{ type: 'model', node_id: node.node_id, event: node.status }],
     active_bindings: { [node.node_id]: { card_id: 'card-active', effort: 'ultra', effort_source: 'run_override' } },
   }))
+  const pending = [
+    {
+      session_id: 'baseline-review', checkpoint_id: 'baseline-checkpoint',
+      preview: JSON.stringify(reviewCore, null, 2), preview_baseline_text_folded: true,
+      preview_core_truncated: false,
+    },
+    {
+      session_id: 'core-review', checkpoint_id: coreCheckpoint,
+      preview: JSON.stringify(fullCoreReview, null, 2).slice(0, 4000) + '\n…',
+      preview_core_truncated: true,
+    },
+  ].filter((session) => gateDecisions.every((decision) => decision.session_id !== session.session_id))
+  return [...ordinary, ...pending.map((session) => ({
+    ...session, flow_id: flow.id, flow_name: '离线审批', status: 'awaiting_human', gate_id: 'review',
+  }))]
 }
 
 function snapshot(view) {
@@ -80,9 +107,16 @@ function snapshot(view) {
 const hostHtml = `<!doctype html><meta charset="utf-8"><script>
 window.addEventListener('message', async ({ source, data }) => {
   if (data?.id == null) return;
-  const result = data.method === 'ui/initialize' ? { hostContext: { theme: 'dark' } } : {
-    structuredContent: await (await fetch('/mock-snapshot?tab=' + encodeURIComponent(data.params.arguments.tab))).json(),
-  };
+  let result;
+  if (data.method === 'ui/initialize') {
+    result = { hostContext: { theme: 'dark' } };
+  } else {
+    const { name, arguments: args } = data.params;
+    const response = name === 'get_session' ? await fetch('/mock-gate?session_id=' + encodeURIComponent(args.session_id))
+      : name === 'resume_flow' ? await fetch('/mock-approval', { method: 'POST', body: JSON.stringify(args) })
+      : await fetch('/mock-snapshot?tab=' + encodeURIComponent(args.tab));
+    result = { structuredContent: await response.json() };
+  }
   source.postMessage({ jsonrpc: '2.0', id: data.id, result }, '*');
 });
 </script><iframe id="mcp" src="/mcp" width="900" height="740"></iframe>`
@@ -115,6 +149,18 @@ const server = createServer(async (request, response) => {
     case '/api/v3/metrics': payload = metrics(); break
     case '/api/sessions': payload = sessions(); break
     case '/mock-snapshot': payload = snapshot(url.searchParams.get('tab')); break
+    case '/mock-gate': {
+      const session = sessions().find((item) => item.session_id === url.searchParams.get('session_id'))
+      payload = { ...session, preview: fullCoreReview, full_preview_sha256: gateProof }
+      break
+    }
+    case '/mock-approval': {
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      gateDecisions.push(JSON.parse(Buffer.concat(chunks)))
+      payload = { status: 'completed' }
+      break
+    }
     default:
       if (url.pathname.startsWith('/api/sessions/')) {
         payload = sessions().find((session) => session.session_id === url.pathname.split('/').at(-1))
@@ -216,18 +262,30 @@ try {
   await click('.monitor-session-summary')
   assertBlue(await evaluate(`(${runningBadge})(document)`))
   const reactBill = await text('table[aria-label="会话节点明细"]')
-  for (const label of ['运行中', '部分完成', '已跳过', '未知状态 · future_state']) assert.ok(reactBill.includes(label), label)
+  for (const label of ['运行中', '部分完成', '已跳过', '未知状态 · future_state', '已中断']) assert.ok(reactBill.includes(label), label)
+  assert.match(await text('.monitor-kpis'), /失败 0已中断 1/)
+  const interruptedBadge = '.monitor-table[aria-labelledby="monitor-node-heading"] .trace-state.interrupted'
+  assert.equal(await text(interruptedBadge), '已中断')
+  const interruptedElapsed = 'table[aria-label="会话节点明细"] tbody tr:last-child td:last-child'
+  assert.equal(await text(interruptedElapsed), '2.5 s')
   const reactRun = '.monitor-active-list .monitor-inline-strip span:last-child'
   await click('.monitor-page input[type="checkbox"]')
   const reactStart = await text(reactRun)
   await waitFor(async () => parseFloat((await text(reactRun))?.replace('已耗时', '')) > parseFloat(reactStart.replace('已耗时', '')), 'React model elapsed to grow between refreshes')
+  assert.equal(await text(interruptedElapsed), '2.5 s')
   assert.match(await text('.monitor-session-summary'), /节点累计耗时 9\.0 s.*模型阶段墙钟耗时/)
 
   await click('button[title="流程库"]')
   await waitFor(() => text('.flow-monitor-table-wrap .trace-state.running'), 'React flow running row')
   assert.equal(await text('.flow-monitor-table-wrap .trace-state.completed'), '已完成')
   assert.equal(await text('.flow-monitor-table-wrap .trace-state.partial'), '部分完成')
+  assert.equal(await text('.flow-monitor-table-wrap .trace-state.interrupted'), '已中断')
+  const [interruptedColor, idleColor] = await dom(() => ['interrupted', 'skipped'].map((status) =>
+    getComputedStyle(document.querySelector(`.flow-monitor-table-wrap .trace-state.${status}`)).color))
+  assert.notEqual(interruptedColor, idleColor)
+  assert.match(await text('.flow-monitor-body .monitor-inline-strip'), /已中断 1/)
   assert.equal(await text('.v3-session-list .trace-state.skipped'), '已跳过')
+  assert.equal(await text('.v3-session-list .trace-state.interrupted'), '已中断')
   await click('.v3-session-list button:first-child')
   await waitFor(() => text('.v3-session-detail .trace-state.running'), 'React V3 session running badge')
   assert.match(await text('.v3-session-detail .monitor-inline-strip'), /节点累计耗时.*模型阶段墙钟耗时/)
@@ -286,11 +344,53 @@ try {
   assert.equal(await mcpText('.session-bill tbody tr:first-child td:last-child'), '2.5 s')
   assert.equal(await mcpText('.session-bill .badge.skipped'), '已跳过')
   assert.equal(await mcpText('.session-bill .badge.unknown'), '未知状态 · future_state')
+  assert.equal(await mcpText('.session-bill .badge.interrupted'), '已中断')
+  assert.equal(await mcpText('.card:not(:has(.session-bill)) tbody .badge.interrupted'), '已中断')
+  assert.match(await mcpText('.kpis'), /失败 0 · 已中断 1/)
   await mcpClick('[data-tab="flows"]')
   await waitFor(() => mcpText('tbody .badge.skipped'), 'MCP flow statuses')
+  assert.equal(await mcpText('tbody .badge.interrupted'), '已中断')
+  const [mcpInterruptedColor, mcpSkippedColor] = await mcp((doc) => ['interrupted', 'skipped'].map((status) =>
+    doc.defaultView.getComputedStyle(doc.querySelector(`tbody .badge.${status}`)).color))
+  assert.notEqual(mcpInterruptedColor, mcpSkippedColor)
   await mcpClick('[data-tab="sessions"]')
   await waitFor(() => mcpText('.card-head .badge.partial'), 'MCP session statuses')
+  assert.equal(await mcpText('.card-head .badge.interrupted'), '已中断')
   assert.match(await mcpText('.card details'), /ultra\s*· 本轮临时覆盖/)
+
+  await mcpClick('#chk-live')
+  const gateButton = (id, action) => `[data-sid="${id}"][data-gate-action="${action}"]`
+  const disabled = (selector) => mcp((doc, sel) => doc.querySelector(sel)?.disabled, selector)
+  const baselineApprove = gateButton('baseline-review', 'approve')
+  const preview = (id, label) => mcpText(`.card:has([data-sid="${id}"]) pre[aria-label="${label}"]`)
+  const foldedPreview = await preview('baseline-review', '审批预览')
+  for (const text of ['C1', 'C2', 'P1', '建议一', '建议二', '磁盘修订建议', '保留审阅意见', '完整定稿末尾']) {
+    assert.ok(foldedPreview.includes(text), text)
+  }
+  assert.equal(await disabled(baselineApprove), false)
+  await mcpClick(baselineApprove)
+  await waitFor(() => gateDecisions.length === 1, 'MCP approval of folded baseline')
+  assert.equal(gateDecisions[0].full_preview_sha256, undefined)
+  await waitFor(async () => await disabled(baselineApprove) === undefined, 'completed gate to leave the snapshot')
+
+  const coreApprove = gateButton('core-review', 'approve')
+  const fullButton = '[data-full-gate-preview][data-sid="core-review"]'
+  assert.equal(await disabled(coreApprove), true)
+  for (const action of ['revise', 'reject']) assert.equal(await disabled(gateButton('core-review', action)), false)
+  assert.match(await mcpText('.card:has([data-sid="core-review"]) [role="status"]'), /核心内容已截断/)
+  await mcpClick(coreApprove)
+  assert.equal(gateDecisions.length, 1)
+  coreCheckpoint = 'core-checkpoint-replacement'
+  await mcpClick(fullButton)
+  await waitFor(async () => (await mcpText('.notice.err'))?.includes('检查点已更新'), 'stale full preview to be rejected')
+  assert.equal(await disabled(coreApprove), true)
+  await mcpClick(fullButton)
+  await waitFor(async () => await disabled(coreApprove) === false, 'MCP approval after full preview')
+  assert.match(await preview('core-review', '完整审批预览'), /完整定稿末尾/)
+  await mcpClick(coreApprove)
+  await waitFor(() => gateDecisions.length === 2, 'MCP approval with full preview digest')
+  assert.equal(gateDecisions[1].checkpoint_id, coreCheckpoint)
+  assert.equal(gateDecisions[1].full_preview_sha256, gateProof)
   console.log('Production React and MCP App status, timing and model setting checks passed.')
 } catch (error) {
   if (browserError) console.error(browserError)

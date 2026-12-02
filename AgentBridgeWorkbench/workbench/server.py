@@ -55,11 +55,20 @@ class _WorkbenchServer(ThreadingHTTPServer):
         with self._model_library_lock:
             return self.registry.sync_with_workbench_store(self.store)
 
+    def shutdown(self):
+        try:
+            self.runtime.interrupt_owned_sessions()
+        finally:
+            super().shutdown()
+
     def server_close(self):
         try:
-            super().server_close()
+            self.runtime.interrupt_owned_sessions()
         finally:
-            self.store.close()
+            try:
+                super().server_close()
+            finally:
+                self.store.close()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -390,10 +399,23 @@ class _Handler(BaseHTTPRequestHandler):
                 project_id=data.get("project_id"), thread_id=data.get("thread_id"), harness=data.get("harness"),
             )
             return self._json(session, HTTPStatus.CREATED)
+        if parts == ["cleanup"] and method == "POST":
+            session_id = self._read_json().get("session_id")
+            return self._json({"interrupted_sessions": runtime.cleanup_stale_sessions(session_id=session_id)})
         if len(parts) == 1 and method in ("GET", "HEAD"):
             return self._json(self._found(runtime.get_session(parts[0]), parts[0]))
+        if len(parts) == 2 and parts[1] == "cancel" and method == "POST":
+            return self._json(runtime.cancel_session(parts[0]))
         if len(parts) == 2 and parts[1] == "resume" and method == "POST":
             data = self._read_json()
+            unexpected = data.keys() - {"decision", "checkpoint_id", "user_input", "model_overrides"}
+            if unexpected:
+                fields = ", ".join(sorted(unexpected))
+                raise ValueError(
+                    f"Unexpected top-level resume fields: {fields}. "
+                    'Send new drafts with decision="revise" and put the draft text or path in user_input. '
+                    "Put approval decisions in user_input when approving the displayed draft."
+                )
             if "decision" not in data:
                 raise ValueError("An explicit decision is required to resume a session.")
             return self._json(runtime.resume_session(
@@ -458,7 +480,7 @@ class _Handler(BaseHTTPRequestHandler):
             if action == "messages" and method == "POST":
                 data = self._read_json()
                 message = data.get("user_message", data.get("message", data.get("content")))
-                turn = self.server.executor.run_turn(conv_id, message)
+                turn = self.server.runtime.run_conversation_turn(self.server.executor, conv_id, message)
                 return self._json(turn)
         if len(parts) == 3 and parts[1] == "restore-turn-workflow" and method == "POST":
             self._read_json()

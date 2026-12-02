@@ -1,22 +1,26 @@
 """Exercise recovery with simulated clocks, HTTP responses, and CLI processes."""
 
+import hashlib
 import io
 import json
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from email.message import Message
 from pathlib import Path
 from queue import Empty
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from workbench.adapters import AdapterRegistry
+from workbench.adapters import AGY_TEXT_ONLY_NOTE, AdapterRegistry, _start_process, agy_prompt_fits
+from workbench.worker import process_identity
 
 
 HTTP_CARD = {
@@ -84,6 +88,177 @@ class _Process:
 
 
 class AdapterRecoveryTests(unittest.TestCase):
+    def test_agy_long_escaped_prompt_uses_one_utf8_stdin_message(self):
+        prompt = ('研究 💡 "quoted" C:\\drafts\\\r\n\t' * 1_000) + "final paragraph"
+        self.assertGreater(len(prompt), 20_000)
+        card = {
+            **AGY_CARD, "agy_agent": "reviewer", "agy_project": "project",
+            "extra_dirs": [r"C:\references"],
+        }
+        self.assertTrue(agy_prompt_fits(card, prompt, effort="xhigh", timeout_s=90, max_chars=120_000))
+        self.assertFalse(agy_prompt_fits(
+            card, prompt, effort="xhigh", timeout_s=90, max_chars=120_000, argv_only=True,
+        ))
+        self.assertFalse(agy_prompt_fits(card, prompt, effort="xhigh", timeout_s=90, max_chars=20_000))
+        child_code = r"""
+import hashlib, json, sys
+data = sys.stdin.buffer.read()
+assert data.count(b"\n") == 1 and data.endswith(b"\n")
+event = json.loads(data.decode("utf-8"))
+assert event["event"] == "user"
+content = event["message"]["content"]
+print(json.dumps({"event": "init", "conversation_id": "stream-session"}))
+print(json.dumps({"event": "step_update", "step_update": {"step_type": "user_input"}}))
+print(json.dumps({"event": "result", "result": {
+    "status": "SUCCESS", "response": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+    "conversation_id": "stream-session", "usage": {"input_tokens": 4, "output_tokens": 1},
+}}))
+"""
+
+        def start(argv, **kwargs):
+            self.assertLess(len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2, 15_000)
+            self.assertIn("--print=", argv)
+            self.assertNotIn("--print", argv)
+            self.assertIn("--sandbox", argv)
+            self.assertNotIn("final paragraph", subprocess.list2cmdline(argv))
+            for flag, value in {
+                "--input-format": "stream-json", "--output-format": "stream-json",
+                "--mode": "plan", "--effort": "xhigh", "--agent": "reviewer",
+                "--project": "project", "--resume": "prior-session", "--add-dir": r"C:\references",
+            }.items():
+                self.assertEqual(argv[argv.index(flag) + 1], value)
+            return _start_process([sys.executable, "-I", "-B", "-c", child_code], **kwargs)
+
+        with patch("workbench.adapters._start_process", side_effect=start):
+            result = AdapterRegistry().invoke(
+                card, prompt, **{**OPTIONS, "effort": "xhigh"}, truncate_prompt=False,
+                resume_conversation_id="prior-session",
+            )
+        self.assertEqual(result["output_text"], hashlib.sha256((prompt + AGY_TEXT_ONLY_NOTE).encode()).hexdigest())
+        self.assertEqual(result["session_id"], "stream-session")
+        self.assertEqual(result["usage"], {"input_tokens": 4, "output_tokens": 1})
+
+    def test_agy_short_prompt_retains_json_print_arguments(self):
+        runner = Mock(return_value=(0, json.dumps({"response": "ok"}), ""))
+        result = AdapterRegistry(process_runner=runner).invoke(AGY_CARD, "short prompt", **OPTIONS)
+        self.assertEqual(result["output_text"], "ok")
+        argv = runner.call_args.kwargs["command"]
+        self.assertEqual(argv[-2:], ["--print", "short prompt" + AGY_TEXT_ONLY_NOTE])
+        self.assertEqual(argv[argv.index("--output-format") + 1], "json")
+        self.assertIsNone(runner.call_args.kwargs["input"])
+
+    def test_agy_stream_failure_preserves_usage_and_saved_conversation_on_retry(self):
+        prompt = "x" * 25_000
+        runner = Mock(side_effect=[
+            (1, jsonl(
+                {"event": "init", "conversation_id": "stream-session"},
+                {"event": "result", "result": {
+                    "status": "ERROR", "conversation_id": "stream-session", "usage": {"input_tokens": 4},
+                    "error": {"code": 503, "message": "503 Service Unavailable"},
+                }},
+            ), ""),
+            (0, jsonl({"event": "result", "result": {
+                "status": "SUCCESS", "response": "ok", "conversation_id": "stream-session",
+                "usage": {"input_tokens": 4, "output_tokens": 3},
+            }}), ""),
+        ])
+        with patch("workbench.adapters.time.sleep"):
+            result = AdapterRegistry(process_runner=runner).invoke(AGY_CARD, prompt, **OPTIONS)
+        self.assertEqual(result["usage"]["input_tokens"], 8)
+        self.assertEqual(result["usage"]["output_tokens"], 3)
+        first_kwargs, second_kwargs = [call.kwargs for call in runner.call_args_list]
+        self.assertEqual(first_kwargs["input"], second_kwargs["input"])
+        self.assertEqual(json.loads(second_kwargs["input"])["message"]["content"], prompt + AGY_TEXT_ONLY_NOTE)
+        self.assertEqual(second_kwargs["command"][second_kwargs["command"].index("--resume") + 1], "stream-session")
+
+    def test_agy_stream_unavailable_or_missing_result_fails_without_truncation(self):
+        for outcome, expected in (
+            ((2, "", "flag provided but not defined: -input-format"), "does not support stdin stream-json"),
+            ((0, jsonl({"event": "init"}), ""), "did not return a single valid terminal result"),
+        ):
+            with self.subTest(outcome=outcome):
+                runner = Mock(return_value=outcome)
+                with self.assertRaisesRegex(ValueError, expected):
+                    AdapterRegistry(process_runner=runner).invoke(AGY_CARD, "x" * 25_000, **OPTIONS)
+                self.assertEqual(runner.call_count, 1)
+                self.assertNotIn("[context truncated]", runner.call_args.kwargs["input"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows synchronous stdin write regression")
+    def test_agy_stream_stops_at_deadline_even_when_child_does_not_read_stdin(self):
+        def start(_argv, **kwargs):
+            return _start_process([sys.executable, "-I", "-B", "-c", "import time; time.sleep(10)"], **kwargs)
+
+        with patch("workbench.adapters._start_process", side_effect=start):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                AdapterRegistry().invoke(AGY_CARD, "x" * 120_000, **{**OPTIONS, "timeout_s": 2})
+
+    def test_cli_interrupt_terminates_process_before_releasing_its_job(self):
+        for card in (AGY_CARD, CODEX_CARD):
+            with self.subTest(provider=card["provider"]):
+                proc = Mock()
+                proc.communicate.side_effect = KeyboardInterrupt()
+                cleanup = Mock()
+                with (
+                    patch("workbench.adapters._start_process", return_value=proc),
+                    patch("workbench.adapters.AdapterRegistry._monitor_codex", side_effect=KeyboardInterrupt()),
+                    patch("workbench.adapters._kill_process_tree", return_value=True) as terminate,
+                    patch("workbench.adapters._close_process_job") as release,
+                ):
+                    cleanup.attach_mock(terminate, "terminate")
+                    cleanup.attach_mock(release, "release")
+                    with self.assertRaises(KeyboardInterrupt):
+                        AdapterRegistry().invoke(card, "prompt", **OPTIONS)
+                self.assertEqual(cleanup.mock_calls, [call.terminate(proc, ANY), call.release(proc)])
+
+    def test_cli_shutdown_terminates_background_process_tree_and_blocks_new_launch(self):
+        adapter = AdapterRegistry()
+        with tempfile.TemporaryDirectory() as directory:
+            child_pid_file = Path(directory) / "child.pid"
+            parent_code = """
+from pathlib import Path
+import subprocess, sys, time
+child = subprocess.Popen(
+    [sys.executable, "-I", "-B", "-c", "import time; time.sleep(30)"],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+pid_file = Path(sys.argv[1])
+pending_pid_file = pid_file.with_suffix(".pending")
+pending_pid_file.write_text(str(child.pid))
+pending_pid_file.replace(pid_file)
+time.sleep(30)
+"""
+
+            def start(_argv, **kwargs):
+                return _start_process(
+                    [sys.executable, "-I", "-B", "-c", parent_code, str(child_pid_file)], **kwargs,
+                )
+
+            def run():
+                try:
+                    adapter.invoke(AGY_CARD, "prompt", **OPTIONS)
+                except RuntimeError as exc:
+                    failure.append(exc)
+
+            failure = []
+            worker = threading.Thread(target=run, daemon=True)
+            with patch("workbench.adapters._start_process", side_effect=start) as launch:
+                worker.start()
+                try:
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and not child_pid_file.exists():
+                        time.sleep(0.02)
+                    child_pid = int(child_pid_file.read_text())
+                    self.assertIs(process_identity(child_pid)[0], True)
+                finally:
+                    adapter.interrupt_active_processes()
+                    worker.join(timeout=3)
+                self.assertFalse(worker.is_alive())
+                self.assertIs(process_identity(child_pid)[0], False)
+                self.assertEqual(len(failure), 1)
+                with self.assertRaisesRegex(RuntimeError, "Model CLI adapter is shutting down"):
+                    adapter.invoke(AGY_CARD, "new prompt", **OPTIONS)
+                self.assertEqual(launch.call_count, 1)
+
     def test_http_honors_retry_after_and_probes_without_model_attempts(self):
         opener = Mock()
         opener.open.side_effect = (

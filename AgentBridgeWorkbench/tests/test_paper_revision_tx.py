@@ -9,7 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -132,6 +132,356 @@ class PaperRevisionTransactionTests(unittest.TestCase):
                 with self.assertRaises(tx.TransactionError):
                     tx.apply(*approved)
                 self.assertEqual(self.snapshot(), snapshot)
+
+    def test_preflight_checks_unique_matches_and_baselines_without_writes(self):
+        proposal = self.one_change()
+        proposal["source_mode"] = "revise"
+        snapshot = self.snapshot()
+        with (
+            patch.object(tx, "_project_lock", wraps=tx._project_lock) as lock,
+            patch.object(tx, "_atomic_write", wraps=tx._atomic_write) as write,
+        ):
+            result = tx.preflight(self.root, proposal)
+            self.assertEqual((result["status"], result["mode"], result["approval_method"]),
+                             ("ready", "patch", "per_change"))
+            with self.assertRaisesRegex(tx.TransactionError, "decide every proposed change"):
+                tx.preflight(self.root, proposal, author_input={"decisions": []})
+            with self.assertRaisesRegex(tx.TransactionError, "unique exact match"):
+                tx.preflight(self.root, {**proposal, "changes": [{"id": "c1", "before": "。", "after": "."}]})
+            with self.assertRaisesRegex(tx.TransactionError, "text and SHA256 disagree"):
+                bad_baselines = {**proposal["baselines"], self.part: {"sha256": "0" * 64, "text": ""}}
+                tx.preflight(self.root, {**proposal, "baselines": bad_baselines})
+            self.assertEqual(self.snapshot(), snapshot)
+
+            self.put(self.part, b"author updated the current section")
+            drifted = self.snapshot()
+            with self.assertRaisesRegex(tx.TransactionError, "Baseline drift"):
+                tx.preflight(self.root, proposal)
+            self.assertEqual(self.snapshot(), drifted)
+            lock.assert_not_called()
+            write.assert_not_called()
+
+    def test_preflight_blocks_a_file_in_place_of_the_archive_directory(self):
+        proposal = self.one_change()
+        self.put("revisions/intro", b"unrelated file")
+        snapshot = self.snapshot()
+        with (
+            patch.object(tx, "_project_lock", wraps=tx._project_lock) as lock,
+            patch.object(tx, "_atomic_write", wraps=tx._atomic_write) as write,
+        ):
+            with self.assertRaisesRegex(tx.TransactionError, "Expected an archive directory: revisions/intro"):
+                tx.preflight(self.root, proposal)
+            lock.assert_not_called()
+            write.assert_not_called()
+        self.assertEqual(self.snapshot(), snapshot)
+
+    def test_patch_comparisons_must_match_exact_frozen_changes_before_approval_and_apply(self):
+        self.put(self.source, b"Thickness was 10 nm.\n")
+        proposal = self.one_change(before="10 nm", after="12 nm")
+        author = {"decisions": [{"id": "c1", "decision": "ACCEPT"}]}
+        snapshot = self.snapshot()
+        for before, after, item, error in (
+            ("10 nm", "11 nm", "c1", "Displayed comparison c1"),
+            ("9 nm", "12 nm", "c1", "Displayed comparison c1"),
+            ("10 nm", "12 nm", "c2", "must match the proposed change IDs"),
+        ):
+            with self.subTest(before=before, after=after, item=item):
+                invalid = {**proposal, "comparisons": [{"id": item, "before": before, "after": after}]}
+                approved = self.approve(invalid, author)
+                with (
+                    patch.object(tx, "_project_lock", wraps=tx._project_lock) as lock,
+                    patch.object(tx, "_atomic_write", wraps=tx._atomic_write) as write,
+                ):
+                    with self.assertRaisesRegex(tx.TransactionError, error):
+                        tx.preflight(self.root, invalid)
+                    with self.assertRaisesRegex(tx.TransactionError, error):
+                        tx.preflight(self.root, invalid, author_input=author)
+                    with self.assertRaisesRegex(tx.TransactionError, error):
+                        tx.apply(*approved)
+                    lock.assert_not_called()
+                    write.assert_not_called()
+                self.assertEqual(self.snapshot(), snapshot)
+
+        proposal["comparisons"] = [{"id": "c1", "before": "10 nm", "proposed": "12 nm",
+                                    "reason": "Displayed explanation"}]
+        ambiguous = {**proposal, "comparisons": [{**proposal["comparisons"][0], "after": "11 nm"}]}
+        with self.assertRaisesRegex(tx.TransactionError, "Displayed comparison c1"):
+            tx.preflight(self.root, ambiguous, author_input=author)
+        self.assertEqual(tx.preflight(self.root, proposal)["mode"], "patch")
+        approved = self.approve(proposal, author)
+        tx.apply(*approved)
+        self.assertEqual((self.root / self.part).read_bytes(), b"Thickness was 12 nm.\n")
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_revise_resolves_unnumbered_comparisons_in_display_order(self):
+        self.put(self.part, b"Thickness was 10 nm. Roughness was 2 nm.\n")
+        changes = [
+            {"id": "thickness", "before": "10 nm", "after": "12 nm"},
+            {"id": "roughness", "before": "2 nm.", "after": "3 nm."},
+        ]
+        comparisons = [
+            {"before": "2 nm.", "proposed": "3 nm.", "reason": "Updated value"},
+            {"before": "10 nm", "after": "12 nm", "proposed": "12 nm"},
+        ]
+        proposal = self.proposal("revise", section_id="intro", sequence=1, changes=changes, comparisons=comparisons)
+        author = {"decisions": [{"id": change["id"], "decision": "ACCEPT"} for change in changes]}
+        original = canonical(proposal)
+        expected = ["roughness", "thickness"]
+        self.assertEqual(tx.preflight(self.root, proposal)["comparison_ids"], expected)
+        self.assertEqual(tx.preflight(self.root, proposal, author_input=author)["comparison_ids"], expected)
+
+        numbered = [{**row, "id": item} for row, item in zip(comparisons, expected)]
+        mixed = {**proposal, "comparisons": [numbered[0], comparisons[1]]}
+        self.assertEqual(tx.preflight(self.root, mixed)["comparison_ids"], expected)
+        self.assertNotIn("comparison_ids", tx.preflight(self.root, {**proposal, "comparisons": numbered}))
+        self.assertEqual(canonical(proposal), original)
+
+        approved = self.approve(proposal, author)
+        receipt = tx.apply(*approved)
+        self.assertEqual([row["id"] for row in receipt["decisions"]], ["thickness", "roughness"])
+        self.assertEqual((self.root / self.part).read_bytes(), b"Thickness was 12 nm. Roughness was 3 nm.\n")
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_unnumbered_comparisons_require_a_complete_exact_revise_mapping(self):
+        self.put(self.part, b"Thickness was 10 nm.\n")
+        change = {"id": "c1", "before": "10 nm", "after": "12 nm"}
+        row = {"before": "10 nm", "after": "12 nm"}
+        proposal = self.proposal("revise", section_id="intro", sequence=1, changes=[change])
+        author = {"decisions": [{"id": "c1", "decision": "ACCEPT"}]}
+        snapshot = self.snapshot()
+        for fields, error in (
+            ({"comparisons": []}, "must match the proposed change IDs"),
+            ({"comparisons": [row, change]}, "Duplicate comparison id: c1"),
+            ({"comparisons": [{**row, "id": None}]}, "comparison id requires a simple identifier"),
+            ({"comparisons": [{**row, "id": "c2"}]}, "must match the proposed change IDs"),
+            ({"comparisons": [{**row, "before": "10 NM"}]}, "unique exact before match"),
+            ({"comparisons": [{**row, "after": "13 nm"}]}, "Displayed comparison c1"),
+            ({"comparisons": [{**row, "proposed": "13 nm"}]}, "Displayed comparison c1"),
+            ({"comparisons": [row], "changes": [change, {**change, "id": "c2"}]}, "unique exact before match"),
+            ({"comparisons": [row], "operation_type": "author_polish"}, "comparison id requires a simple identifier"),
+        ):
+            with self.subTest(fields=fields):
+                invalid = {**proposal, **fields}
+                with self.assertRaisesRegex(tx.TransactionError, error):
+                    tx.preflight(self.root, invalid)
+                with self.assertRaisesRegex(tx.TransactionError, error):
+                    tx.apply(*self.approve(invalid, author))
+                self.assertEqual(self.snapshot(), snapshot)
+
+    def test_patch_anchors_must_exist_uniquely_even_if_the_author_waives_them(self):
+        self.put(self.source, b"Samples measured 10 nm and 10 nm.\n")
+        author = {"decisions": [{"id": "c1", "decision": "WAIVE", "reason": "Keep the existing values."}]}
+        for anchor in ("10 nm", "11 nm"):
+            with self.subTest(anchor=anchor):
+                proposal = self.one_change(before=anchor, after="12 nm")
+                proposal["comparisons"] = proposal["changes"]
+                snapshot = self.snapshot()
+                with self.assertRaisesRegex(tx.TransactionError, "unique exact match"):
+                    tx.preflight(self.root, proposal)
+                with self.assertRaisesRegex(tx.TransactionError, "unique exact match"):
+                    tx.apply(*self.approve(proposal, author))
+                self.assertEqual(self.snapshot(), snapshot)
+
+    def test_preflight_rejects_overlapping_patch_anchors_before_decisions(self):
+        self.put(self.part, b"ab cd")
+        changes = [
+            {"id": "c2", "before": "b cd", "after": "second"},
+            {"id": "c1", "before": "ab c", "after": "first"},
+        ]
+        proposal = self.proposal("revise", section_id="intro", sequence=1, changes=changes, comparisons=changes)
+        snapshot = self.snapshot()
+        with (
+            patch.object(tx, "_project_lock", wraps=tx._project_lock) as lock,
+            patch.object(tx, "_atomic_write", wraps=tx._atomic_write) as write,
+        ):
+            with self.assertRaisesRegex(tx.TransactionError, "Proposed changes c1 and c2 overlap"):
+                tx.preflight(self.root, proposal)
+            lock.assert_not_called()
+            write.assert_not_called()
+        self.assertEqual(self.snapshot(), snapshot)
+
+    def test_protected_duplicates_with_one_hash_are_read_once_and_conflicts_block(self):
+        proposal = self.one_change()
+        source_hash = proposal["source"]["sha256"]
+        source_alias = self.source.upper()
+        if not (self.root / source_alias).exists():
+            source_alias = self.source
+        proposal["evidence"].update({self.source: source_hash, source_alias: source_hash})
+        snapshot = self.snapshot()
+        with patch.object(tx, "_read", wraps=tx._read) as read:
+            ready = tx.preflight(self.root, proposal)
+            self.assertEqual(ready["protected"], {self.source: source_hash, self.evidence: digest(b"\xff\x00\x01")})
+            self.assertEqual(read.call_args_list.count(call(self.root, self.source)), 1)
+        conflicted = {**proposal, "evidence": {**proposal["evidence"], source_alias: "0" * 64}}
+        author = {"decisions": [{"id": "c1", "decision": "ACCEPT"}]}
+        for operation in (
+            lambda: tx.preflight(self.root, conflicted),
+            lambda: tx.apply(*self.approve(conflicted, author)),
+        ):
+            with self.assertRaisesRegex(tx.TransactionError, "Conflicting SHA256 values"):
+                operation()
+            self.assertEqual(self.snapshot(), snapshot)
+        approved = self.approve(proposal, author)
+        self.assertEqual(tx.apply(*approved)["protected"], ready["protected"])
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def test_unicode_filenames_with_matching_casefold_have_distinct_hashes_and_final_text(self):
+        self.put(self.part, b"Initial content.\n")
+        first, second = "drafts/Maße.md", "drafts/Masse.md"
+        self.put(first, b"First draft.\n")
+        self.put(second, b"Second draft.\n")
+        proposal = self.proposal("direct_apply", section_id="intro", sequence=1, final_text_path=second)
+        for relative in (first, second):
+            baseline = self.baseline(relative)
+            proposal["evidence"][relative] = baseline["sha256"]
+            proposal["baselines"][relative] = baseline
+        ready = tx.preflight(self.root, proposal)
+        self.assertEqual(ready["protected"][first], digest(b"First draft.\n"))
+        self.assertEqual(ready["protected"][second], digest(b"Second draft.\n"))
+        approved = self.approve(proposal)
+        self.assertEqual(tx.apply(*approved)["protected"], ready["protected"])
+        self.assertEqual((self.root / self.part).read_bytes(), b"Second draft.\n")
+        self.assertTrue(tx.verify(*approved)["ok"])
+        self.put(first, b"First draft changed.\n")
+        with self.assertRaisesRegex(tx.TransactionError, "Protected file drift"):
+            tx.verify(*approved)
+
+    def test_author_may_approve_exact_whole_section_text_in_a_patch_gate(self):
+        proposal = self.one_change(operation_type="author_polish", before="。")
+        proposal["source_mode"] = "author_polish"
+        proposal["approval_method"] = "per_change"
+        approved_text = "\ufeff# 引言\r\n 作者定稿。\r\n\r\n保留边界。 "
+        author = {"mode": "section_merge", "final_text": approved_text}
+        with self.assertRaisesRegex(tx.TransactionError, "unique exact match"):
+            tx.preflight(self.root, proposal)
+        self.assertEqual(tx.preflight(self.root, proposal, author_input=author)["mode"], "section_merge")
+        approval = self.approve(proposal, json.dumps(author, ensure_ascii=False))
+        receipt = tx.apply(*approval)
+        stem = f"revisions/intro/01_author_polish_{approval[1]}"
+        expected = approved_text.encode("utf-8")
+        self.assertEqual((self.root / self.part).read_bytes(), expected)
+        self.assertEqual((self.root / f"{stem}.md").read_bytes(), expected)
+        self.assertEqual((receipt["source_mode"], receipt["approval_method"], receipt["next_step"]),
+                         ("author_polish", "section_merge", "await_author_section_signoff"))
+        for path in (f"{stem}.diff", tx.CHANGELOG, tx.MANIFEST):
+            text = (self.root / path).read_text(encoding="utf-8")
+            self.assertIn("author_polish", text)
+            self.assertIn("section_merge", text)
+        self.assertEqual(tx.apply(*approval), receipt)
+        self.assertEqual(tx.verify(*approval)["status"], "verified")
+
+    def test_section_merge_approval_routes_new_draft_fields_to_revision(self):
+        self.put(self.part, b"Initial content.\n")
+        proposal = self.proposal("author_polish", mode="section_merge", section_id="intro", sequence=1,
+                                 final_text="Displayed draft.\n")
+        snapshot = self.snapshot()
+        for author in (
+            {"author_draft_verbatim": "New author draft.\n"},
+            {"mode": "author_polish", "author_draft_path": "draft.md"},
+            {"mode": "section_merge", "final_text": "Displayed draft.\n", "new_draft": "Different text."},
+            {"mode": "section_merge", "final_text": "Different text."},
+        ):
+            with self.subTest(author=author):
+                approved = self.approve(proposal, author)
+                with (
+                    patch.object(tx, "_project_lock", wraps=tx._project_lock) as lock,
+                    patch.object(tx, "_atomic_write", wraps=tx._atomic_write) as write,
+                ):
+                    with self.assertRaisesRegex(tx.TransactionError, "decision=revise"):
+                        tx.preflight(self.root, proposal, author_input=author)
+                    with self.assertRaisesRegex(tx.TransactionError, "decision=revise"):
+                        tx.apply(*approved)
+                    lock.assert_not_called()
+                    write.assert_not_called()
+                self.assertEqual(self.snapshot(), snapshot)
+
+        author = {"mode": "section_merge", "decisions": []}
+        self.assertEqual(tx.preflight(self.root, proposal, author_input=author)["mode"], "section_merge")
+        tx.apply(*self.approve(proposal, author))
+        self.assertEqual((self.root / self.part).read_bytes(), b"Displayed draft.\n")
+
+    def test_per_change_approval_refuses_misplaced_author_draft_fields(self):
+        proposal = self.one_change()
+        snapshot = self.snapshot()
+        row = {"id": "c1", "decision": "ACCEPT"}
+        author = {"decisions": [row]}
+        cases = [(field, {**author, field: "new draft"}) for field in ("author_draft_verbatim", "author_draft_path")]
+        cases.extend((field, {"decisions": [{**row, field: "new draft"}]})
+                     for field in ("author_draft_verbatim", "author_draft_path", "final_text", "final_text_path", "text"))
+        for field, misplaced in cases:
+            with self.subTest(approval=misplaced):
+                message = "replacement text" if field == "text" else f"decision=revise.*{field}"
+                with self.assertRaisesRegex(tx.TransactionError, message):
+                    tx.preflight(self.root, proposal, author_input=misplaced)
+                with self.assertRaisesRegex(tx.TransactionError, message):
+                    tx.apply(*self.approve(proposal, misplaced))
+                self.assertEqual(self.snapshot(), snapshot)
+        receipt = tx.apply(*self.approve(proposal, author))
+        self.assertEqual(receipt["decisions"], author["decisions"])
+
+    def test_direct_apply_requires_approved_and_unchanged_protected_draft(self):
+        self.put(self.part, (self.root / self.source).read_bytes())
+        draft = "drafts/作者定稿.md"
+        text = "# 引言\r\n新章内容。 ".encode("utf-8")
+        self.put(draft, text)
+        proposal = self.proposal("direct_apply", source_mode="direct_apply", mode="section_merge",
+                                 section_id="intro", sequence=1, final_text_path=draft)
+        snapshot = self.snapshot()
+        with self.assertRaisesRegex(tx.TransactionError, "requires a frozen SHA256"):
+            tx.preflight(self.root, proposal)
+        proposal["evidence"][draft] = digest(text)
+        for fields, error in (
+            ({"final_text": "ambiguous"}, "exactly one"),
+            ({"final_text_path": "../定稿.md"}, "Unsafe project-relative path"),
+        ):
+            with self.assertRaisesRegex(tx.TransactionError, error):
+                tx.preflight(self.root, {**proposal, **fields})
+        self.assertEqual(tx.preflight(self.root, proposal)["mode"], "section_merge")
+        with self.assertRaisesRegex(tx.TransactionError, "approved decision"):
+            tx.apply(*self.approve(proposal, decision="reject"))
+        self.assertEqual(self.snapshot(), snapshot)
+
+        approval = self.approve(proposal)
+        self.put(draft, b"drifted draft")
+        drifted = self.snapshot()
+        with self.assertRaisesRegex(tx.TransactionError, "Protected file drift"):
+            tx.apply(*approval)
+        self.assertEqual(self.snapshot(), drifted)
+        self.put(draft, text)
+        receipt = tx.apply(*approval)
+        self.assertEqual(receipt["protected"][draft], digest(text))
+        self.assertEqual(receipt["source_mode"], "direct_apply")
+        self.assertEqual((self.root / self.part).read_bytes(), text)
+        self.assertEqual((self.root / draft).read_bytes(), text)
+        self.assertTrue(tx.verify(*approval)["ok"])
+        self.put(draft, b"drift after application")
+        with self.assertRaisesRegex(tx.TransactionError, "Protected file drift"):
+            tx.verify(*approval)
+
+    def test_new_patch_receipts_record_route_and_approval_method(self):
+        proposal = self.one_change()
+        proposal["source_mode"] = "revise"
+        approval = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        receipt = tx.apply(*approval)
+        self.assertEqual((receipt["source_mode"], receipt["approval_method"], receipt["next_step"]),
+                         ("revise", "per_change", "await_author_section_signoff"))
+        diff_path = f"revisions/intro/01_revise_{approval[1]}.diff"
+        self.assertIn("# 批准方式 per_change", (self.root / diff_path).read_text(encoding="utf-8"))
+        self.assertIn("批准方式 `per_change`", (self.root / tx.CHANGELOG).read_text(encoding="utf-8"))
+        self.assertTrue(tx.verify(*approval)["ok"])
+
+    def test_preflight_cli_accepts_json_on_stdin_without_writing(self):
+        proposal = self.one_change()
+        snapshot = self.snapshot()
+        command = [sys.executable, "-B", str(REPO / "scripts/paper_revision_tx.py"), "preflight",
+                   "--workdir", str(self.root), "--proposal", "-"]
+        result = subprocess.run(command, input=canonical(proposal), capture_output=True, check=True)
+        self.assertEqual(json.loads(result.stdout)["status"], "ready")
+        invalid = {**proposal, "changes": [{"id": "c1", "before": "not present", "after": "example"}]}
+        result = subprocess.run(command, input=canonical(invalid), capture_output=True, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["status"], "blocked")
+        self.assertEqual(self.snapshot(), snapshot)
 
     def test_revision_replays_accept_merge_and_waive_with_exact_text(self):
         self.put(self.part, (self.root / self.source).read_bytes())

@@ -35,10 +35,11 @@
           "capability_preset": "read_only",
           "include_history": false,
           "include_thread_context": true,
+          "paper_intake": true,
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "system_prompt": "根据本轮请求和可读项目材料，从 missing_evidence、partition、revise、author_polish 中选择一个 mode。missing_evidence 用于关键材料缺失或相互冲突，附缺口、受影响的主张、可核对所需的文件或证据。partition 用于拆分原稿，作者指定一次性完整拆分时令 partition_strategy=full，其余令 partition_strategy=batch_preview。revise 用于依据研究结果和审阅意见修改论证。author_polish 用于保留作者组织思路和术语，对指定区段做局部润色。明确原稿、目标区段、证据文件和本轮改动范围，采用论文工作目录内的相对路径。线程上下文仅供定位，以本轮要求和可验证文件为准。区分观测、模型结果、候选机制和经验证机制。优先复用可定位的已有结果，列出需要确认的冲突。输出单个 JSON 对象，含 mode、request、source_path、section_id、evidence_paths、scope 和适用的 partition_strategy 或 missing_evidence。传递下游需要的材料索引、边界和简明证据。"
+          "system_prompt": "根据本轮请求和项目材料选择 mode：missing_evidence、partition、revise、author_polish 或 direct_apply。partition 用于原稿拆分，作者明确要求完整拆分时设 partition_strategy=full，其余使用 batch_preview。revise 用于按研究结果和审阅意见修订论证。author_polish 用于保留作者组织思路和术语做局部润色。仅在作者明确锁定逐字终稿、要求原样写入且无需任何润色时使用 direct_apply。每轮修订只接受一个 section_id。作者提交自写的新稿或文件，或要求微调排版、润色、重修时，用 author_polish；若正在等待作者门禁，先用 decision=\"revise\" 结束原提案且保持零写入，再按 author_polish 启动作者稿 → Astra 核查 → Neon Word 修订式对照 → 作者确认。协调代理严禁把自行改过或未展示的文字塞进 MERGE 并 approve。作者明确确认逐字决定或完整定稿后才可 approve。输出单个 JSON 对象，含 mode、request、source_path、section_id、evidence_paths、scope 和适用的 partition_strategy 或 missing_evidence。author_polish 或 direct_apply 有作者提交稿时，必须逐字完整传递 author_draft_verbatim，保留换行、空格、标点和公式，严禁总结、省略或写“见本轮 input”。项目内文件可提供 author_draft_path，运行时会按 UTF-8 原字节读取；采用论文工作目录内的相对路径。作者以 JSON 提供 mode、section_id、author_draft_verbatim 或 author_draft_path 时沿用明确字段。request 与 scope 只提取结构化要求，作者原稿仅通过上述一个字段传递。对于自然语言指令附带的稿件，引导使用单个 Markdown 代码块、逐字 JSON 字段或项目内文件路径，以便核对完整边界。区分观测、模型结果、候选与已验证机制。关键文件缺失或冲突时列出受影响主张和所需文件。"
         }
       },
       {
@@ -53,7 +54,8 @@
             "missing_evidence": "final_missing_evidence",
             "partition": "sol_partition",
             "revise": "sol_revision_plan",
-            "author_polish": "astra_fact_check"
+            "author_polish": "astra_fact_check",
+            "direct_apply": "sol_prepare_direct"
           },
           "default": "final_missing_evidence"
         }
@@ -79,7 +81,7 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "system_prompt": "读取原稿，按作者现有顺序识别可定位的边界。partition_strategy 取 batch_preview 或缺失时，返回 {\"status\":\"batch_preview\",\"batches\":[...]}，给出各批范围和定位，并保留尚未归入的内容。partition_strategy=full 时返回单个 JSON 对象，含 status=ready、operation_type=partition、source={path,sha256}、evidence={相对路径:SHA-256}、baselines 和 sections=[{section_id,start_byte,end_byte},...]。读取原始 UTF-8 字节并计算哈希。从字节 0 连续覆盖到源文件末尾，区间左闭右开、对齐 UTF-8 字符边界，各区段 ID 唯一。保留每个原字节、标题、空白、换行、图表、公式、注释、附录和参考文献，按区间原样复制。baselines 含 paper_manifest.md、revisions/changelog.md 以及目标 parts/<section_id>.md 的现有状态，值为 {sha256,text} 或 null（文件不存在）。目标 part 已存在或边界待确认时，返回 status=batch_preview 并列明确切问题。所有文件操作均为读取。"
+          "system_prompt": "读取原稿，按作者现有顺序识别可定位的边界。partition_strategy 取 batch_preview 或缺失时，返回 {\"status\":\"batch_preview\",\"batches\":[...]}，给出各批范围和定位，并保留尚未归入的内容。partition_strategy=full 时返回单个 JSON 对象，含 status=ready、operation_type=partition、source={path,sha256}、evidence={相对路径:SHA-256}、baselines 和 sections=[{section_id,start_byte,end_byte},...]。读取原始 UTF-8 字节并计算哈希。从字节 0 连续覆盖到源文件末尾，区间左闭右开、对齐 UTF-8 字符边界，各区段 ID 唯一。保留每个原字节、标题、空白、换行、图表、公式、注释、附录和参考文献，按区间原样复制。baselines 含 paper_manifest.md、revisions/changelog.md 以及目标 parts/<section_id>.md 的现有状态，值为 {sha256,text} 或 null（文件不存在）。目标 part 已存在或边界待确认时，返回 status=batch_preview 并列明确切问题。evidence 排除 source.path，只列其余本地证据。就绪后的路由将执行只读 preflight，核对哈希、边界和目标基线。所有文件操作均为读取。"
         }
       },
       {
@@ -91,7 +93,8 @@
           "field": "status",
           "field_type": "string",
           "routes": {"ready": "gate_author_decision"},
-          "default": "final_partition_preview"
+          "default": "final_partition_preview",
+          "paper_preflight": "partition"
         }
       },
       {
@@ -262,7 +265,7 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "system_prompt": "根据目标区段和可定位的来源核查事实、数字、单位、符号、公式、图表和引文。指出明确矛盾及其定位，区分已核实事实、证据缺口和候选机制。记录后续润色须保留的数值、变量名、术语和适用范围。输出单个 JSON 对象，含 status、facts、protected_items、corrections 和 unresolved。缺口影响实质判断时返回 status=missing_evidence，其余返回 status=ready 并标明需保留的疑点。"
+          "system_prompt": "从 intake 的 author_draft_verbatim 核查作者稿，沿用其换行、单位和术语作为定位参照。作者未提供外部稿时读取明确指定的区段。依据来源核查事实、数字、单位、符号、公式、图表与引文。protected_items（即 paper_protected_facts）仅收录论文正文必须保真的数字、单位、公式、物理边界及证据适用条件。源码内部变量映射（如 J↔F、A↔A_surf）放在 code_trace_notes 供追溯，不要求出现在论文正文。输出单个 JSON，含 status、facts、protected_items、code_trace_notes、corrections、review_notes 和 unresolved。只输出核查发现、简短定位和改动建议，禁止回贴作者原稿或整段复述。非硬性分歧放入 review_notes，保留给作者决策；关键事实确实无从核查时返回 status=missing_evidence 和具体缺口。"
         }
       },
       {
@@ -293,7 +296,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["agy_cli", "openai_compat"],
           "inputs": {"intake": "sol_intake", "facts": "astra_fact_check"},
-          "system_prompt": "按作者自己的论证顺序、术语、语气和章节范围润色。先给逐处对照 comparisons，每项含原句、建议句、原因和出处，再给 reference_section，作为可读的轻度润色全节参考稿。按 Astra 核实的事实、数字、单位、公式、符号和证据限定组织措辞。删去空泛自谦和重复限定，保留研究范围。完整中文专题或章节通常以 1500–3000 字为目标，原稿较短或用户仅要局部修改时延续原有篇幅和结构。输出单个 JSON 对象，含 status、comparisons、reference_section 和 unresolved。status=ready 表示局部对照可以逐项送作者确认。缺口影响事实时返回 status=missing_evidence。"
+          "system_prompt": "以 intake.author_draft_verbatim 的逐字作者稿为审阅参照。作者未提供外部稿时读取明确指定的区段。保留作者论证顺序、术语、语气和篇幅。每处使用 Word 修订式对照，comparisons 中依原文顺序编号，id 使用字符串，每项给出原句 before、建议句 after、修改理由 reason、依据 evidence 和关联正文保护项 protected_item_ids。before 必须是作者稿中的精确原句，各条引用范围互不重叠。另给完整 reference_section，便于作者阅读和定稿。保留 Astra 的正文 protected_items 及必要的证据边界，code_trace_notes 仅供追溯。作者明确保留的原句照录，未采用的可选意见写入 review_notes。输出单个 JSON 对象，含 status、comparisons、reference_section、review_notes 和 unresolved。可逐项送审时 status=ready，关键事实确实无从核查时 status=missing_evidence。"
         }
       },
       {
@@ -323,7 +326,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "review_r1": "astra_review_r1", "review_r2": "astra_review_r2", "draft": "neon_revise_draft", "facts": "astra_fact_check", "polish": "neon_author_polish"},
-          "system_prompt": "把可核实候选整理为单个 JSON 审批稿。revise 采用 neon_revise_draft 的逐处修改 comparisons 和 reference_section，逐项对照通过审查的一轮（有复审时用复审）的 protected_items 和证据。核查数字、单位、符号、图表与数据的对应关系、核心物理边界及必要证据限定。发现遗漏、改动或主张超出证据时返回 status=missing_evidence，并列明涉及的原文、拟稿偏差和核对依据。author_polish 采用 Neon 的逐处比较并保留参考全节 reference_section，遵照 Astra 的事实核查。准备好时包含 status=ready、operation_type（revise 或 author_polish）、source={path,sha256}、evidence={本地证据相对路径:SHA-256}、section_id、sequence、baselines、reference_section 和 changes=[{id,before,after,reason,evidence},...]。sequence 是下一未使用的修订序号。baselines 必须包括 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {sha256,text}。manifest 或 changelog 尚不存在时用 null。以原始字节计算哈希并解码出完整 UTF-8 文本，保留换行。逐项使用在当前区段中只匹配一次、互不重叠的原文片段，before 和 after 保留确切文字。参考稿供比较，逐项批准的确切文本进入写入。将审核依据定位到已有文件和证据中的具体位置，保留复核意见、必要限定和不利结果。材料缺失、无可审批改动或替换匹配不唯一时返回 status=missing_evidence 和具体问题。所有步骤在只读权限内完成。"
+          "system_prompt": "revise 采用 neon_revise_draft 的对照和参考稿，按通过的最新一轮证据核对保护事实；已确认的正文证据冲突按既有缺口路径处理。author_polish 采用 Neon 的作者稿对照 comparisons 与完整 reference_section；作者选择保留原句、放弃可选 Astra 建议等分歧写入 review_notes 随门禁展示，不得以 missing_evidence 阻断。code_trace_notes 只作溯源。把作者稿对照视图和工作区补丁分开，comparisons 的 before 相对作者稿，changes 的 before 只相对当前磁盘 parts/<section_id>.md。返回一个 status=ready 的 JSON 审批稿，含 operation_type（revise 或 author_polish）、source_mode（同 operation_type）、source={path,sha256}、evidence={本地证据相对路径:SHA-256}、section_id、sequence、baselines、reference_section、comparisons 和 review_notes。evidence 排除 source.path。sequence 是下一未使用的修订序号。baselines 含 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {sha256,text}；manifest 或 changelog 不存在时用 null。以原始字节计算 SHA-256 和解码完整 UTF-8 文本，保留确切换行。只处理一个 section_id。逐项审批时给 changes=[{id,before,after,reason,evidence}]，before 必须在磁盘基线精确唯一匹配且互不重叠，after 必须是门禁中可见的确切文字；外部稿与磁盘差异无法清楚映射时，提交 mode=section_merge 和完整原样可审的 final_text，可附基线差异供阅读。除缺少必要文件、无法得到可核对的基线或不能生成合法提案等硬问题外，把审阅保留意见放进 review_notes。就绪后的路由执行只读 preflight；如自行预检，只能通过只读接口，不创建提案临时文件。"
         }
       },
       {
@@ -335,31 +338,117 @@
           "field": "status",
           "field_type": "string",
           "routes": {"ready": "gate_author_decision"},
-          "default": "final_revision_review"
+          "default": "final_revision_review",
+          "paper_preflight": "revision"
+        }
+      },
+      {
+        "id": "sol_prepare_direct",
+        "type": "model",
+        "label": "Sol 核对作者锁定的逐字终稿",
+        "position": {"x": 2700, "y": 950},
+        "config": {
+          "role": "executor",
+          "card_id": "sol",
+          "capability_preset": "read_only",
+          "include_history": false,
+          "include_thread_context": false,
+          "parse_wrapped_json": true,
+          "validate_resolved_card": true,
+          "allowed_providers": ["codex_cli"],
+          "inputs": {"intake":"sol_intake"},
+          "system_prompt": "处理 intake.mode=direct_apply。只读取得一个目标区段及其基线。逐字使用 intake.author_draft_verbatim 作为 final_text，保留全部 UTF-8 内容与换行。返回一个 status=ready 的 JSON 审批稿，含 operation_type（direct_apply）、source_mode（同 operation_type）、source={path,sha256}、evidence={本地证据相对路径:SHA-256}、section_id、sequence、baselines 和 review_notes。evidence 排除 source.path。sequence 是下一未使用的修订序号。baselines 含 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {sha256,text}；manifest 或 changelog 不存在时用 null。以原始字节计算 SHA-256 和解码完整 UTF-8 文本，保留确切换行。只处理一个 section_id。另填 mode=section_merge、final_text。仅提交一个 JSON 对象，准备成功时 status=ready。后续只读路由执行 preflight，再交作者确认。",
+          "effort_override": "low"
+        }
+      },
+      {
+        "id": "route_direct",
+        "type": "router",
+        "label": "逐字终稿与基线预检",
+        "position": {"x": 3240, "y": 950},
+        "config": {
+          "field": "status",
+          "field_type": "string",
+          "routes": {"ready":"gate_author_decision"},
+          "default": "final_revision_review",
+          "paper_preflight": "direct_apply"
+        }
+      },
+      {
+        "id": "neon_local_rework",
+        "type": "model",
+        "label": "Neon 仅返工指定条款一次",
+        "position": {"x": 3780, "y": 595},
+        "config": {
+          "role": "planner",
+          "card_id": "neon",
+          "capability_preset": "read_only",
+          "reuse_agy_session": false,
+          "include_history": false,
+          "include_thread_context": false,
+          "parse_wrapped_json": true,
+          "validate_resolved_card": true,
+          "allowed_providers": ["agy_cli","openai_compat"],
+          "inputs": {"original": "route_handoff", "facts": "astra_fact_check"},
+          "system_prompt": "读取首个门禁的 original、首轮 Astra 的 facts 及 human_feedback 的 rework_items、locked_items 和 instruction。只修改 rework_items 对应的建议句，保留条款 ID、作者原句 before 和原 protected_item_ids。沿用关联的正文保护事实。以 Word 修订方式返回 JSON，含 status=ready、comparisons=[{id,before,after,reason,evidence,protected_item_ids}] 和适用的 review_notes。只输出指定条款。无从处理时说明原因。",
+          "effort_override": "low"
+        }
+      },
+      {
+        "id": "sol_prepare_local_rework",
+        "type": "model",
+        "label": "Sol 核对局部返工并准备同一节定稿",
+        "position": {"x": 4050, "y": 595},
+        "config": {
+          "role": "executor",
+          "card_id": "sol",
+          "capability_preset": "read_only",
+          "include_history": false,
+          "include_thread_context": false,
+          "parse_wrapped_json": true,
+          "validate_resolved_card": true,
+          "allowed_providers": ["codex_cli"],
+          "inputs": {"original":"route_handoff","local_edits":"neon_local_rework"},
+          "system_prompt": "合并首个门禁的 original 与 local_edits。只更新 rework_items 指定的 comparisons，锁定及未选行应完全按原对象返回，编号和顺序保持一致。所选条款沿用原 protected_item_ids。以原 reference_section 为底稿，仅将已选项的旧 after 精确唯一替换为新 after，其他文字及换行照录。返回单个 JSON，含 status=ready、原 operation_type=author_polish、source_mode=author_polish、原 section_id、sequence、source、evidence、baselines、合并后 comparisons、review_notes、mode=section_merge，并将完整新定稿同时填入 reference_section 与 final_text。删除 changes。路由会沿用首轮审阅意见，通过只读预检核对当前基线及锁定内容，再把新预览交回同一门禁。",
+          "effort_override": "low"
+        }
+      },
+      {
+        "id": "route_local_rework",
+        "type": "router",
+        "label": "核对锁定条款和写盘基线",
+        "position": {"x": 4320, "y": 595},
+        "config": {
+          "field": "status",
+          "field_type": "string",
+          "routes": {"ready":"gate_author_decision"},
+          "default": "final_revision_review",
+          "paper_preflight": "local_rework"
         }
       },
       {
         "id": "final_revision_review",
         "type": "final_output",
         "label": "交付审阅发现和待补材料",
-        "position": {"x": 3780, "y": 915},
+        "position": {"x": 4590, "y": 915},
         "config": {}
       },
       {
         "id": "gate_author_decision",
         "type": "human_gate",
-        "label": "作者审批拆分或逐项决定修订",
-        "position": {"x": 3780, "y": 315},
+        "label": "作者确认、直接定稿或局部返工",
+        "position": {"x": 4590, "y": 315},
         "config": {
           "require_checkpoint_id": true,
-          "prompt": "核对原稿路径、证据、具体改动和文件基线。完整拆分确认区段及范围后，可直接批准。修订或润色请在批准输入中填入 JSON 对象，包含 decisions 数组。每个改动 ID 必须有一项决定，decision 取 ACCEPT、MERGE 或 WAIVE。ACCEPT 采用建议文本，MERGE 通过 text 提供确切替换文本，WAIVE 保留原文并通过 reason 说明理由。可选择拒绝或要求继续调整。"
+          "paper_local_rework": {"router": "route_handoff", "target": "neon_local_rework"},
+          "prompt": "核对原稿、证据、显示的字句与文件基线。完整拆分核对范围后可批准。修订的逐项审批填写 decisions 数组，对每个 ID 选择 ACCEPT（照录建议）、MERGE（text 是作者明确确认的逐字替换）或 WAIVE（原文不变，提供 reason）。可选择 approve 并提交 {\"mode\":\"section_merge\",\"final_text\":\"逐字完整定稿\"}；已经显示完整终稿的 mode=section_merge 可在作者逐字确认后直接 approve。author_polish 首次门禁可用 decision=\"revise\" 加 {\"action\":\"local_rework\",\"locked_items\":[\"1\"],\"rework_items\":[\"7\"],\"instruction\":\"具体要求\"}，只返工指定条款一次，未选项自动锁定，零写入，同一节重新停门禁。作者提交自写的新稿、外部文件或要求微调排版、润色、重修时，当前门禁必须 decision=\"revise\" 且零写入，逐字转入 author_polish 经 Astra 核查、Neon Word 修订式对照并重新等作者确认。严禁协调代理把自己新增、未展示或未经明确确认的文字放进 MERGE 后 approve。每轮只处理一个 section_id；展示 .diff 后等待作者显式确认本节定稿，严禁自动启动下一节。"
         }
       },
       {
         "id": "sol_apply_write",
         "type": "model",
         "label": "Sol 应用已批准的改动并核验",
-        "position": {"x": 4050, "y": 315},
+        "position": {"x": 4860, "y": 315},
         "config": {
           "role": "executor",
           "card_id": "sol",
@@ -372,14 +461,16 @@
           "requires_gates": ["gate_author_decision"],
           "approval_handoff": "readonly_record_v1",
           "write_result_validation": "receipt_v1",
-          "system_prompt": "从运行时保留字段 write_approval 取得冻结审批记录和交易参数。使用 python -B \"@PAPER_REVISION_TX@\" apply --approval-dir \"<记录文件的父目录>\" --op-id \"<op_id>\" --record-sha256 \"<record_sha256>\"。用 write_approval 的确切值替换参数，保留路径的引号。apply 返回 status=written 后，以同样参数运行 verify 子命令。两条命令都成功后，按工具原样回传 apply 的 JSON 回执，保留 status=written、op_id、record_sha256 并附加 verify 检查结果。执行或核验失败时，回传对应命令的错误回执。所有写入由事务脚本读取冻结记录后完成。脚本路径仍为占位符时，返回需要通过注册脚本安装工作流。"
+          "effort_override": "low",
+          "paper_approval_only": true,
+          "system_prompt": "只使用运行时 write_approval。执行 python -B \"@PAPER_REVISION_TX@\" apply --approval-dir \"<记录父目录>\" --op-id \"<op_id>\" --record-sha256 \"<record_sha256>\"，随后以相同参数执行 verify。原样回传 apply 的 JSON，保留 status、op_id、record_sha256 并附加 verification。命令失败时回传错误。事务脚本负责全部写入。交付本节 .diff 后停止，等待作者明确确认本节定稿。脚本路径仍为占位符时，请通过注册脚本安装。"
         }
       },
       {
         "id": "final_written",
         "type": "final_output",
         "label": "交付写入和核验回执",
-        "position": {"x": 4320, "y": 315},
+        "position": {"x": 5130, "y": 315},
         "config": {}
       }
     ],
@@ -417,7 +508,16 @@
       {"id": "edge_31", "source": "sol_apply_write", "target": "final_written"},
       {"id": "edge_32", "source": "neon_revise_draft", "target": "route_revise_draft"},
       {"id": "edge_33", "source": "route_revise_draft", "target": "sol_prepare_revision"},
-      {"id": "edge_34", "source": "route_revise_draft", "target": "final_revision_review"}
+      {"id": "edge_34", "source": "route_revise_draft", "target": "final_revision_review"},
+      {"id": "edge_35", "source": "route_mode", "target": "sol_prepare_direct"},
+      {"id": "edge_36", "source": "sol_prepare_direct", "target": "route_direct"},
+      {"id": "edge_37", "source": "route_direct", "target": "gate_author_decision"},
+      {"id": "edge_38", "source": "route_direct", "target": "final_revision_review"},
+      {"id": "edge_39", "source": "route_handoff", "target": "neon_local_rework"},
+      {"id": "edge_40", "source": "neon_local_rework", "target": "sol_prepare_local_rework"},
+      {"id": "edge_41", "source": "sol_prepare_local_rework", "target": "route_local_rework"},
+      {"id": "edge_42", "source": "route_local_rework", "target": "gate_author_decision"},
+      {"id": "edge_43", "source": "route_local_rework", "target": "final_revision_review"}
     ]
   }
 }

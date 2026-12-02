@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import sys
+from threading import Event, Lock, Thread
 from typing import TextIO
 
 PROJECT_DIR = Path(__file__).resolve().parent
@@ -13,7 +16,7 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from workbench.registry_sync import SafeArgumentParser, SharedRegistryBridge
-from workbench.session_runtime import SessionRuntime
+from workbench.session_runtime import SessionRuntime, graceful_worker_signals
 from workbench.storage import WorkbenchStore
 from workbench.workflow_v3 import compile_intent_to_v3
 
@@ -49,12 +52,28 @@ _WORKBENCH_ENTRYPOINTS = {
 _APP_ONLY = {"ui": {"visibility": ["app"]}}
 _APP_AND_MODEL = {"ui": {"visibility": ["app", "model"]}}
 _HARNESS = {"type": "string", "description": "Source label for the turn, such as Codex or Antigravity."}
+_WORKFLOW_CALLS = frozenset({"run_flow", "resume_flow", "retry_flow", "continue_session"})
+_QUERY_TOOLS = frozenset({
+    "get_session", "get_thread", "list_threads", "list_flows", "list_project_flows", "open_workbench",
+    "get_usage_metrics", "list_models", "app_workbench_snapshot",
+})
+_QUERY_GRACE_SECONDS = 0.25
+_GATE_PREVIEW_LIMIT = 4000
+_GATE_REVIEW_FIELDS = ("comparisons", "changes", "review_notes", "final_text")
 _INSTRUCTIONS = (
     "Use list_threads or get_thread to retrieve the thread_id for an existing Workbench conversation. "
     "Create a thread with manage_thread when the user wants a new shared conversation. "
     "Pass thread_id and your harness name to run_flow to keep context across Workbench hosts or switch flows. "
     "Keep session_id to continue the same finished session with continue_session and fresh user_input. "
-    "Use resume_flow for a pending human checkpoint with the user's decision."
+    "Use resume_flow for a pending human checkpoint with the user's decision. "
+    "If preview_core_truncated is true, review the full preview from get_session before approval. "
+    "When the full preview includes full_preview_sha256, pass it when relaying approve for that checkpoint. "
+    "In paper_iterative_revision_flow, relay approve only for the author's explicit verbatim decisions or exact final text. "
+    "For a new draft or any request to adjust formatting, polish, or rewrite, relay decision=revise without writing, then "
+    "send the verbatim draft through author_polish for Astra fact checking and Neon Word-style comparisons and wait for "
+    "the author's confirmation. Never put your own unreviewed wording into MERGE or approve it. Handle one section_id per "
+    "revision turn. After writing and showing its .diff, stop and wait for the author to sign off on that section. "
+    "Start another section only on an explicit author request."
 )
 
 
@@ -96,9 +115,11 @@ TOOLS = {
         ),
         _tool(
             "resume_flow",
-            "Relay the human's decision for a paused checkpoint. Pass its checkpoint_id.",
+            "Relay the human's decision for a paused checkpoint. Pass its checkpoint_id. "
+            "If preview_core_truncated is true, review get_session before approval. "
+            "Pass full_preview_sha256 when supplied with the full preview.",
             {"session_id": STRING, "checkpoint_id": STRING, "user_input": STRING,
-             "model_overrides": OVERRIDES,
+             "model_overrides": OVERRIDES, "full_preview_sha256": STRING,
              "decision": {"type": "string", "enum": ["approve", "reject", "revise"]}},
             ("session_id", "decision"),
         ),
@@ -108,7 +129,7 @@ TOOLS = {
             {"session_id": STRING, "user_input": STRING, "model_overrides": OVERRIDES},
             ("session_id",),
         ),
-        _tool("get_session", "Read a persistent session and its trace.",
+        _tool("get_session", "Read a persistent session, its trace, and the full preview of its pending checkpoint.",
               {"session_id": STRING}, ("session_id",)),
         _tool("list_threads", "List shared Workbench conversations and their reusable thread IDs.",
               meta=_APP_AND_MODEL),
@@ -249,6 +270,52 @@ def _invalid_constant(token):
     raise ValueError(f"Invalid JSON constant: {token}")
 
 
+def _display_preview(value):
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _compact_gate_preview(value):
+    """Show review content before paper baseline and file-integrity metadata."""
+    folded = False
+    core_truncated = False
+    if isinstance(value, dict):
+        core = {key: value[key] for key in _GATE_REVIEW_FIELDS if key in value}
+        details_keys = {"baselines"} if core else set()
+        if core and "section_id" in value and "operation_type" in value:
+            details_keys.update(("source", "evidence"))
+        if "final_text" in core and core["final_text"] == value.get("reference_section"):
+            details_keys.add("reference_section")
+        core.update((key, item) for key, item in value.items() if key not in core and key not in details_keys)
+        details = {key: item for key, item in value.items() if key in details_keys}
+        core_truncated = len(_display_preview(core)) > _GATE_PREVIEW_LIMIT
+        baselines = details.get("baselines")
+        if isinstance(baselines, dict) and len(_display_preview({**core, **details})) > _GATE_PREVIEW_LIMIT:
+            folded_baselines = {
+                path: {key: item for key, item in baseline.items() if key != "text"}
+                if isinstance(baseline, dict) else baseline
+                for path, baseline in baselines.items()
+            }
+            if folded_baselines != baselines:
+                details["baselines"] = folded_baselines
+                folded = True
+        value = {**core, **details}
+    preview = None if value is None else _display_preview(value)
+    truncated = preview is not None and len(preview) > _GATE_PREVIEW_LIMIT
+    if not isinstance(value, dict):
+        core_truncated = truncated
+    return {
+        "preview": preview[:_GATE_PREVIEW_LIMIT].rstrip() + "\n…" if truncated else preview,
+        "preview_core_truncated": core_truncated,
+        "preview_baseline_text_folded": folded,
+        "preview_details_truncated": truncated and not core_truncated,
+    }
+
+
+def _full_preview_sha256(session_id, checkpoint_id, preview):
+    data = json.dumps([session_id, checkpoint_id, preview], sort_keys=True, separators=(",", ":"))
+    return sha256(data.encode("ascii")).hexdigest()
+
+
 class GlobalMCPServer:
     def __init__(self, runtime: SessionRuntime, registry: SharedRegistryBridge):
         self.runtime = runtime
@@ -269,9 +336,18 @@ class GlobalMCPServer:
                 project_id=args.get("project_id"), thread_id=args.get("thread_id"), harness=args.get("harness"),
             )
         if name == "resume_flow":
+            def check_preview(session_id, gate):
+                preview = self._redact(gate.get("preview"))
+                if _compact_gate_preview(preview)["preview_core_truncated"] and (
+                    args.get("full_preview_sha256") != _full_preview_sha256(session_id, gate["checkpoint_id"], preview)
+                ):
+                    raise ValueError("Approval preview is truncated. Review the full preview from get_session and "
+                                     "pass its full_preview_sha256 for this checkpoint.")
+
             return self.runtime.resume_session(
                 args["session_id"], decision=args["decision"], checkpoint_id=args.get("checkpoint_id"),
                 user_input=args.get("user_input", ""), model_overrides=args.get("model_overrides"),
+                approval_preview_check=check_preview,
             )
         if name == "retry_flow":
             return self.runtime.retry_session(
@@ -460,8 +536,7 @@ class GlobalMCPServer:
                 "gate_id": item.get("gate_id"),
                 "checkpoint_id": item.get("checkpoint_id"),
                 "prompt_summary": item.get("prompt_summary"),
-                "preview": item.get("preview") if isinstance(item.get("preview"), str)
-                else json.dumps(item.get("preview"), ensure_ascii=False)[:4000] if item.get("preview") is not None else None,
+                **_compact_gate_preview(item.get("preview")),
                 "error_message": item.get("error_message"),
                 "failed_node": item.get("failed_node"),
                 "can_retry": bool(item.get("can_retry")),
@@ -503,6 +578,12 @@ class GlobalMCPServer:
             payload = {"error": str(exc)}
             is_error = True
         safe_payload = self._redact(payload)
+        if (not is_error and name in _WORKFLOW_CALLS | {"get_session"}
+                and safe_payload.get("status") == "awaiting_human"
+                and _compact_gate_preview(safe_payload.get("preview"))["preview_core_truncated"]):
+            safe_payload["full_preview_sha256"] = _full_preview_sha256(
+                safe_payload["session_id"], safe_payload["checkpoint_id"], safe_payload["preview"],
+            )
         content = json.dumps(safe_payload, ensure_ascii=False, allow_nan=False)
         result = {"content": [{"type": "text", "text": content}], "isError": is_error}
         if isinstance(safe_payload, dict):
@@ -580,16 +661,51 @@ class GlobalMCPServer:
     def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None):
         stdin = sys.stdin if stdin is None else stdin
         stdout = sys.stdout if stdout is None else stdout
+        jobs = Queue()
+        output_lock = Lock()
+
+        def reply(response):
+            if response is not None:
+                with output_lock:
+                    stdout.write(json.dumps(response, allow_nan=False, separators=(",", ":")) + "\n")
+                    stdout.flush()
+
+        def execute_workflows():
+            for message, done in iter(jobs.get, (None, None)):
+                try:
+                    try:
+                        response = self.handle_request(message)
+                    except Exception:
+                        request_id = message.get("id")
+                        response = _error(request_id if type(request_id) in (str, int) else None, -32603, "Internal error")
+                    reply(response)
+                finally:
+                    done.set()
+
+        worker = Thread(target=execute_workflows, name="mcp-workflow", daemon=True)
+        worker.start()
+        last_execution = None
         for line in stdin:
             try:
                 message = json.loads(line, parse_constant=_invalid_constant)
             except ValueError:
-                response = self._redact(_error(None, -32700, "Parse error"))
-            else:
-                response = self.handle_request(message)
-            if response is not None:
-                stdout.write(json.dumps(response, allow_nan=False, separators=(",", ":")) + "\n")
-                stdout.flush()
+                reply(self._redact(_error(None, -32700, "Parse error")))
+                continue
+            params = message.get("params") if isinstance(message, dict) else None
+            if isinstance(params, dict) and message.get("method") == "tools/call" and "id" in message:
+                name = params.get("name")
+                if isinstance(name, str) and (name in _WORKFLOW_CALLS or (
+                    last_execution is not None and not last_execution.is_set() and name in TOOLS and name not in _QUERY_TOOLS
+                )):
+                    last_execution = Event()
+                    jobs.put((message, last_execution))
+                    continue
+            # Preserve the usual response order for quick runs while bounding how long a status read waits.
+            if last_execution is not None:
+                last_execution.wait(_QUERY_GRACE_SECONDS)
+            reply(self.handle_request(message))
+        jobs.put((None, None))
+        worker.join()
 
 
 def main(argv=None):
@@ -605,9 +721,16 @@ def main(argv=None):
     try:
         store = WorkbenchStore(args.db)
         try:
-            GlobalMCPServer(SessionRuntime(store, registry), registry).serve_stdio()
+            runtime = SessionRuntime(store, registry)
+            with graceful_worker_signals():
+                try:
+                    GlobalMCPServer(runtime, registry).serve_stdio()
+                finally:
+                    runtime.interrupt_owned_sessions()
         finally:
             store.close()
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:
         print(registry.redact_secrets(f"MCP server error: {exc}"), file=sys.stderr)
         return 1

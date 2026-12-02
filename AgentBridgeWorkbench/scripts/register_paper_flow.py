@@ -53,8 +53,12 @@ def load_template():
         ("sol_intake", "parse_wrapped_json", "invalid"),
         ("sol_intake", "validate_resolved_card", "invalid"),
         ("sol_intake", "allowed_providers", ["invalid"]),
+        ("sol_intake", "paper_intake", "invalid"),
+        ("route_handoff", "paper_preflight", "invalid"),
         ("gate_author_decision", "require_checkpoint_id", "invalid"),
+        ("gate_author_decision", "paper_local_rework", "invalid"),
         ("sol_apply_write", "approval_handoff", "invalid"),
+        ("sol_apply_write", "paper_approval_only", "invalid"),
         ("sol_apply_write", "write_result_validation", "invalid"),
     ):
         _require_supported_setting(workflow, node_id, field, invalid)

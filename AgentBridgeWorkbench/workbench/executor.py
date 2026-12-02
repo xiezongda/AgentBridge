@@ -12,6 +12,7 @@ from .adapters import AdapterRegistry, agy_prompt_fits
 from .graph import build_node_prompt, thread_model_nodes, validate_workflow
 from .models import WORKSPACE_DEFAULTS, model_timeout_s, normalize_workflow, redact_model_card
 from .telemetry import normalize_usage, sanitize_error_text
+from .worker import current_worker
 
 
 def _incoming(workflow):
@@ -42,6 +43,7 @@ class _TurnExecution:
     def __init__(
         self, workflow, cards, user_message, history, registry, validation, *, on_metric=None,
         flow_id=None, thread_context=None, continuation_context=None, effort_overrides=None,
+        before_external_node=None,
     ):
         self.workflow = workflow
         self.effort_overrides = effort_overrides or {}
@@ -50,6 +52,7 @@ class _TurnExecution:
         self.history = history
         self.registry = registry
         self.on_metric = on_metric
+        self.before_external_node = before_external_node
         self.thread_context = thread_context
         self.continuation_context = continuation_context
         self.reference_targets = (
@@ -122,6 +125,8 @@ class _TurnExecution:
         return self._run_record(node_id, "success", output=output)
 
     def _reserve_call(self, deadline, attempts, previous_start):
+        if self.before_external_node is not None:
+            self.before_external_node()
         with self.lock:
             if self.aborted:
                 raise RuntimeError("Turn execution stopped.")
@@ -229,6 +234,7 @@ class _TurnExecution:
                     "prompt_chars": len(prompt["prompt"]),
                     "output_chars": out_chars,
                     "latency_ms": _milliseconds(start),
+                    "recovery_timeout_s": max(self.schedule["turn_timeout_s"], timeout_s),
                     "error_message": sanitize_error_text(err) if err else "",
                     "created_at": started_at,
                 })
@@ -315,6 +321,8 @@ class _TurnExecution:
                     if self.nodes[node_id]["type"] == "model":
                         if len(running) >= concurrency:
                             continue
+                        if self.before_external_node is not None:
+                            self.before_external_node()
                         upstream = {
                             source: self.outputs[source] for source in self.incoming[node_id]
                             if source in self.outputs
@@ -337,6 +345,8 @@ class _TurnExecution:
                         running, timeout=max(0, self.deadline - monotonic()),
                         return_when=FIRST_COMPLETED,
                     )
+                    if self.before_external_node is not None:
+                        self.before_external_node()
                     if not done:
                         stopped_by = "Turn timeout exceeded."
                         break
@@ -454,6 +464,7 @@ class WorkflowExecutor:
         self, conversation_id, user_message, *, flow_id=None, thread_context=None,
         continuation_context=None, include_conversation_history=True,
         metric_session_id=None, metric_flow_id=None, metric_flow_name=None, effort_overrides=None,
+        before_external_node=None,
     ):
         if not isinstance(user_message, str) or not user_message.strip():
             raise ValueError("A non-empty user message is required.")
@@ -471,12 +482,14 @@ class WorkflowExecutor:
         resolved_session_id = metric_session_id or conversation_id
         resolved_flow_id = metric_flow_id or flow_id or workflow.get("name") or f"conversation:{conversation_id}"
         resolved_flow_name = metric_flow_name or conversation.get("title") or workflow.get("name") or "对话流程"
+        worker = current_worker()
 
         def _record_legacy_metric(event):
             if not hasattr(self.store, "record_node_metric"):
                 return
             payload = {
                 **event,
+                **worker,
                 "session_id": resolved_session_id,
                 "flow_id": resolved_flow_id,
                 "flow_name": resolved_flow_name,
@@ -489,7 +502,7 @@ class WorkflowExecutor:
             workflow, run_cards, user_message, conversation["turns"] if include_conversation_history else [],
             self.adapter_registry, validation, on_metric=_record_legacy_metric,
             flow_id=flow_id, thread_context=thread_context, continuation_context=continuation_context,
-            effort_overrides=effort_overrides,
+            effort_overrides=effort_overrides, before_external_node=before_external_node,
         )
         record = {
             "user_message": user_message,

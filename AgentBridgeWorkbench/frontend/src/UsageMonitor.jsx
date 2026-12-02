@@ -157,7 +157,8 @@ export default function UsageMonitor({ onBack, onFlows }) {
             <strong className="monitor-kpi-value">{totals.calls.toLocaleString('zh-CN')}</strong>
             <div className="monitor-kpi-submetrics muted">
               <span>成功 <strong>{totals.completed.toLocaleString('zh-CN')}</strong></span>
-              <span>失败 <strong>{totals.failed.toLocaleString('zh-CN')}</strong></span>
+              <span>失败 <strong>{(totals.failed - (totals.interrupted ?? 0)).toLocaleString('zh-CN')}</strong></span>
+              {totals.interrupted > 0 && <span>已中断 <strong>{totals.interrupted}</strong></span>}
               {totals.partial > 0 && <span>部分完成 <strong>{totals.partial}</strong></span>}
               {totals.skipped > 0 && <span>已跳过 <strong>{totals.skipped}</strong></span>}
               {totals.unknown > 0 && <span>未知状态 <strong>{totals.unknown}</strong></span>}

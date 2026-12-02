@@ -221,7 +221,7 @@ pre { font-family: var(--ab-mono); }
 .trace-state { display: inline-block; width: max-content; max-width: 100%; padding: var(--ab-space-1) var(--ab-space-2); border: 1px solid var(--ab-line); border-radius: var(--ab-radius-sm); font-size: .73rem; color: var(--ab-muted); overflow-wrap: anywhere; }
 .trace-state.running { color: var(--ab-accent-text); border-color: var(--ab-accent-line); background: var(--ab-accent-dim); }
 .trace-state.completed { color: var(--ab-good); border-color: var(--ab-good-line); }
-.trace-state.partial, .trace-state.awaiting_human { color: var(--ab-warn); border-color: var(--ab-warn-line); }
+.trace-state.partial, .trace-state.awaiting_human, .trace-state.interrupted { color: var(--ab-warn); border-color: var(--ab-warn-line); }
 .trace-state.failed, .trace-state.timed_out, .trace-state.rejected { color: var(--ab-bad); border-color: var(--ab-bad-line); }
 .trace-state.unknown { border-style: dashed; }
 .trace-content { display: grid; gap: var(--ab-space-2); padding: var(--ab-space-3); border-top: 1px solid var(--ab-line); }

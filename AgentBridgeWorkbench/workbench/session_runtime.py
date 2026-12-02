@@ -1,7 +1,8 @@
 """Checkpoint and resume Workbench sessions through the shared SQLite store."""
 
+from contextvars import ContextVar
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import json
 import re
@@ -11,10 +12,11 @@ from uuid import uuid4
 from .adapters import AdapterRegistry
 from .executor import WorkflowExecutor
 from .graph import REFERENCE_SCOPE, validate_workflow
-from .models import normalize_model_card, normalize_workflow, require_text
+from .models import DEFAULT_SCHEDULE, model_timeout_s, normalize_model_card, normalize_workflow, require_text
 from .storage import ConflictError
 from .telemetry import normalize_usage, summarize_metrics, summarize_trace_usage
 from .tool_plugins import ToolPluginRegistry
+from .worker import current_worker, graceful_worker_signals, worker_liveness
 from .workflow_v3 import (
     DECISIONS, ZOTERO_V3_TEMPLATE, WorkflowNodeExecutionError, WorkflowV3Executor, _approval_workdirs, _json_data,
     _overrides, _prompt_json, validate_workflow_v3,
@@ -23,6 +25,13 @@ from .workflow_v3 import (
 
 _LEGACY_FLOW_CATEGORIES = ("literature", "research", "engineering", "custom")
 _CONTINUABLE_STATUSES = frozenset({"completed", "partial", "revision_requested"})
+_WORKER_FIELDS = ("worker_pid", "worker_host", "worker_start_id")
+_OWNERLESS_GRACE_SECONDS = 3600
+_RECOVERY_BUFFER_SECONDS = 60
+_EXITED_REASON = "The workflow worker exited before publishing a result."
+_STALE_REASON = "The workflow has no recorded worker and its last activity is stale."
+_SHUTDOWN_REASON = "The workflow worker shut down before publishing a result."
+_CANCELLED_REASON = "The workflow session was cancelled by request."
 _CONTEXT_TURNS = 3
 _CONTEXT_ITEM_CHARS = 768
 _CONTEXT_CHARS = 2400
@@ -132,12 +141,36 @@ def _output_details(value):
     return summary if summary is not None else value, deliverables
 
 
+def _iso_time(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def _metric_activity(row):
+    started = _iso_time(row.get("created_at"))
+    heartbeat = _iso_time(row.get("updated_at"))
+    if started is not None:
+        elapsed = started + timedelta(milliseconds=row["latency_ms"])
+        return max(heartbeat, elapsed) if heartbeat is not None else elapsed
+    return heartbeat
+
+
+def _stale_grace(timeout_s):
+    return timedelta(seconds=max(_OWNERLESS_GRACE_SECONDS, timeout_s + _RECOVERY_BUFFER_SECONDS))
+
+
 class _LegacyRunStore:
     """Supply shared card overrides without modifying the legacy model catalog."""
 
-    def __init__(self, store, extra_cards):
+    def __init__(self, store, extra_cards, revision):
         self.store = store
         self.extra_cards = extra_cards
+        self.revision = revision
 
     def capture_run_context(self, conversation_id):
         conversation, cards = self.store.capture_run_context(conversation_id)
@@ -147,41 +180,53 @@ class _LegacyRunStore:
         return self.store.create_turn(conversation_id, turn)
 
     def record_node_metric(self, metric):
-        if hasattr(self.store, "record_node_metric"):
-            return self.store.record_node_metric(metric)
-        return metric
+        return self.store.record_node_metric(metric, session_revision=self.revision)
 
 
 class SessionRuntime:
     """Run saved workflows and claim each pending gate with a durable SQLite revision."""
 
-    def __init__(self, store, registry, *, adapter_registry=None, model_runner=None, tool_runner=None, tool_plugins=None):
+    def __init__(self, store, registry, *, adapter_registry=None, model_runner=None, tool_runner=None, tool_plugins=None,
+                 recover_on_startup=True):
         self.store = store
         self.registry = registry
         if hasattr(store, "set_redactor") and registry is not None:
             store.set_redactor(registry=registry)
         self.adapter_registry = adapter_registry if adapter_registry is not None else AdapterRegistry()
         self.tool_plugins = tool_plugins if tool_plugins is not None else ToolPluginRegistry(store, registry)
-        self._active_run = threading.local()
+        self._active_run = ContextVar("active_workbench_run", default=None)
+        self._worker = current_worker()
+        self._worker_instance = uuid4().hex
+        self._claim_lock = threading.RLock()
+        self._shutting_down = False
+        self._active_legacy_turns = 0
         self.executor = WorkflowV3Executor(
             registry, model_runner, tool_runner, adapter_registry=self.adapter_registry,
             extra_cards=store.list_model_cards, tool_plugins=self.tool_plugins,
-            on_node_event=self._record_metric,
+            on_node_event=self._record_metric, before_external_node=self._check_worker_is_running,
         )
+        if recover_on_startup:
+            self._recover_sessions()
 
     def _record_metric(self, event):
         if event.get("model_launched") is False:
             return
-        ctx = getattr(self._active_run, "context", None) or {}
+        ctx = self._active_run.get()
+        if ctx is None:
+            return
         metric = self._safe({
             **event,
-            "session_id": ctx.get("session_id") or "",
-            "flow_id": ctx.get("flow_id") or "",
-            "flow_name": event.get("flow_name") or ctx.get("flow_name") or ctx.get("flow_id") or "",
+            **self._worker,
+            "session_id": ctx["session_id"],
+            "flow_id": ctx["flow_id"],
+            "flow_name": event.get("flow_name") or ctx["flow_name"],
         })
-        self.store.record_node_metric(metric)
+        self.store.record_node_metric(metric, session_revision=ctx["revision"])
 
     def get_usage_metrics(self, *, session_id=None, flow_id=None, card_id=None, limit=500):
+        if session_id is not None:
+            session_id = require_text(session_id, "session_id")
+        self._recover_sessions(session_id=session_id)
         rows = self.store.list_node_metrics(
             session_id=session_id, flow_id=flow_id, card_id=card_id, limit=limit,
         )
@@ -355,7 +400,7 @@ class SessionRuntime:
             and record["workflow_snapshot"].get("format_version") == 3
         )
         usage_summary = summarize_trace_usage(record.get("trace"))
-        if (record["status"] == "running" or not usage_summary["nodes"]) and hasattr(self.store, "list_node_metrics"):
+        if (record["status"] in {"running", "cancelled", "interrupted"} or not usage_summary["nodes"]):
             live_rows = self.store.list_node_metrics(session_id=record["session_id"], limit=200)
             if live_rows:
                 sessions = summarize_metrics(live_rows).get("recent_sessions") or []
@@ -376,20 +421,177 @@ class SessionRuntime:
             "gate_decisions": metadata.get("gate_decisions", []),
             "error_message": metadata.get("error_message"),
             "usage_summary": usage_summary,
+            **{key: metadata[key] for key in (*_WORKER_FIELDS, "started_at", "finished_at") if key in metadata},
             **{key: metadata[key] for key in ("conversation_id", "legacy_turn", "project_id", "thread_id", "harness") if key in metadata},
         })
 
-    def _get(self, session_id):
+    def _get(self, session_id, *, recover=True):
         record = self.store.get_v3_session(session_id)
         if record is None:
             raise KeyError(f"Unknown session: {session_id}")
+        if recover:
+            now = datetime.now(UTC)
+            record = self._recover_session(record, now)[0]
+            self._recover_unattached_metrics(session_id=session_id, now=now)
         return record
 
     def get_session(self, session_id):
         return self._public(self._get(session_id))
 
     def list_sessions(self):
+        self._recover_sessions()
         return [self._public(record) for record in self.store.list_v3_sessions()]
+
+    @staticmethod
+    def _has_worker(owner):
+        return bool(owner.get("worker_host") and owner.get("worker_pid"))
+
+    def _stop_session(self, record, *, status, reason, stopped_at, inactive_since=None):
+        previous_status = record["status"]
+        record.update(status=status, checkpoint_id=None)
+        record["metadata"].update(
+            error_message=reason, finished_at=stopped_at.isoformat(timespec="milliseconds"),
+        )
+        try:
+            return self.store.update_v3_session(
+                self._safe(record), expected_revision=record["revision"], stop_metrics=True,
+                inactive_since=inactive_since.isoformat() if inactive_since is not None else None,
+            ), True
+        except ConflictError:
+            latest = self._get(record["session_id"], recover=False)
+            if status == "cancelled" and latest["status"] == previous_status:
+                raise ConflictError("Session changed while it was being cancelled. Fetch its latest status.") from None
+            return latest, False
+
+    def _recover_session(self, record, now):
+        if record["status"] != "running":
+            return record, False
+        metadata = record["metadata"]
+        if self._has_worker(metadata):
+            if worker_liveness(metadata) is False:
+                return self._stop_session(record, status="interrupted", reason=_EXITED_REASON, stopped_at=now)
+            return record, False
+
+        turn_timeout = record["workflow_snapshot"].get("schedule", {}).get("turn_timeout_s", DEFAULT_SCHEDULE["turn_timeout_s"])
+        grace = _stale_grace(turn_timeout)
+        updated = _iso_time(record["updated_at"])
+        if updated is None or now - updated < grace:
+            return record, False
+        activities = map(_metric_activity, self.store.list_running_node_metrics(session_id=record["session_id"]))
+        last_activity = max(updated, max((activity for activity in activities if activity is not None), default=updated))
+        if now - last_activity < grace:
+            return record, False
+        return self._stop_session(
+            record, status="interrupted", reason=_STALE_REASON, stopped_at=last_activity, inactive_since=now - grace,
+        )
+
+    def _recover_sessions(self, *, session_id=None):
+        if session_id is None:
+            records = self.store.list_v3_sessions(running_only=True)
+        else:
+            record = self.store.get_v3_session(session_id)
+            records = [record] if record is not None else []
+        now = datetime.now(UTC)
+        recovered = []
+        for record in records:
+            latest, recovered_now = self._recover_session(record, now)
+            if recovered_now:
+                recovered.append(latest)
+        self._recover_unattached_metrics(session_id=session_id, now=now)
+        return recovered
+
+    def _recover_unattached_metrics(self, *, session_id, now):
+        for row in self.store.list_running_node_metrics(session_id=session_id, unattached=True):
+            if self._has_worker(row):
+                if worker_liveness(row) is False:
+                    self.store.interrupt_unattached_metric(row, finished_at=now.isoformat(), error_message=_EXITED_REASON)
+            else:
+                activity = _metric_activity(row)
+                if (activity is not None
+                        and now - activity >= timedelta(seconds=_OWNERLESS_GRACE_SECONDS)
+                        and now - activity >= self._unattached_metric_grace(row)):
+                    self.store.interrupt_unattached_metric(row, finished_at=activity.isoformat(), error_message=_STALE_REASON)
+
+    def _unattached_metric_grace(self, row):
+        captured_timeout = row.get("recovery_timeout_s")
+        if captured_timeout is not None:
+            return _stale_grace(captured_timeout)
+        # Historical metrics need to infer the timeout from the available workflow and card.
+        session = self.store.get_v3_session(row["session_id"])
+        if session is not None:
+            workflow = session["workflow_snapshot"]
+        else:
+            source = self.store.get_conversation(row["session_id"]) or self.store.get_template(row["flow_id"])
+            workflow = source["workflow"] if source is not None else {}
+        schedule = workflow.get("schedule", {})
+        turn_timeout = schedule.get("turn_timeout_s", DEFAULT_SCHEDULE["turn_timeout_s"])
+        config = next((node["config"] for node in workflow.get("nodes", [])
+                       if node["id"] == row["node_id"] and node["type"] == "model"), {})
+        card = self.store.get_model_card(row["card_id"]) or {}
+        node_timeout = model_timeout_s(config, card.get("timeout_s"), schedule)
+        return _stale_grace(max(turn_timeout, node_timeout))
+
+    def cleanup_stale_sessions(self, *, session_id=None):
+        if session_id is not None:
+            session_id = require_text(session_id, "session_id")
+            self._get(session_id, recover=False)
+        return [self._public(record) for record in self._recover_sessions(session_id=session_id)]
+
+    def cancel_session(self, session_id):
+        record = self._get(session_id, recover=False)
+        if record["status"] in {"cancelled", "interrupted"}:
+            return self._public(record)
+        if record["status"] not in {"running", "awaiting_human"}:
+            raise ConflictError("Only a running or paused workflow session can be cancelled.")
+        metadata = record["metadata"]
+        if record["status"] == "running" and self._has_worker(metadata) and worker_liveness(metadata) is not False:
+            raise ConflictError("The workflow worker may still be running. Stop that worker before cancelling its session.")
+        return self._public(self._stop_session(
+            record, status="cancelled", reason=_CANCELLED_REASON, stopped_at=datetime.now(UTC),
+        )[0])
+
+    def interrupt_owned_sessions(self):
+        with self._claim_lock:
+            if self._shutting_down:
+                return
+            self._shutting_down = True
+            now = datetime.now(UTC)
+            owned = [record for record in self.store.list_v3_sessions(running_only=True)
+                     if record["metadata"].get("worker_instance") == self._worker_instance]
+            try:
+                for record in owned:
+                    self._stop_session(record, status="interrupted", reason=_SHUTDOWN_REASON, stopped_at=now)
+            finally:
+                interrupt_processes = getattr(self.adapter_registry, "interrupt_active_processes", None)
+                if (owned or self._active_legacy_turns) and callable(interrupt_processes):
+                    interrupt_processes()
+
+    def run_conversation_turn(self, executor, conversation_id, message):
+        with self._claim_lock:
+            self._check_worker_is_running()
+            self._active_legacy_turns += 1
+        try:
+            return executor.run_turn(conversation_id, message, before_external_node=self._check_worker_is_running)
+        finally:
+            with self._claim_lock:
+                self._active_legacy_turns -= 1
+
+    def _claim(self, record):
+        with self._claim_lock:
+            if self._shutting_down:
+                raise ConflictError("The workflow worker is shutting down.")
+            record["metadata"].update(
+                self._worker, worker_instance=self._worker_instance,
+                started_at=datetime.now(UTC).isoformat(timespec="milliseconds"), finished_at=None,
+            )
+            if "revision" not in record:
+                return self.store.create_v3_session(record)
+            return self.store.update_v3_session(self._safe(record), expected_revision=record["revision"])
+
+    def _check_worker_is_running(self):
+        with self._claim_lock:
+            if self._shutting_down:
+                raise ConflictError("The workflow worker is shutting down.")
 
     def _thread_context(self, thread_id, *, allow_deleted=False):
         thread = self.store.get_thread(thread_id, limit=_CONTEXT_TURNS)
@@ -424,14 +626,17 @@ class SessionRuntime:
         }
 
     def _finish(self, record, execute):
-        previous_ctx = getattr(self._active_run, "context", None)
-        self._active_run.context = {
+        token = self._active_run.set({
             "session_id": record["session_id"],
             "flow_id": record["flow_id"],
             "flow_name": record["workflow_snapshot"].get("name") or record["flow_id"],
-        }
+            "revision": record["revision"],
+        })
         try:
             result = execute()
+        except (KeyboardInterrupt, SystemExit):
+            self._stop_session(record, status="interrupted", reason=_SHUTDOWN_REASON, stopped_at=datetime.now(UTC))
+            raise
         except Exception as exc:
             message = self._safe(str(exc) or type(exc).__name__)
             record["metadata"]["error_message"] = message
@@ -443,12 +648,15 @@ class SessionRuntime:
                 )
             else:
                 record.update(status="failed", checkpoint_id=None)
-            self.store.update_v3_session(self._safe(record), expected_revision=record["revision"])
+            saved, _ = self._stop_session(record, status="failed", reason=message, stopped_at=datetime.now(UTC))
+            if saved["status"] in {"cancelled", "interrupted"}:
+                return self._public(saved)
             raise RuntimeError(message) from None
         finally:
-            self._active_run.context = previous_ctx
+            self._active_run.reset(token)
         record["metadata"].pop("error_message", None)
         record["metadata"].pop("failed_node_id", None)
+        record["metadata"]["finished_at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
         record.update({key: result[key] for key in (
             "status", "checkpoint_id", "checkpoint", "trace", "active_bindings", "output",
         )})
@@ -464,7 +672,12 @@ class SessionRuntime:
         record = self._safe(record)
         if terminal and record["metadata"].get("thread_id"):
             updates["thread_entry"] = self._thread_entry(record)
-        saved = self.store.update_v3_session(record, **updates)
+        try:
+            saved = self.store.update_v3_session(record, **updates)
+        except ConflictError:
+            saved = self._get(record["session_id"], recover=False)
+            if saved["status"] not in {"cancelled", "interrupted"}:
+                raise
         return self._public(saved)
 
     def _run(self, record, user_input, overrides):
@@ -521,7 +734,8 @@ class SessionRuntime:
             if not isinstance(workdir, (str, Path)) or not str(workdir).strip():
                 raise ValueError("workdir must be a nonempty path")
             workdir = self._safe(str(Path(workdir).resolve()))
-        record = self.store.create_v3_session({
+        self._recover_sessions()
+        record = self._claim({
             "session_id": uuid4().hex, "workflow_snapshot": workflow, "flow_id": flow_id,
             "status": "running", "metadata": {
                 "created_at": datetime.now(UTC).isoformat(timespec="milliseconds"), "turn": 1,
@@ -532,7 +746,8 @@ class SessionRuntime:
         })
         return self._finish(record, lambda: self._run(record, user_input, overrides))
 
-    def resume_session(self, session_id, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None):
+    def resume_session(self, session_id, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None,
+                       approval_preview_check=None):
         if decision not in DECISIONS:
             raise ValueError("decision must be approve, reject, or revise")
         record = self._get(session_id)
@@ -553,8 +768,11 @@ class SessionRuntime:
                         for node in workflow["nodes"]
                     )):
                 raise ConflictError("Pass the pending checkpoint_id to approve a Zotero write preview")
+            if decision == "approve" and approval_preview_check is not None:
+                approval_preview_check(record["session_id"], gate)
             overrides = self._model_overrides(workflow, model_overrides)
             user_input = self._safe(user_input)
+            self.executor.validate_paper_gate(workflow, checkpoint, decision=decision, user_input=user_input)
             approval_options = {}
             if decision == "approve":
                 live_tools = (
@@ -581,7 +799,7 @@ class SessionRuntime:
         # Claim first so another process cannot lift the same gate. A process that
         # stops during execution leaves a closed claim rather than retrying a side effect.
         record.update(status="running", checkpoint_id=None)
-        record = self.store.update_v3_session(self._safe(record), expected_revision=record["revision"])
+        record = self._claim(record)
         return self._finish(record, execute)
 
     def continue_session(self, session_id, *, user_input, model_overrides=None, harness=None):
@@ -638,7 +856,7 @@ class SessionRuntime:
         metadata["turn"] += 1
         metadata["history"].append({"user_message": user_input})
         record.update(status="running", checkpoint_id=None, checkpoint=None, trace=[], active_bindings={}, output=None)
-        record = self.store.update_v3_session(self._safe(record), expected_revision=record["revision"])
+        record = self._claim(record)
         return self._finish(record, lambda: self._run(record, user_input, overrides))
 
     def retry_session(self, session_id, *, model_overrides=None, user_input=""):
@@ -655,7 +873,7 @@ class SessionRuntime:
         note = self._safe(user_input or "")
         record["metadata"].pop("error_message", None)
         record.update(status="running", checkpoint_id=None)
-        record = self.store.update_v3_session(self._safe(record), expected_revision=record["revision"])
+        record = self._claim(record)
         return self._finish(
             record,
             lambda: self.executor.retry(workflow, checkpoint, model_overrides=overrides, user_input=note),
@@ -689,7 +907,7 @@ class SessionRuntime:
             conversation_id = self.store.create_conversation(f"Session {record['flow_id']}", workflow)["id"]
         elif self.store.get_conversation(conversation_id)["workflow"] != workflow:
             self.store.update_conversation_workflow(conversation_id, workflow)
-        run_store = _LegacyRunStore(self.store, extra_cards) if extra_cards else self.store
+        run_store = _LegacyRunStore(self.store, extra_cards, record["revision"])
         runner = WorkflowExecutor(run_store, self.adapter_registry, sanitize=lambda turn, cards: self._safe(turn, *cards))
         turn = runner.run_turn(
             conversation_id, user_input, flow_id=record["flow_id"], thread_context=metadata.get("thread_context"),
@@ -698,7 +916,7 @@ class SessionRuntime:
             metric_session_id=record["session_id"],
             metric_flow_id=record["flow_id"],
             metric_flow_name=metadata.get("flow_name") or record["workflow_snapshot"].get("name") or record["flow_id"],
-            effort_overrides=effort_overrides,
+            effort_overrides=effort_overrides, before_external_node=self._check_worker_is_running,
         )
         return {
             "status": turn["status"], "checkpoint_id": None, "checkpoint": {"model_overrides": overrides},

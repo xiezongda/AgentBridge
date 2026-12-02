@@ -11,6 +11,7 @@ if str(PROJECT_DIR) not in sys.path:
 
 from workbench.server import create_server
 from workbench.registry_sync import SafeArgumentParser
+from workbench.session_runtime import graceful_worker_signals
 
 
 def main():
@@ -25,16 +26,16 @@ def main():
     parser.add_argument("--no-browser", action="store_true", help="skip opening the web browser")
     parser.add_argument("--registry", type=Path, help="shared model registry JSON file")
     args = parser.parse_args()
-    with create_server(args.db, args.host, args.port, registry_path=args.registry) as server:
-        browser_host = "127.0.0.1" if args.host in ("", "0.0.0.0") else args.host
-        url = f"http://{browser_host}:{server.server_port}/"
-        print(f"AgentBridge Workbench is listening at {url}", flush=True)
-        if not args.no_browser:
-            webbrowser.open(url)
-        try:
+    try:
+        with graceful_worker_signals(), create_server(args.db, args.host, args.port, registry_path=args.registry) as server:
+            browser_host = "127.0.0.1" if args.host in ("", "0.0.0.0") else args.host
+            url = f"http://{browser_host}:{server.server_port}/"
+            print(f"AgentBridge Workbench is listening at {url}", flush=True)
+            if not args.no_browser:
+                webbrowser.open(url)
             server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

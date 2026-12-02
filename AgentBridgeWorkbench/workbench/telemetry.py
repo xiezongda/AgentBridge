@@ -108,6 +108,7 @@ def _empty_bucket() -> dict:
         "running": 0,
         "completed": 0,
         "failed": 0,
+        "interrupted": 0,
         "partial": 0,
         "skipped": 0,
         "unknown": 0,
@@ -133,6 +134,8 @@ def _add_metric(bucket: dict, row: Mapping) -> None:
         bucket["completed"] += 1
     elif status in _FAILED_STATUSES:
         bucket["failed"] += 1
+        if status == "interrupted":
+            bucket["interrupted"] += 1
     else:
         bucket["unknown"] += 1
     if status == "skipped":
@@ -179,6 +182,12 @@ def _timestamp_ms(value):
         return None
 
 
+def metric_elapsed_ms(started_at, finished_at, latency_ms):
+    start, finish = _timestamp_ms(started_at), _timestamp_ms(finished_at)
+    recorded = _non_negative_int(latency_ms)
+    return max(recorded, finish - start) if start is not None and finish is not None else recorded
+
+
 def _with_elapsed(row, now_ms):
     started_at = str(row.get("started_at") or row.get("created_at") or "")
     latency_ms = _non_negative_int(row.get("latency_ms"))
@@ -202,15 +211,25 @@ def _wall_clock(nodes):
     if not intervals:
         return {}
     start, _, started_at = min(intervals)
-    return {
+    result = {
         "started_at": started_at,
         "wall_clock_latency_ms": max(end for _, end, _ in intervals) - start,
     }
+    finished_times = [node["finished_at"] for node in nodes if node.get("finished_at")]
+    if finished_times and not any(node.get("status") == "running" for node in nodes):
+        result["finished_at"] = max(finished_times)
+    return result
 
 
 def _session_status(bucket):
-    if bucket["running"]:
+    session_status = next((node.get("session_status") for node in bucket["nodes"] if node.get("session_status")), None)
+    if session_status in {"cancelled", "interrupted"}:
+        return session_status
+    if any(node["status"] == "running" for node in bucket["nodes"]):
         return "running"
+    for status in ("cancelled", "interrupted"):
+        if any(node["status"] == status for node in bucket["nodes"]):
+            return status
     if bucket["partial"] or (bucket["completed"] and bucket["failed"]):
         return "partial"
     if bucket["failed"]:
@@ -256,6 +275,7 @@ def summarize_trace_usage(trace, *, now=None) -> dict:
             "output_chars": _non_negative_int(event.get("output_chars")),
             "latency_ms": _non_negative_int(event.get("latency_ms")),
             "started_at": str(event.get("started_at") or ""),
+            "finished_at": event.get("finished_at"),
         }
         metric_id = event.get("metric_id") or len(by_metric)
         previous = by_metric.get(metric_id)
@@ -331,7 +351,8 @@ def _build_hints(model_rows: list[Mapping], by_model: list[dict], by_node: list[
 def summarize_metrics(rows: list[Mapping], *, now=None) -> dict:
     """Aggregate persisted node_metrics rows for the Workbench monitor UI and MCP."""
     now_ms = round((now if now is not None else datetime.now(timezone.utc)).timestamp() * 1000)
-    model_rows = [_with_elapsed(row, now_ms) for row in rows if row.get("node_type") == "model"]
+    node_rows = [_with_elapsed(row, now_ms) for row in rows]
+    model_rows = [row for row in node_rows if row.get("node_type") == "model"]
     active_runs = [
         {
             "id": str(row.get("id") or ""),
@@ -340,6 +361,7 @@ def summarize_metrics(rows: list[Mapping], *, now=None) -> dict:
             "flow_name": str(row.get("flow_name") or row.get("flow_id") or ""),
             "node_id": str(row.get("node_id") or ""),
             "node_label": str(row.get("node_label") or row.get("node_id") or ""),
+            "node_type": str(row.get("node_type") or ""),
             "role": str(row.get("role") or ""),
             "card_id": str(row.get("card_id") or ""),
             "model_id": str(row.get("model_id") or ""),
@@ -356,8 +378,9 @@ def summarize_metrics(rows: list[Mapping], *, now=None) -> dict:
             "latency_ms": _non_negative_int(row.get("latency_ms")),
             "started_at": row["started_at"],
             "created_at": str(row.get("created_at") or ""),
+            **{key: row.get(key) for key in ("worker_pid", "worker_host", "worker_start_id")},
         }
-        for row in model_rows
+        for row in node_rows
         if row.get("status") == "running"
     ]
     totals = _empty_bucket()
@@ -410,23 +433,30 @@ def summarize_metrics(rows: list[Mapping], *, now=None) -> dict:
             }
         _add_metric(by_node_map[node_key], row)
 
+    for row in node_rows:
+        flow_id = str(row.get("flow_id") or "")
         sid = str(row.get("session_id") or "")
         if sid not in by_session_map:
             by_session_map[sid] = {
                 **_empty_bucket(),
                 "session_id": sid,
-                "flow_id": flow_key[0],
-                "flow_name": flow_key[1],
+                "flow_id": flow_id,
+                "flow_name": str(row.get("flow_name") or flow_id),
                 "last_at": str(row.get("created_at") or ""),
                 "nodes": [],
             }
         sess = by_session_map[sid]
-        _add_metric(sess, row)
+        if row.get("node_type") == "model":
+            _add_metric(sess, row)
+        if row.get("session_status") in {"cancelled", "interrupted"} and row.get("session_finished_at"):
+            sess["finished_at"] = row["session_finished_at"]
         if str(row.get("created_at") or "") > sess["last_at"]:
             sess["last_at"] = str(row.get("created_at") or "")
         sess["nodes"].append({
             "node_id": str(row.get("node_id") or ""),
             "node_label": str(row.get("node_label") or row.get("node_id") or ""),
+            "node_type": row.get("node_type"),
+            "session_status": row.get("session_status"),
             "role": str(row.get("role") or ""),
             "card_id": str(row.get("card_id") or ""),
             "model_id": str(row.get("model_id") or ""),
@@ -442,6 +472,7 @@ def summarize_metrics(rows: list[Mapping], *, now=None) -> dict:
             "output_chars": _non_negative_int(row.get("output_chars")),
             "latency_ms": _non_negative_int(row.get("latency_ms")),
             "started_at": row["started_at"],
+            "finished_at": row.get("finished_at"),
             "error_message": str(row.get("error_message") or ""),
             "created_at": str(row.get("created_at") or ""),
         })
@@ -463,7 +494,11 @@ def summarize_metrics(rows: list[Mapping], *, now=None) -> dict:
     )
     recent_sessions = sorted(
         (
-            {**_finalize_bucket(bucket), **_wall_clock(bucket["nodes"]), "status": _session_status(bucket)}
+            {
+                **_wall_clock([node for node in bucket["nodes"] if node["node_type"] == "model"]),
+                **_finalize_bucket(bucket),
+                "status": _session_status(bucket),
+            }
             for bucket in by_session_map.values()
         ),
         key=lambda item: item["last_at"],
@@ -478,5 +513,5 @@ def summarize_metrics(rows: list[Mapping], *, now=None) -> dict:
         "by_node": by_node,
         "recent_sessions": recent_sessions,
         "optimization_hints": _build_hints(model_rows, by_model, by_node),
-        "metrics": list(model_rows),
+        "metrics": node_rows,
     }

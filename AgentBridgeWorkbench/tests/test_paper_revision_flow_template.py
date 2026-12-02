@@ -15,7 +15,9 @@ if str(ROOT) not in sys.path:
 from scripts import paper_revision_tx
 from scripts.register_paper_flow import FLOW_ID, TEMPLATE_PATH
 from workbench.registry_sync import SharedRegistryBridge
-from workbench.workflow_v3 import WorkflowV3Executor, validate_workflow_v3
+from workbench.session_runtime import SessionRuntime
+from workbench.storage import WorkbenchStore
+from workbench.workflow_v3 import WorkflowNodeExecutionError, WorkflowV3Executor, _paper_intake_draft, validate_workflow_v3
 
 
 def wrapped(value):
@@ -58,7 +60,7 @@ class PaperRevisionFlowTests(unittest.TestCase):
         contents = path.read_bytes()
         return {"sha256": sha256(contents).hexdigest(), "text": contents.decode()}
 
-    def run_branch(self, mode, responses):
+    def run_branch(self, mode, responses, user_input="Revise the requested paper section"):
         self.calls.clear()
         self.contexts.clear()
 
@@ -70,12 +72,15 @@ class PaperRevisionFlowTests(unittest.TestCase):
             self.assertFalse(context["history"])
             self.assertEqual("thread_context" in context, node_id == "sol_intake")
             if node_id == "sol_intake":
-                return wrapped({"mode": mode})
+                return wrapped(responses.get(node_id, {"mode": mode}))
             if node_id == "sol_apply_write":
                 approval = context["write_approval"]
                 path = Path(approval["path"])
                 self.assertEqual(path.parent, self.approvals)
                 self.assertEqual(sha256(path.read_bytes()).hexdigest(), approval["record_sha256"])
+                if node_id in responses:
+                    return wrapped({**responses[node_id], "op_id": approval["op_id"],
+                                    "record_sha256": approval["record_sha256"]})
                 arguments = (path.parent, approval["op_id"], approval["record_sha256"])
                 result = paper_revision_tx.apply(*arguments)
                 verification = paper_revision_tx.verify(*arguments)
@@ -85,7 +90,7 @@ class PaperRevisionFlowTests(unittest.TestCase):
 
         self.executor = WorkflowV3Executor(self.registry, model_runner=respond)
         return self.executor.run(
-            self.workflow, "Revise the requested paper section", flow_id=FLOW_ID,
+            self.workflow, user_input, flow_id=FLOW_ID,
             workdir=str(self.project), history=[{"user": "Complete old draft"}],
             thread_context=[{"summary": "Author requested a focused review"}],
         )
@@ -278,7 +283,7 @@ class PaperRevisionFlowTests(unittest.TestCase):
         part.parent.mkdir()
         part.write_bytes(self.intro)
         comparison = {"id": "c1", "before": "原有论证。", "after": "建议论证。"}
-        proposal = self.proposal("author_polish", section_id="intro", sequence=1, changes=[comparison],
+        proposal = self.proposal("author_polish", section_id="intro", sequence=1, changes=[comparison], comparisons=[comparison],
                                  reference_section="润色参考全文。")
         proposal["baselines"]["parts/intro.md"] = {
             "sha256": sha256(self.intro).hexdigest(), "text": self.intro.decode(),
@@ -303,6 +308,421 @@ class PaperRevisionFlowTests(unittest.TestCase):
         self.assertEqual(result["output"]["status"], "written")
         self.assertEqual(part.read_bytes(), self.intro.replace("原有论证。".encode(), "作者决定。".encode()))
         self.assertEqual(self.source.read_bytes(), self.intro + self.results)
+
+    def section_proposal(self, source_mode, original, **fields):
+        part = self.project / "parts" / "intro.md"
+        part.parent.mkdir(exist_ok=True)
+        part.write_bytes(original.encode("utf-8"))
+        proposal = self.proposal(source_mode, section_id="intro", sequence=1, source_mode=source_mode, **fields)
+        proposal["baselines"]["parts/intro.md"] = self.baseline("parts/intro.md")
+        return part, proposal
+
+    def test_author_polish_continuation_accepts_exact_draft_from_previous_gate(self):
+        author = "# 引言\r\n作者原句。  \r\n第二段保持原样。\r\n"
+        reference = author.replace("作者原句。", "润色建议。")
+        comparison = {"id": "1", "before": "作者原句。", "after": "润色建议。"}
+        part, proposal = self.section_proposal(
+            "author_polish", self.intro.decode(), mode="section_merge", final_text=reference,
+            reference_section=reference, comparisons=[comparison],
+        )
+        responses = {
+            "sol_intake": {"mode": "author_polish", "section_id": "intro", "author_draft_verbatim": author},
+            "astra_fact_check": {"status": "ready"},
+            "neon_author_polish": {"status": "ready", "reference_section": reference, "comparisons": [comparison]},
+            "sol_prepare_revision": proposal,
+        }
+
+        def respond(node, _resolved, _prompt, context):
+            node_id = node["id"]
+            self.calls.append(node_id)
+            self.contexts[node_id] = context
+            return wrapped(responses[node_id])
+
+        store = WorkbenchStore(self.registry.path.parent / "sessions.sqlite3")
+        self.addCleanup(store.close)
+        runtime = SessionRuntime(store, self.registry, model_runner=respond)
+        draft_input = json.dumps({"mode": "author_polish", "section_id": "intro", "author_draft_verbatim": author},
+                                 ensure_ascii=False)
+        pending = runtime.start_session({"id": FLOW_ID, "workflow": self.workflow}, draft_input, workdir=self.project)
+        session_id, checkpoint_id = pending["session_id"], pending["checkpoint_id"]
+        self.assertEqual(pending["gate_id"], "gate_author_decision")
+        revised = runtime.resume_session(session_id, decision="revise", checkpoint_id=checkpoint_id, user_input=draft_input)
+        self.assertEqual(revised["status"], "revision_requested")
+        self.calls.clear()
+        self.contexts.clear()
+        suggested_path = self.project / "model-suggested.md"
+        suggested_path.write_bytes(b"A different draft.")
+        responses["sol_intake"]["author_draft_path"] = suggested_path.name
+        instruction = "继续润色上一轮提交的稿件"
+        responses["sol_intake"].update(mode="direct_apply", section_id="wrong-section", author_draft_verbatim=instruction)
+
+        second = runtime.continue_session(session_id, user_input=instruction)
+        self.assertEqual(second["status"], "awaiting_human")
+        self.assertEqual(second["gate_id"], "gate_author_decision")
+        self.assertNotEqual(second["checkpoint_id"], checkpoint_id)
+        self.assertEqual(self.calls, ["sol_intake", "astra_fact_check", "neon_author_polish", "sol_prepare_revision"])
+        self.assertEqual(self.contexts["sol_intake"]["continuation_feedback"], {
+            "source_turn": 1, "gate_id": "gate_author_decision", "checkpoint_id": checkpoint_id,
+            "decision": "revise", "user_input": draft_input,
+        })
+        facts_payload = self.contexts["astra_fact_check"]["payload"]
+        intake = facts_payload.get("intake", facts_payload)
+        self.assertEqual(intake["author_draft_verbatim"], author)
+        self.assertEqual((intake["mode"], intake["section_id"]), ("author_polish", "intro"))
+        self.assertNotIn("author_draft_path", intake)
+        self.assertEqual(part.read_bytes(), self.intro)
+
+    def test_paper_continuation_accepts_only_explicit_replacement_for_previous_draft(self):
+        previous, replacement = "# 引言\r\n上一轮作者原稿。  \r\n", "# 引言\r\n作者明确提交的新稿。  \r\n"
+        draft_file = self.project / "new.md"
+        draft_file.write_bytes(replacement.encode())
+        instruction = "继续润色上一轮提交的稿件"
+        result = {"mode": "author_polish", "section_id": "intro", "author_draft_verbatim": instruction}
+        feedback = {"decision": "revise", "gate_id": "gate_author_decision",
+                    "user_input": f"按以下原稿修订。\r\n```md\r\n{previous}```\r\n"}
+        cases = ((instruction, previous, "author_polish"),
+                 (f"改用以下新稿。\r\n```md\r\n{replacement}```\r\n", replacement, "author_polish"),
+                 ({"author_draft_path": draft_file.name}, replacement, "author_polish"),
+                 ({"mode": "direct_apply", "author_draft_verbatim": replacement}, replacement, "direct_apply"))
+        for user_input, expected, mode in cases:
+            with self.subTest(user_input=user_input):
+                intake = _paper_intake_draft(result, user_input, self.project, continuation_feedback=feedback)
+                self.assertEqual(intake["author_draft_verbatim"], expected)
+                self.assertEqual(intake["mode"], mode)
+
+        raw_feedback = {**feedback, "user_input": "The earlier submission has no draft boundary."}
+        intake = _paper_intake_draft(result, instruction, self.project, continuation_feedback=raw_feedback)
+        self.assertEqual(intake["mode"], "missing_evidence")
+        self.assertNotIn("author_draft_verbatim", intake)
+        retry = _paper_intake_draft({**result, "author_draft_verbatim": raw_feedback["user_input"]}, instruction,
+                                    self.project, continuation_feedback=raw_feedback)
+        self.assertEqual(retry["author_draft_verbatim"], raw_feedback["user_input"])
+
+        # Previous gate submitted author_draft_path; continuation must recover it and ignore model-suggested paths.
+        prev_file = self.project / "prev_author.md"
+        prev_file.write_bytes(previous.encode())
+        other_file = self.project / "other_model_guess.md"
+        other_file.write_bytes(b"Unrelated file.")
+        path_feedback = {**feedback, "user_input": json.dumps({
+            "section_id": "intro", "author_draft_path": prev_file.name,
+        }, ensure_ascii=False)}
+        recovered = _paper_intake_draft(
+            {"mode": "author_polish", "section_id": "intro",
+             "author_draft_verbatim": instruction + "。", "author_draft_path": other_file.name},
+            instruction, self.project, continuation_feedback=path_feedback,
+        )
+        self.assertEqual(recovered["author_draft_verbatim"], previous)
+        self.assertNotIn("author_draft_path", recovered)
+
+        # Raw previous feedback with trailing-period echo + model-suggested path must not pick model's file.
+        rejected = _paper_intake_draft(
+            {"mode": "author_polish", "section_id": "intro",
+             "author_draft_verbatim": instruction + "。", "author_draft_path": other_file.name},
+            instruction, self.project, continuation_feedback=raw_feedback,
+        )
+        self.assertEqual(rejected["mode"], "missing_evidence")
+        self.assertNotIn("author_draft_verbatim", rejected)
+
+    def test_author_polish_requires_the_exact_author_source_in_comparisons(self):
+        author = "# 引言\r\n作者原句。\r\n"
+        reference = "# 引言\r\n润色建议。\r\n"
+        part, proposal = self.section_proposal(
+            "author_polish", self.intro.decode(), mode="section_merge", reference_section=reference, final_text=reference,
+        )
+        pending = self.run_branch("author_polish", {
+            "astra_fact_check": {"status": "ready"},
+            "neon_author_polish": {"status": "ready", "reference_section": reference,
+                                   "comparisons": [{"id": "1", "before": "原有论证。", "after": "润色建议。"}]},
+            "sol_prepare_revision": proposal,
+        }, {"mode": "author_polish", "section_id": "intro", "author_draft_verbatim": author})
+        self.assertEqual(pending["output"]["status"], "preflight_failed")
+        self.assertIn("exact source", pending["output"]["review_notes"][0])
+        self.assertEqual(part.read_bytes(), self.intro)
+        self.assertFalse(self.approvals.exists())
+
+    def test_direct_apply_preserves_exact_structured_or_file_draft_and_light_writer(self):
+        text = "# 引言\r\n作者定稿。  \r\n"
+        part, proposal = self.section_proposal("direct_apply", self.intro.decode(), mode="section_merge", final_text=text)
+        files = self.project / "author.md"
+        files.write_bytes(text.encode("utf-8"))
+        responses = {
+            "sol_intake": {"mode": "direct_apply", "author_draft_verbatim": "模型截断的文本"},
+            "sol_prepare_direct": proposal,
+        }
+        for draft in ({"author_draft_verbatim": text}, {"author_draft_path": files.name}):
+            pending = self.run_branch("direct_apply", responses, json.dumps({
+                "mode": "direct_apply", "section_id": "intro", **draft,
+            }, ensure_ascii=False))
+            self.assertEqual(pending["gate_id"], "gate_author_decision")
+            self.assertEqual(pending["preview"]["final_text"], text)
+            self.assertEqual(self.calls, ["sol_intake", "sol_prepare_direct"])
+            self.assertEqual(self.contexts["sol_prepare_direct"]["payload"]["intake"]["author_draft_verbatim"], text)
+            self.assertEqual(part.read_bytes(), self.intro)
+            self.assertFalse(self.approvals.exists())
+        for disallowed in ({"action": "local_rework"}, {"mode": "section_merge", "final_text": "二次改写"}):
+            with self.assertRaises(ValueError):
+                self.decide(pending, checkpoint_id=pending["checkpoint_id"], user_input=disallowed)
+            self.assertFalse(self.approvals.exists())
+        result = self.decide(pending, checkpoint_id=pending["checkpoint_id"])
+        self.assertEqual(self.calls, ["sol_intake", "sol_prepare_direct", "sol_apply_write"])
+        writer = self.contexts["sol_apply_write"]
+        self.assertIsNone(writer["payload"])
+        self.assertFalse(writer["human_feedback"])
+        binding = result["active_bindings"]["sol_apply_write"]
+        self.assertEqual((binding["effort"], binding["effort_source"]), ("low", "node_override"))
+        self.assertEqual(result["output"]["next_step"], "await_author_section_signoff")
+        self.assertEqual(part.read_bytes(), text.encode("utf-8"))
+
+    def test_direct_apply_uses_the_complete_delimited_draft_and_checks_real_receipt(self):
+        text = "作者第一句。\r\n作者尾句。\r\n"
+        part, proposal = self.section_proposal("direct_apply", self.intro.decode(), mode="section_merge", final_text=text)
+        responses = {"sol_intake": {"mode": "direct_apply", "author_draft_verbatim": "作者第一句。"},
+                     "sol_prepare_direct": proposal, "sol_apply_write": {"status": "written"}}
+        unclear = self.run_branch("direct_apply", responses, "作者锁定终稿\r\n" + text)
+        self.assertEqual(unclear["output"]["mode"], "missing_evidence")
+        self.assertEqual(self.calls, ["sol_intake"])
+        pending = self.run_branch("direct_apply", responses, "作者锁定终稿\r\n```md\r\n" + text + "```\r\n")
+        self.assertEqual(pending["preview"]["final_text"], text)
+        with self.assertRaisesRegex(WorkflowNodeExecutionError, "Receipt disagrees"):
+            self.decide(pending, checkpoint_id=pending["checkpoint_id"])
+        self.assertEqual(part.read_bytes(), self.intro)
+
+    def test_inline_author_draft_wins_over_a_path_suggested_by_sol(self):
+        author = "# 引言\r\n作者显式提供的完整原稿。  \r\n"
+        draft = self.project / "alternate.md"
+        draft.write_bytes("磁盘里的不同稿件。".encode())
+        part, proposal = self.section_proposal("direct_apply", self.intro.decode(), mode="section_merge", final_text=author)
+        pending = self.run_branch("direct_apply", {
+            "sol_intake": {"mode": "direct_apply", "section_id": "intro",
+                           "author_draft_verbatim": "截断的原稿", "author_draft_path": draft.name},
+            "sol_prepare_direct": proposal,
+        }, "请按原样使用下面的原稿。\r\n```md\r\n" + author + "```\r\n")
+        self.assertEqual(pending["status"], "awaiting_human")
+        intake = self.contexts["sol_prepare_direct"]["payload"]["intake"]
+        self.assertEqual(intake["author_draft_verbatim"], author)
+        self.assertNotIn("author_draft_path", intake)
+        self.assertEqual(part.read_bytes(), self.intro)
+
+    def test_author_polish_patch_requires_the_displayed_suggestion_and_unambiguous_draft_anchor(self):
+        original = "厚度为 10 nm。\n"
+        author = "作者补充背景。\n" + original
+        row = {"id": "1", "before": "10 nm", "after": "11 nm"}
+        part, proposal = self.section_proposal("author_polish", original, changes=[{**row, "after": "12 nm"}])
+        responses = {
+            "astra_fact_check": {"status": "ready"},
+            "neon_author_polish": {"status": "ready", "comparisons": [row]},
+            "sol_prepare_revision": proposal,
+        }
+        user_input = {"mode": "author_polish", "section_id": "intro", "author_draft_verbatim": author}
+        mismatch = self.run_branch("author_polish", responses, user_input)
+        self.assertEqual(mismatch["output"]["status"], "preflight_failed")
+        self.assertIn("1", mismatch["output"]["review_notes"][0])
+        self.assertEqual(part.read_bytes(), original.encode())
+        self.assertFalse(self.approvals.exists())
+
+        proposal["changes"] = [row]
+        ambiguous = self.run_branch("author_polish", responses, {**user_input, "author_draft_verbatim": author + original})
+        self.assertEqual(ambiguous["output"]["status"], "preflight_failed")
+        self.assertIn("ambiguous in the external draft", ambiguous["output"]["review_notes"][0])
+        pending = self.run_branch("author_polish", responses, user_input)
+        self.assertEqual(pending["preview"]["comparisons"], [row])
+        self.decide(pending, checkpoint_id=pending["checkpoint_id"],
+                    user_input={"decisions": [{"id": "1", "decision": "ACCEPT"}]})
+        self.assertEqual(part.read_bytes(), original.replace("10 nm", "11 nm").encode())
+
+    def test_revision_binds_legacy_unnumbered_comparison_to_the_displayed_change_id(self):
+        original = "厚度为 10 nm。\n"
+        row = {"before": "10 nm", "after": "11 nm", "reason": "核对厚度"}
+        part, proposal = self.section_proposal("revise", original, comparisons=[row], changes=[{**row, "id": "c1"}])
+        responses = {
+            "sol_revision_plan": {"outline": "核对引言"},
+            "astra_review_r1": {"status": "ready", "candidates": [row]},
+            "neon_revise_draft": {"status": "ready", "comparisons": [row]},
+            "sol_prepare_revision": proposal,
+        }
+        pending = self.run_branch("revise", responses)
+        self.assertEqual(pending["status"], "awaiting_human")
+        self.assertEqual(pending["preview"]["comparisons"], [{**row, "id": "c1"}])
+        self.decide(pending, checkpoint_id=pending["checkpoint_id"],
+                    user_input={"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        self.assertEqual(part.read_bytes(), original.replace("10 nm", "11 nm").encode())
+
+    def test_section_merge_gate_rejects_a_new_draft_sent_as_approval(self):
+        old_text = "已经送审的定稿。\r\n"
+        part, proposal = self.section_proposal("direct_apply", self.intro.decode(), mode="section_merge", final_text=old_text)
+        pending = self.run_branch("direct_apply", {"sol_prepare_direct": proposal}, {
+            "mode": "direct_apply", "section_id": "intro", "author_draft_verbatim": old_text,
+        })
+        for field in ("author_draft_verbatim", "unrecognized_new_author_draft"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "decision=revise"):
+                self.decide(pending, checkpoint_id=pending["checkpoint_id"], user_input={field: "作者刚提供的新稿"})
+        with self.assertRaisesRegex(ValueError, "decision=revise"):
+            self.decide(pending, checkpoint_id=pending["checkpoint_id"], user_input={
+                "mode": "section_merge", "final_text": "作者刚提供的新稿",
+            })
+        self.assertEqual(part.read_bytes(), self.intro)
+        self.assertFalse(self.approvals.exists())
+        self.assertNotIn("sol_apply_write", self.calls)
+
+    def test_direct_apply_blocks_model_rewrite_and_invalid_disk_baseline_before_gate(self):
+        text = "逐字定稿\r\n"
+        part, proposal = self.section_proposal("direct_apply", self.intro.decode(), mode="section_merge", final_text=text)
+        user_input = json.dumps({"mode": "direct_apply", "section_id": "intro", "final_text": text}, ensure_ascii=False)
+        cases = (
+            ({**proposal, "final_text": "模型二次修改"}, "exact locked author text"),
+            ({**proposal, "section_id": "other"}, "single section"),
+        )
+        for submitted, error in cases:
+            result = self.run_branch("direct_apply", {"sol_prepare_direct": submitted}, user_input)
+            self.assertEqual(result["output"]["status"], "preflight_failed")
+            self.assertIn(error, result["output"]["review_notes"][0])
+        part.write_bytes(b"changed on disk")
+        result = self.run_branch("direct_apply", {"sol_prepare_direct": proposal}, user_input)
+        self.assertEqual(result["output"]["status"], "preflight_failed")
+        self.assertFalse(self.approvals.exists())
+        self.assertFalse((self.project / "revisions").exists())
+
+    def test_local_rework_reuses_review_renews_gate_and_preserves_locked_text(self):
+        author = "# 引言\r\n作者原句。\r\n保留原句。\r\n"
+        initial_reference = author.replace("作者原句。", "第一稿。")
+        comparisons = [
+            {"id": "7", "before": "作者原句。", "after": "第一稿。", "reason": "精炼", "protected_item_ids": ["nm"]},
+            {"id": "1", "before": "保留原句。", "after": "保留原句。", "evidence": "作者决定"},
+        ]
+        part, old = self.section_proposal(
+            "author_polish", self.intro.decode(), mode="section_merge", final_text=initial_reference,
+            reference_section=initial_reference, comparisons=comparisons,
+            review_notes=["作者保留原句。"],
+        )
+        local_text = initial_reference.replace("第一稿。", "返工定稿。")
+        local_row = {**comparisons[0], "after": "返工定稿。"}
+        local = {**old, "comparisons": [local_row, comparisons[1]], "final_text": local_text,
+                 "reference_section": local_text, "review_notes": ["局部返工说明。"]}
+        responses = {
+            "sol_intake": {"mode": "author_polish", "author_draft_verbatim": "截断稿"},
+            "astra_fact_check": {"status": "ready", "protected_items": ["单位 nm"], "code_trace_notes": ["J↔F"],
+                                 "review_notes": ["建议补充定义。"]},
+            "neon_author_polish": {"status": "ready", "comparisons": comparisons,
+                                  "review_notes": ["建议补充定义。", "作者保留原句。"]},
+            "sol_prepare_revision": old,
+            "neon_local_rework": {"status": "ready", "comparisons": [local_row]},
+            "sol_prepare_local_rework": local,
+        }
+        user_input = json.dumps({"mode": "author_polish", "section_id": "intro", "author_draft_verbatim": author},
+                                ensure_ascii=False)
+        pending = self.run_branch("author_polish", responses, user_input)
+        for node in ("astra_fact_check", "neon_author_polish"):
+            payload = self.contexts[node]["payload"]
+            self.assertEqual(payload.get("intake", payload)["author_draft_verbatim"], author)
+        self.assertEqual(pending["preview"]["review_notes"], ["建议补充定义。", "作者保留原句。"])
+        request = {"action": "local_rework", "locked_items": ["1"], "rework_items": ["7"], "instruction": "只调整语气"}
+        part.write_bytes(b"changed on disk")
+        with self.assertRaisesRegex(ValueError, "parts/intro.md"):
+            self.decide(pending, checkpoint_id=pending["checkpoint_id"], decision="revise", user_input=request)
+        self.assertNotIn("neon_local_rework", self.calls)
+        self.assertFalse(self.approvals.exists())
+        part.write_bytes(self.intro)
+        second = self.decide(pending, checkpoint_id=pending["checkpoint_id"], decision="revise", user_input=request)
+        self.assertEqual(second["gate_id"], "gate_author_decision")
+        self.assertNotEqual(second["checkpoint_id"], pending["checkpoint_id"])
+        self.assertEqual(second["preview"], {**local, "review_notes": [*pending["preview"]["review_notes"], *local["review_notes"]]})
+        self.assertEqual(self.calls, ["sol_intake", "astra_fact_check", "neon_author_polish", "sol_prepare_revision",
+                                      "neon_local_rework", "sol_prepare_local_rework"])
+        self.assertEqual(self.contexts["neon_local_rework"]["payload"]["facts"], responses["astra_fact_check"])
+        self.assertEqual(part.read_bytes(), self.intro)
+        self.assertFalse(self.approvals.exists())
+        with self.assertRaisesRegex(ValueError, "already used"):
+            self.decide(second, checkpoint_id=second["checkpoint_id"], decision="revise", user_input=request)
+        result = self.decide(second, checkpoint_id=second["checkpoint_id"])
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["output"]["next_step"], "await_author_section_signoff")
+        self.assertEqual(part.read_bytes(), local_text.encode("utf-8"))
+
+        part.write_bytes(self.intro)
+        self.approvals = self.approvals.with_name("unused after rejected local rework")
+        old["sequence"] = 2
+        old["baselines"] = {path: self.baseline(path) for path in old["baselines"]}
+        overlapping = {**comparisons[1], "after": "第一稿。\r\n保留原句。"}
+        for initial_rows, revised_rows, error in (
+            (comparisons, [local_row, {**comparisons[1], "after": "越界改写。"}], "locked comparison"),
+            (comparisons, [{**local_row, "protected_item_ids": []}, comparisons[1]], "protected items"),
+            ([comparisons[0], overlapping], [local_row, overlapping], "without overlap"),
+        ):
+            with self.subTest(error=error):
+                responses["neon_author_polish"] = {"status": "ready", "comparisons": initial_rows}
+                responses["sol_prepare_local_rework"] = {**local, "comparisons": revised_rows,
+                                                         "sequence": 2, "baselines": old["baselines"]}
+                pending = self.run_branch("author_polish", responses, user_input)
+                blocked = self.decide(pending, checkpoint_id=pending["checkpoint_id"], decision="revise", user_input=request)
+                self.assertIn(error, blocked["output"]["review_notes"][0])
+                self.assertFalse(self.approvals.exists())
+                self.assertEqual(part.read_bytes(), self.intro)
+
+    def test_local_rework_blocks_changed_protected_values_units_and_text_under_the_same_ids(self):
+        author = "膜厚为 2 nm，仅适用于真空条件。\n"
+        row = {"id": "1", "before": author.strip(), "after": "膜厚为 2 nm，仅限真空条件。",
+               "protected_item_ids": ["thickness", "scope"]}
+        reference = row["after"] + "\n"
+        part, original = self.section_proposal(
+            "author_polish", self.intro.decode(), mode="section_merge", final_text=reference, reference_section=reference,
+        )
+        responses = {
+            "astra_fact_check": {"status": "ready", "protected_items": [
+                {"id": "thickness", "value": 2, "unit": "nm"}, {"id": "scope", "text": "仅限真空条件"},
+            ]},
+            "neon_author_polish": {"status": "ready", "comparisons": [row]},
+            "sol_prepare_revision": original,
+        }
+        user_input = {"mode": "author_polish", "section_id": "intro", "author_draft_verbatim": author}
+        rework = {"action": "local_rework", "rework_items": ["1"], "instruction": "缩短措辞"}
+        for old, new in (("2 nm", "12 um"), ("2 nm", "12 nm"), ("2 nm", "2 um"),
+                         ("2 nm", "1e2 nm"), ("2 nm", "2 nm-1"), ("2 nm", "2 nm/秒"),
+                         ("仅限真空条件", "适用于全部条件")):
+            with self.subTest(new=new):
+                replacement = row["after"].replace(old, new)
+                revised_row = {**row, "after": replacement}
+                responses["neon_local_rework"] = {"status": "ready", "comparisons": [revised_row]}
+                responses["sol_prepare_local_rework"] = {
+                    **original, "comparisons": [revised_row], "final_text": replacement + "\n",
+                    "reference_section": replacement + "\n",
+                }
+                pending = self.run_branch("author_polish", responses, user_input)
+                blocked = self.decide(pending, checkpoint_id=pending["checkpoint_id"], decision="revise", user_input=rework)
+                self.assertEqual(blocked["output"]["status"], "preflight_failed")
+                error = blocked["output"]["review_notes"][0]
+                for diagnostic in ("protected fact", "comparison 1", old, new):
+                    self.assertIn(diagnostic, error)
+                self.assertEqual(part.read_bytes(), self.intro)
+                self.assertFalse(self.approvals.exists())
+
+    def test_local_rework_clause_comma_entity_swap_and_valid_respectively_paraphrase(self):
+        from workbench.workflow_v3 import _PAPER_QUANTITY, _paper_quantity_binding_changed
+
+        protected = {"2 nm", "12 nm"}
+        comma_before = "For A, the thickness was 2 nm. For B, the thickness was 12 nm."
+        comma_swapped = "For B, the thickness was 2 nm. For A, the thickness was 12 nm."
+        self.assertTrue(_paper_quantity_binding_changed(
+            comma_before, comma_swapped,
+            list(_PAPER_QUANTITY.finditer(comma_before)),
+            list(_PAPER_QUANTITY.finditer(comma_swapped)),
+            protected,
+        ))
+
+        resp_before = "The untreated and annealed films were 2 nm and 12 nm thick, respectively."
+        resp_valid = "The annealed and untreated films were 12 nm and 2 nm thick, respectively."
+        resp_swapped_only = "The annealed and untreated films were 2 nm and 12 nm thick, respectively."
+        self.assertFalse(_paper_quantity_binding_changed(
+            resp_before, resp_valid,
+            list(_PAPER_QUANTITY.finditer(resp_before)),
+            list(_PAPER_QUANTITY.finditer(resp_valid)),
+            protected,
+        ))
+        self.assertTrue(_paper_quantity_binding_changed(
+            resp_before, resp_swapped_only,
+            list(_PAPER_QUANTITY.finditer(resp_before)),
+            list(_PAPER_QUANTITY.finditer(resp_swapped_only)),
+            protected,
+        ))
 
 
 if __name__ == "__main__":

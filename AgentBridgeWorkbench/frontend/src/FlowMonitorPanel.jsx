@@ -188,6 +188,7 @@ export default function FlowMonitorPanel({ flowId, flowName, workflow, compact =
                 <span>输出(思考) <strong>{formatTokens(totals.output_tokens)}{totals.reasoning_tokens ? ` (${formatTokens(totals.reasoning_tokens)})` : ''}</strong></span>
                 <span>缓存命中 <strong>{totals.cache_hit_rate.toFixed(1)}%</strong></span>
                 <span>调用 <strong>{totals.completed}/{totals.calls}</strong>{totals.running > 0 && <> · <em className="monitor-running-text">运行中 {totals.running}</em></>}</span>
+                {totals.interrupted > 0 && <span>已中断 <strong>{totals.interrupted}</strong></span>}
                 <span>节点累计耗时 <strong>{formatLatency(totals.total_latency_ms)}</strong></span>
               </div>
 

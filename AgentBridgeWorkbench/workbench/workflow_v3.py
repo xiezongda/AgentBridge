@@ -2,6 +2,7 @@
 
 from collections import deque
 from collections.abc import Mapping
+from contextvars import copy_context
 from copy import deepcopy
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -12,6 +13,8 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
@@ -73,6 +76,7 @@ _CONFIG_FIELDS = frozenset({
     "default", "requires_verifier", "inputs", "text", "data", "capability_preset", "expert_overrides", "workspace",
     "workdir", "parse_wrapped_json", "include_thread_context", "validate_resolved_card", "allowed_providers",
     "require_checkpoint_id", "approval_handoff", "write_result_validation",
+    "paper_intake", "paper_preflight", "paper_local_rework", "paper_approval_only",
     *_PERMISSION_FIELDS, *_LOCKED_WORKSPACE_FIELDS,
 })
 _UNSUPPORTED_OVERRIDE_FIELDS = frozenset({
@@ -261,12 +265,25 @@ def _validate_node(node, workflow):
         order = config.get("input_order", [])
         if not isinstance(order, list) or not all(isinstance(item, str) for item in order):
             raise ValueError(f"Model {node_id}: input_order must be an array of node IDs")
+        for key in ("paper_intake", "paper_approval_only"):
+            if key in config and type(config[key]) is not bool:
+                raise ValueError(f"Model {node_id}: {key} must be a boolean")
+        if config.get("paper_approval_only") and (
+            config.get("approval_handoff") != _APPROVAL_SCHEMA or config.get("write_result_validation") != "receipt_v1"
+        ):
+            raise ValueError(f"Model {node_id}: paper_approval_only requires a frozen approval and receipt validation")
     elif kind == "tool":
         _text(config.get("tool_name"), f"Tool {node_id} tool_name")
         if not isinstance(config.get("payload", {}), dict):
             raise ValueError(f"Tool {node_id}: payload must be an object")
     elif kind == "human_gate":
         config["prompt"] = _text(config.get("prompt", config.get("prompt_summary", node.get("label"))), f"Gate {node_id} prompt")
+        if "paper_local_rework" in config:
+            rework = config["paper_local_rework"]
+            if not isinstance(rework, dict) or rework.keys() != {"router", "target"}:
+                raise ValueError(f"Gate {node_id}: paper_local_rework requires router and target IDs")
+            for key in rework:
+                _text(rework[key], f"Gate {node_id} paper_local_rework {key}")
     elif kind == "router":
         field = _text(config.get("field"), f"Router {node_id} field")
         if any(not part for part in field.split(".")):
@@ -275,6 +292,10 @@ def _validate_node(node, workflow):
             raise ValueError(f"Router {node_id}: unknown field_type")
         if not isinstance(config.get("routes"), dict) or not config["routes"]:
             raise ValueError(f"Router {node_id}: routes must be a nonempty object")
+        if "paper_preflight" in config and config["paper_preflight"] not in (
+            "partition", "revision", "direct_apply", "local_rework",
+        ):
+            raise ValueError(f"Router {node_id}: invalid paper_preflight")
 
 
 def validate_workflow_v3(workflow):
@@ -348,6 +369,13 @@ def validate_workflow_v3(workflow):
                 if (verifier not in ancestors[node_id] or nodes[verifier]["type"] != "tool"
                         or nodes[verifier]["config"]["tool_name"] != "run_verifier"):
                     raise ValueError(f"Router {node_id}: requires_verifier must name an ancestor verification tool")
+        if rework := config.get("paper_local_rework"):
+            router, target = rework["router"], rework["target"]
+            if (kind != "human_gate" or router not in sources or nodes[router]["type"] != "router"
+                    or target not in outgoing[router] or target not in ancestors[node_id]
+                    or target in nodes[router]["config"]["routes"].values()
+                    or target == nodes[router]["config"].get("default")):
+                raise ValueError(f"Gate {node_id}: paper_local_rework must enter an inactive branch before this gate")
         inputs = config.get("inputs", {})
         if not isinstance(inputs, dict) or any(
             not name.strip() or not isinstance(source, str) or source not in ancestors[node_id]
@@ -715,6 +743,451 @@ def _resolve_existing_dir(workdir):
     return None
 
 
+def _paper_inline_draft(value):
+    request = _structured(value)
+    if isinstance(request, dict):
+        return request, request.get("author_draft_verbatim", request.get("final_text"))
+    if isinstance(value, str):
+        blocks = re.findall(r"(?ms)^(`{3,}|~{3,})(?:markdown|md|text)?[ \t]*\r?\n(.*?)^\1[ \t]*\r?$", value)
+        if len(blocks) == 1:
+            return {}, blocks[0][1]
+    return {}, None
+
+
+def _paper_intake_draft(result, user_input, workdir, *, continuation_feedback=None):
+    if not isinstance(result, dict):
+        return result
+    request, declared = _paper_inline_draft(user_input)
+    if request.get("mode") in ("author_polish", "direct_apply"):
+        if result.get("mode") == "missing_evidence":
+            return result
+        result = {**result, "mode": request["mode"]}
+        if isinstance(request.get("section_id"), str):
+            result["section_id"] = request["section_id"]
+    if result.get("mode") not in ("author_polish", "direct_apply"):
+        return result
+    try:
+        declared_path = request.get("author_draft_path", request.get("final_text_path"))
+        draft = result.get("author_draft_verbatim")
+        if declared is not None and declared_path is not None:
+            raise ValueError("Choose one author draft text or path")
+        if declared is None and declared_path is None:
+            echo = isinstance(draft, str) and draft == user_input
+            continuing_revision = (isinstance(continuation_feedback, dict)
+                                   and continuation_feedback.get("decision") == "revise"
+                                   and continuation_feedback.get("gate_id") == "gate_author_decision")
+            if continuing_revision:
+                previous_input = continuation_feedback.get("user_input")
+                previous_request, previous_draft = _paper_inline_draft(previous_input)
+                previous_path = previous_request.get("author_draft_path", previous_request.get("final_text_path"))
+                if previous_draft is not None and previous_path is not None:
+                    raise ValueError("Choose one author draft text or path")
+                if previous_draft is None and previous_path is None:
+                    if not previous_request and isinstance(previous_input, str) and draft == previous_input and not echo:
+                        previous_draft = previous_input
+                if previous_draft is not None or previous_path is not None:
+                    previous_section = previous_request.get("section_id")
+                    if request.get("mode") == "direct_apply" or (
+                        previous_section and request.get("section_id") not in (None, previous_section)
+                    ):
+                        raise ValueError("Supply an explicit author draft for the requested mode or section")
+                    if previous_draft is not None:
+                        declared = previous_draft
+                    else:
+                        declared_path = previous_path
+                    result = {**result, "mode": "author_polish"}
+                    if previous_section:
+                        result["section_id"] = previous_section
+                elif echo or (isinstance(draft, str) and isinstance(user_input, str)
+                              and draft.strip("。.!?！？ \t\r\n") == user_input.strip("。.!?！？ \t\r\n")):
+                    raise ValueError("Supply the author draft as a single Markdown block, JSON text, or a project-relative path")
+                elif result.get("author_draft_path") is not None:
+                    raise ValueError("Supply the author draft as a single Markdown block, JSON text, or a project-relative path")
+            elif echo:
+                declared = draft
+        draft_path = declared_path if declared_path is not None else result.get("author_draft_path")
+        if declared is not None:
+            draft = declared
+            result = {key: value for key, value in result.items() if key != "author_draft_path"}
+        elif draft_path is not None:
+            root = _resolve_existing_dir(workdir)
+            if root is None or not isinstance(draft_path, str) or Path(draft_path).is_absolute():
+                raise ValueError("The author draft path must be relative to the bound paper workdir")
+            path = (root / draft_path).resolve(strict=True)
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError("The author draft must be a file inside the bound paper workdir")
+            draft = path.read_bytes().decode("utf-8")
+            result = {key: value for key, value in result.items() if key != "author_draft_path"}
+        elif draft is not None:
+            raise ValueError("Supply the complete author draft as a single Markdown block, JSON text, or a project-relative path")
+        if draft is None and result["mode"] == "author_polish":
+            return result
+        if not isinstance(draft, str) or not draft.strip():
+            raise ValueError("Supply the exact author draft or an existing UTF-8 draft file")
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"mode": "missing_evidence", "missing_evidence": [str(exc)]}
+    return {**result, "author_draft_verbatim": draft}
+
+
+def _paper_comparisons(proposal):
+    rows = proposal.get("comparisons", proposal.get("changes"))
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("The proposal needs numbered comparisons for local rework")
+    indexed = {}
+    for row in rows:
+        item = row.get("id") if isinstance(row, dict) else None
+        if not isinstance(item, str) or not item.strip() or item in indexed:
+            raise ValueError("Local rework comparison IDs must be unique nonempty strings")
+        indexed[item] = row
+    return indexed
+
+
+def _with_paper_review_notes(proposal, *reports):
+    notes = []
+    for report in (*reports, proposal):
+        entries = report.get("review_notes") if isinstance(report, dict) else None
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            entries = [entries]
+        for note in entries:
+            if note not in notes:
+                notes.append(note)
+    return {**proposal, "review_notes": notes} if notes else proposal
+
+
+def _paper_author_polish_preview(proposal, intake, facts, polish):
+    preview = _with_paper_review_notes(proposal, facts, polish)
+    if not isinstance(polish, dict):
+        return preview
+    preview = {**preview, **{key: polish[key] for key in ("comparisons", "reference_section") if key in polish}}
+    patch = preview.get("mode", "patch") == "patch"
+    comparisons = preview.get("comparisons", preview.get("changes", []) if patch else [])
+    if not isinstance(comparisons, list):
+        raise ValueError("The author review comparisons must be a list")
+    if comparisons:
+        rows = _paper_comparisons(preview)
+        section = f"parts/{preview['section_id']}.md"
+        baselines = preview.get("baselines")
+        baseline = baselines.get(section) if isinstance(baselines, dict) else None
+        draft = intake.get("author_draft_verbatim")
+        if draft is None and isinstance(baseline, dict):
+            draft = baseline.get("text")
+        if not isinstance(draft, str):
+            raise ValueError("The author review needs the exact draft as a comparison baseline")
+        offset = 0
+        external_patch = patch and isinstance(baseline, dict) and draft != baseline.get("text")
+        for item, row in rows.items():
+            before = row.get("before")
+            after = row.get("after", row.get("proposed"))
+            start = draft.find(before, offset) if isinstance(before, str) and before else -1
+            if start < 0 or not isinstance(after, str):
+                raise ValueError(f"Author comparison {item} requires an exact source and suggestion in draft order")
+            if external_patch and (draft.find(before) != start or draft.find(before, start + 1) >= 0):
+                raise ValueError(f"Author comparison {item} is ambiguous in the external draft; use section_merge")
+            offset = start + len(before)
+    reference = preview.get("reference_section")
+    if (isinstance(reference, str) and preview.get("mode") == "section_merge"
+            and preview.get("final_text") != reference):
+        raise ValueError("The whole-section approval text must match the displayed author reference")
+    return preview
+
+
+_PAPER_SPACE = r"[^\S\r\n]"
+_PAPER_NUMBER = r"[-+−]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][-+−]?\d+)?"
+_PAPER_UNIT_LETTERS = "A-Za-zµμÅ°%‰ΩΩ℃Å"
+_PAPER_SUPERSCRIPTS = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻"
+_PAPER_UNIT_SYMBOL = rf"[{_PAPER_UNIT_LETTERS}][{_PAPER_UNIT_LETTERS}0-9]*"
+_PAPER_UNIT_POWER = (
+    rf"(?:{_PAPER_SPACE}*\^{_PAPER_SPACE}*(?:\{{{_PAPER_SPACE}*[-+−]?\d+{_PAPER_SPACE}*\}}|[-+−]?\d+)"
+    rf"|{_PAPER_SPACE}*[{_PAPER_SUPERSCRIPTS}]+|[-+−]\d+)"
+)
+_PAPER_UNIT = rf"{_PAPER_UNIT_SYMBOL}{_PAPER_UNIT_POWER}?"
+_PAPER_UNIT_PART = rf"(?:{_PAPER_NUMBER}{_PAPER_SPACE}*)?{_PAPER_UNIT}"
+_PAPER_UNIT_DIVIDE = r"[/⁄∕／]"
+_PAPER_UNIT_MULTIPLY = r"(?:[·⋅∙×*]|\\cdot|\\times)"
+_PAPER_UNIT_GROUP = (
+    rf"[(（]{_PAPER_SPACE}*{_PAPER_UNIT_PART}"
+    rf"(?:{_PAPER_SPACE}*(?:{_PAPER_UNIT_DIVIDE}|{_PAPER_UNIT_MULTIPLY}){_PAPER_SPACE}*{_PAPER_UNIT_PART}"
+    rf"|{_PAPER_SPACE}+{_PAPER_UNIT_SYMBOL}{_PAPER_UNIT_POWER})*"
+    rf"{_PAPER_SPACE}*[)）]{_PAPER_UNIT_POWER}?"
+)
+_PAPER_UNIT_FACTOR = rf"(?:{_PAPER_UNIT_PART}|{_PAPER_UNIT_GROUP})"
+_PAPER_CHINESE_UNIT = r"(?:小时|分钟|毫秒|微秒|纳秒|秒|分|天|年|次|层|格|步|周期|单位|原子|粒子)"
+_PAPER_UNIT_DIVIDE_FACTOR = rf"(?:{_PAPER_UNIT_FACTOR}|(?:{_PAPER_NUMBER}{_PAPER_SPACE}*)?{_PAPER_CHINESE_UNIT})"
+_PAPER_QUANTITY = re.compile(
+    rf"(?<![A-Za-z0-9.+−/^\-]){_PAPER_NUMBER}{_PAPER_SPACE}*{_PAPER_UNIT}"
+    rf"(?:{_PAPER_SPACE}*{_PAPER_UNIT_DIVIDE}{_PAPER_SPACE}*(?>{_PAPER_UNIT_DIVIDE_FACTOR})"
+    # A slash before a label and its own measurement separates measurements.
+    rf"(?!{_PAPER_SPACE}*(?:[:：=为]|is|was)?{_PAPER_SPACE}*{_PAPER_NUMBER}{_PAPER_SPACE}*[{_PAPER_UNIT_LETTERS}])"
+    rf"|{_PAPER_SPACE}*{_PAPER_UNIT_MULTIPLY}{_PAPER_SPACE}*{_PAPER_UNIT_FACTOR}"
+    rf"|{_PAPER_SPACE}+{_PAPER_UNIT_SYMBOL}{_PAPER_UNIT_POWER}"
+    rf"|{_PAPER_SPACE}+(?i:per){_PAPER_SPACE}+{_PAPER_UNIT_FACTOR}"
+    rf"|{_PAPER_SPACE}*每{_PAPER_SPACE}*(?:{_PAPER_NUMBER}{_PAPER_SPACE}*)?"
+    rf"(?:小时|分钟|毫秒|微秒|纳秒|周期|单位|[\u3400-\u9fff]|{_PAPER_UNIT}))*"
+)
+_PAPER_SENTENCE_SEPARATOR = re.compile(r"[。；！？;\r\n]|[.!?](?=\s|$)")
+_PAPER_CONJUNCTION = re.compile(r"\b(?:and|versus|vs\.?)\b|以及|与|和|及", re.IGNORECASE)
+_PAPER_CONTEXT_SEPARATOR = re.compile(
+    r"[，。；、！？,;|/⁄∕／\r\n]|[.!?](?=\s|$)|\b(?:and|whereas|while|versus|vs\.?)\b|以及|而",
+    re.IGNORECASE,
+)
+_PAPER_CONTEXT_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_-]*|[\u3400-\u9fff]+")
+_PAPER_ENTITY_LABEL = re.compile(r"[A-Z](?:[-_]?[A-Z0-9]+)*|[A-Za-z]+[-_]?\d+[A-Za-z0-9_-]*")
+_PAPER_SIMPLE_ENTITY = re.compile(
+    rf"[ \t]*(?:(?i:sample|film|layer)[ \t]+|(?:样品|试样|薄膜)[ \t]*)?({_PAPER_ENTITY_LABEL.pattern})"
+    r"[ \t]*(?:[:：=为]|(?i:is|was|measured))?[ \t]*"
+)
+_PAPER_CONTEXT_FILLER = frozenset("a an the of for is are was were be by at with in as to about approximately".split())
+_PAPER_RESPECTIVELY = re.compile(r"\brespectively\b|分别", re.IGNORECASE)
+
+
+def _paper_protected_fragments(items):
+    if isinstance(items, dict):
+        items = list(items.values())
+    if not isinstance(items, list):
+        return set()
+    fragments = set()
+    for item in items:
+        if isinstance(item, str):
+            texts = [item]
+        elif isinstance(item, dict):
+            texts = [item.get(key) for key in (
+                "text", "fact", "content", "fragment", "quote", "verbatim", "source_text", "protected_text", "formula",
+            )]
+            value, unit = item.get("value"), item.get("unit", item.get("units"))
+            if type(value) in (int, float, str):
+                if isinstance(unit, str) and unit.strip():
+                    texts.extend((f"{value} {unit}", f"{value}{unit}"))
+                else:
+                    texts.append(str(value))
+        else:
+            continue
+        for value in texts:
+            if isinstance(value, str) and value.strip():
+                fragments.add(value.strip())
+                fragments.update(_PAPER_QUANTITY.findall(value))
+    return fragments
+
+
+def _paper_quantity_bindings(text, quantities):
+    """Associate quantities with labels and words in their neighboring clauses."""
+    labels, terms = {}, {}
+    prefix = _PAPER_CONTEXT_SEPARATOR.split(text[:quantities[0].start()])[-1]
+    for index, quantity in enumerate(quantities):
+        prev_end = quantities[index - 1].end() if index > 0 else 0
+        next_start = quantities[index + 1].start() if index + 1 < len(quantities) else len(text)
+        gap = _PAPER_CONTEXT_SEPARATOR.split(text[quantity.end():next_start])
+        suffix = gap[0] if len(gap) > 1 or index + 1 == len(quantities) else ""
+        value = quantity.group()
+        leading_words = _PAPER_CONTEXT_WORD.findall(prefix)
+        trailing_words = _PAPER_CONTEXT_WORD.findall(suffix)
+        clause_labels = [word for word in leading_words if _PAPER_ENTITY_LABEL.fullmatch(word)]
+        if not clause_labels:
+            clause_labels = [word for word in trailing_words if _PAPER_ENTITY_LABEL.fullmatch(word)]
+        if not clause_labels:
+            sentence_prefix = _PAPER_SENTENCE_SEPARATOR.split(text[prev_end:quantity.start()])[-1]
+            sentence_words = _PAPER_CONTEXT_WORD.findall(sentence_prefix)
+            clause_labels = [word for word in sentence_words if _PAPER_ENTITY_LABEL.fullmatch(word)]
+        for word in clause_labels:
+            labels.setdefault(word, set()).add(value)
+        for word in leading_words + trailing_words:
+            if word.isascii():
+                word = word.lower()
+                if word not in _PAPER_CONTEXT_FILLER:
+                    terms.setdefault(word, set()).add(value)
+            else:
+                for offset in range(len(word) - 1):
+                    terms.setdefault(word[offset:offset + 2], set()).add(value)
+        prefix = gap[-1]
+    if _PAPER_RESPECTIVELY.search(text):
+        for region in (text[:quantities[0].start()], text[quantities[-1].end():]):
+            ordered = list(dict.fromkeys(word for word in _PAPER_CONTEXT_WORD.findall(region)
+                                         if _PAPER_ENTITY_LABEL.fullmatch(word)))
+            if len(ordered) == len(quantities):
+                labels = {entity: {quantity.group()} for entity, quantity in zip(ordered, quantities)}
+                break
+            parts = [part.strip() for part in _PAPER_CONJUNCTION.split(region) if part.strip()]
+            if len(parts) == len(quantities):
+                paired_terms = {}
+                for part, quantity in zip(parts, quantities):
+                    for word in _PAPER_CONTEXT_WORD.findall(part):
+                        if word.isascii():
+                            key = word.lower()
+                            if key not in _PAPER_CONTEXT_FILLER:
+                                paired_terms.setdefault(key, set()).add(quantity.group())
+                        else:
+                            for offset in range(len(word) - 1):
+                                paired_terms.setdefault(word[offset:offset + 2], set()).add(quantity.group())
+                if len({next(iter(v)) for v in paired_terms.values() if len(v) == 1}) == len(quantities):
+                    terms = paired_terms
+                    break
+    return labels, terms
+
+
+def _paper_quantity_binding_changed(before, after, previous, current, protected):
+    if len(previous) == len(current) == 1:
+        old_entity = _PAPER_SIMPLE_ENTITY.fullmatch(before[:previous[0].start()])
+        new_entity = _PAPER_SIMPLE_ENTITY.fullmatch(after[:current[0].start()])
+        return bool(old_entity and new_entity and old_entity[1] != new_entity[1])
+    if min(len(previous), len(current)) < 2:
+        return False
+    old_bindings = _paper_quantity_bindings(before, previous)
+    new_bindings = _paper_quantity_bindings(after, current)
+    for index, (old_anchors, new_anchors) in enumerate(zip(old_bindings, new_bindings)):
+        pairs = {
+            (next(iter(old_anchors[anchor])), next(iter(new_anchors[anchor])))
+            for anchor in old_anchors.keys() & new_anchors.keys()
+            if len(old_anchors[anchor]) == len(new_anchors[anchor]) == 1
+        }
+        moved = {(old, new) for old, new in pairs if old != new and ({old, new} & protected)}
+        if index == 0:
+            # A surviving explicit label can take another value or be repeated beside both values.
+            old_labeled_values = {next(iter(values)) for values in old_anchors.values() if len(values) == 1}
+            if len(old_labeled_values) > 1:
+                for anchor, old_values in old_anchors.items():
+                    added_values = new_anchors.get(anchor, set()) - old_values
+                    if len(old_values) == 1 and added_values and (added_values | old_values) & protected:
+                        return True
+        if len({old for old, _ in pairs}) < 2 or len({new for _, new in pairs}) < 2:
+            continue
+        if protected <= {old for old, new in pairs if old == new}:
+            # Incidental surrounding words can move when each value keeps a stable anchor.
+            return any((new, old) in moved for old, new in moved)
+        if moved:
+            return True
+    return [item.group() for item in previous if item.group() in protected] != [
+        item.group() for item in current if item.group() in protected
+    ]
+
+
+def _check_paper_protected_text(before, after, fragments, label, *, check_bindings=False):
+    previous = list(_PAPER_QUANTITY.finditer(before))
+    current = list(_PAPER_QUANTITY.finditer(after))
+    protected_quantities = set()
+    for fragment in sorted(fragments):
+        if _PAPER_QUANTITY.fullmatch(fragment):
+            expected = sum(item.group() == fragment for item in previous)
+            observed = sum(item.group() == fragment for item in current)
+            if check_bindings and expected:
+                protected_quantities.add(fragment)
+        else:
+            pattern = re.escape(fragment)
+            if fragment[0] in "+−-.0123456789":
+                pattern = r"(?<![A-Za-z0-9.+−/^\-])" + pattern
+            elif fragment[0].isascii() and fragment[0].isalnum():
+                pattern = r"(?<![A-Za-z0-9])" + pattern
+            if (fragment[-1].isascii() and fragment[-1].isalnum()) or fragment[-1] in "µμÅ°%":
+                pattern += r"(?![A-Za-z0-9µμÅ°%/^·⁰¹²³⁻]|[.+−-]\d)"
+            expected = len(re.findall(pattern, before))
+            observed = len(re.findall(pattern, after))
+        if expected and observed != expected:
+            raise ValueError(f"Local rework changed protected fact {fragment!r} in {label}: {before!r} -> {after!r}")
+    if check_bindings and protected_quantities and _paper_quantity_binding_changed(
+        before, after, previous, current, protected_quantities
+    ):
+        raise ValueError(f"Local rework changed protected fact assignments in {label}: {before!r} -> {after!r}")
+
+
+def _check_paper_rework(original, revised, candidate, request, facts):
+    for key in ("operation_type", "section_id", "sequence", "source", "evidence", "baselines"):
+        if original.get(key) != revised.get(key):
+            raise ValueError(f"Local rework changed the frozen proposal field {key}")
+    previous, current = _paper_comparisons(original), _paper_comparisons(revised)
+    if list(previous) != list(current):
+        raise ValueError("Local rework must keep the same comparison IDs and ordering")
+    if not isinstance(candidate, dict) or candidate.get("status") != "ready":
+        raise ValueError("Neon did not return a ready local rework draft")
+    fact_items = facts.get("protected_items") if isinstance(facts, dict) else None
+    original_items = original.get("protected_items", fact_items)
+    for result in (revised, candidate):
+        if "protected_items" in result and result["protected_items"] != original_items:
+            raise ValueError(f"Local rework changed protected_items: {original_items!r} -> {result['protected_items']!r}")
+    fragments = _paper_protected_fragments(fact_items) | _paper_protected_fragments(original_items)
+    edited_rows = _paper_comparisons(candidate)
+    if edited_rows.keys() != set(request["rework_items"]):
+        raise ValueError("Neon must return only the selected local comparisons")
+    reference = original.get("reference_section", original.get("final_text"))
+    if not isinstance(reference, str):
+        raise ValueError("Local rework requires the first gate's complete reference_section")
+    if original.get("mode") == "section_merge" and original.get("final_text") != reference:
+        raise ValueError("The first whole-section preview and its reference must have identical text for local rework")
+    spans = []
+    offset = 0
+    for item, old in previous.items():
+        new = current[item]
+        anchor = old.get("after")
+        start = reference.find(anchor, offset) if isinstance(anchor, str) and anchor else -1
+        if anchor and start < 0:
+            raise ValueError(f"The first reference must contain comparison {item} in order and without overlap")
+        if start >= 0:
+            offset = start + len(anchor)
+        if item not in request["rework_items"]:
+            if new != old:
+                raise ValueError(f"Local rework changed locked comparison {item}")
+            continue
+        replacement = new.get("after")
+        if new.get("before") != old.get("before") or not isinstance(replacement, str):
+            raise ValueError(f"Local rework must keep the author source for {item}")
+        if (edited_rows[item].get("before") != new.get("before")
+                or edited_rows[item].get("after") != replacement):
+            raise ValueError(f"The prepared comparison must preserve the Neon local edit for {item}")
+        protected = old.get("protected_item_ids")
+        if new.get("protected_item_ids") != protected or edited_rows[item].get("protected_item_ids") != protected:
+            raise ValueError(f"Local rework changed the protected items for comparison {item}")
+        row_items = old.get("protected_items")
+        for row in (new, edited_rows[item]):
+            if "protected_items" in row and row["protected_items"] != row_items:
+                raise ValueError(f"Local rework changed protected_items for comparison {item}: "
+                                 f"{row_items!r} -> {row['protected_items']!r}")
+        if replacement != anchor:
+            if start < 0 or reference.find(anchor) != start or reference.find(anchor, start + 1) >= 0:
+                raise ValueError(f"Local rework requires a unique reference match for {item}")
+            row_fragments = fragments | _paper_protected_fragments(row_items)
+            if protected and not any(fragment in anchor for fragment in row_fragments):
+                row_fragments.update(_PAPER_QUANTITY.findall(anchor))
+            _check_paper_protected_text(anchor, replacement, row_fragments, f"comparison {item}", check_bindings=True)
+            spans.append((start, offset, replacement))
+    original_reference = reference
+    for start, stop, replacement in reversed(spans):
+        reference = reference[:start] + replacement + reference[stop:]
+    if reference != original_reference:
+        _check_paper_protected_text(original_reference, reference, fragments, "the reference section")
+    if (revised.get("mode") != "section_merge" or revised.get("reference_section") != reference
+            or revised.get("final_text") != reference or revised.get("changes")):
+        raise ValueError("The new whole-section preview must contain exactly the selected local edits")
+
+
+def _paper_transaction(command, args, *, data=None):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "paper_revision_tx.py"
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), command, *args],
+            input=None if data is None else _prompt_json(data).encode("utf-8"),
+            capture_output=True, timeout=30, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Paper transaction {command} timed out") from exc
+    try:
+        receipt = _strict_json(result.stdout.decode("utf-8"))
+    except ValueError as exc:
+        raise RuntimeError(f"Paper transaction {command} returned no usable receipt") from exc
+    if not isinstance(receipt, dict) or result.returncode or receipt.get("ok") is not True:
+        reason = receipt.get("error") if isinstance(receipt, dict) else None
+        raise ValueError(reason or f"Paper transaction {command} failed")
+    return receipt
+
+
+def _paper_preflight(workdir, proposal, *, author_input=_MISSING):
+    if workdir is None:
+        raise ValueError("Paper preflight requires an existing paper workdir")
+    args = ["--workdir", str(workdir), "--proposal", "-"]
+    if author_input is not _MISSING:
+        args.append("--with-author-input")
+        proposal = {"proposal": proposal, "author_input": author_input}
+    return _paper_transaction("preflight", args, data=proposal)
+
+
 def _gate_downstream_nodes(workflow, checkpoint, gate_id):
     """Return active nodes reachable from gate_id once this gate is approved."""
     nodes, incoming, _, order = _graph(workflow)
@@ -1057,7 +1530,7 @@ class WorkflowV3Executor:
     """Execute a declared graph and retain only serializable, redacted state."""
 
     def __init__(self, registry, model_runner=None, tool_runner=None, *, adapter_registry=None, extra_cards=None,
-                 tool_plugins=None, on_node_event=None):
+                 tool_plugins=None, on_node_event=None, before_external_node=None):
         self.registry = registry
         self.extra_cards = extra_cards or (lambda: ())
         self.adapter_registry = adapter_registry if adapter_registry is not None else AdapterRegistry()
@@ -1065,6 +1538,7 @@ class WorkflowV3Executor:
         self.tool_runner = tool_runner
         self.tool_plugins = tool_plugins
         self.on_node_event = on_node_event
+        self.before_external_node = before_external_node
 
     def _safe(self, value, *cards):
         return _json_data(self.registry.redact_secrets(value, extra_cards=(*self.extra_cards(), *cards)))
@@ -1134,6 +1608,45 @@ class WorkflowV3Executor:
         })
         return self._execute(workflow, state)
 
+    @staticmethod
+    def validate_paper_gate(workflow, checkpoint, *, decision, user_input):
+        gate = checkpoint["awaiting_gate"]
+        config = next(node["config"] for node in workflow["nodes"] if node["id"] == gate["node_id"])
+        if not (branch := config.get("paper_local_rework")):
+            return None
+        request = _structured(user_input)
+        if decision == "approve":
+            if isinstance(request, dict) and "action" in request:
+                raise ValueError("Use decision=revise to request another edit or local rework")
+            preview = gate["preview"]
+            workdir = _resolve_existing_dir(_node_workdir(workflow, config, checkpoint))
+            _paper_preflight(workdir, preview, author_input=user_input)
+            return None
+        if decision != "revise":
+            return None
+        if not isinstance(request, dict) or request.get("action") != "local_rework":
+            return None
+        if "paper_rework" in checkpoint:
+            raise ValueError("This section has already used its one local rework round")
+        router = branch["router"]
+        preview = gate["preview"]
+        if (not isinstance(preview, dict) or preview.get("operation_type") != "author_polish"
+                or checkpoint["route_targets"].get(router) != gate["node_id"]):
+            raise ValueError("Local rework is available only for the first author_polish preview")
+        items = _paper_comparisons(preview)
+        locked, selected = request.get("locked_items", []), request.get("rework_items")
+        instruction = _text(request.get("instruction"), "Local rework instruction")
+        if (not isinstance(locked, list) or not isinstance(selected, list) or not selected
+                or any(not isinstance(item, str) or item not in items for item in [*locked, *selected])
+                or len(set(locked + selected)) != len(locked) + len(selected)):
+            raise ValueError("Lock and rework lists must use distinct existing comparison IDs")
+        workdir = _resolve_existing_dir(_node_workdir(workflow, config, checkpoint))
+        _paper_preflight(workdir, preview)
+        return {
+            "router": router, "target": branch["target"], "instruction": instruction,
+            "rework_items": selected, "locked_items": [item for item in items if item not in selected],
+        }
+
     def resume(self, workflow, checkpoint, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None,
                approval_dir=None):
         if decision not in DECISIONS:
@@ -1148,6 +1661,7 @@ class WorkflowV3Executor:
         gate_node = next(node for node in workflow["nodes"] if node["id"] == node_id)
         if gate_node["config"].get("require_checkpoint_id") and checkpoint_id is None:
             raise ValueError("Pass the pending checkpoint_id to decide this human gate")
+        rework = self.validate_paper_gate(workflow, checkpoint, decision=decision, user_input=user_input)
         incoming = _overrides(model_overrides)
         base_overrides = {
             slot: (
@@ -1165,6 +1679,19 @@ class WorkflowV3Executor:
             "node_id": node_id, "type": "human_gate", "event": "decision", "decision": decision,
             "checkpoint_id": gate["checkpoint_id"],
         })
+        if rework:
+            state["paper_rework"] = rework
+            state["decisions"][node_id]["user_input"] = {
+                key: rework[key] for key in ("locked_items", "rework_items", "instruction")
+            }
+            state["route_targets"][rework["router"]] = rework["target"]
+            _, _, outgoing, order = _graph(workflow)
+            branch = {rework["target"]}
+            for candidate in order:
+                if candidate in branch:
+                    branch.update(outgoing[candidate])
+            state["skipped"] = [item for item in state["skipped"] if item not in branch]
+            return self._execute(workflow, state)
         if decision != "approve":
             return self._result(state, "rejected" if decision == "reject" else "revision_requested")
         if node_id == "gate_confirm_write" and workflow != ZOTERO_V3_TEMPLATE["workflow"]:
@@ -1172,6 +1699,12 @@ class WorkflowV3Executor:
             if run_id is not None:
                 state["approved_run_id"] = run_id
         workdirs = _approval_workdirs(workflow, checkpoint)
+        preview = gate["preview"]
+        if gate_node["config"].get("paper_local_rework") and preview.get("operation_type") in (
+            "revise", "author_polish", "direct_apply",
+        ):
+            preview = {**preview, "source_mode": preview.get("source_mode", preview["operation_type"])}
+            gate = {**gate, "preview": preview}
         approved_writers = {
             writer_id: _freeze_approval(gate, state["decisions"][node_id], workdir, approval_dir)
             for writer_id, workdir in workdirs.items()
@@ -1316,6 +1849,41 @@ class WorkflowV3Executor:
                 target = config.get("default")
             else:
                 target = _route(config, payload)
+            if (preflight := config.get("paper_preflight")) and target and target != config.get("default"):
+                try:
+                    intake = state["outputs"].get("sol_intake", {})
+                    section = intake.get("section_id")
+                    if preflight != "partition" and section and payload.get("section_id") != section:
+                        raise ValueError("The proposal must use the single section identified during intake")
+                    if preflight == "direct_apply":
+                        draft = intake["author_draft_verbatim"]
+                        if (payload.get("operation_type") != "direct_apply" or payload.get("mode") != "section_merge"
+                                or payload.get("final_text") != draft):
+                            raise ValueError("Direct apply must preview the exact locked author text")
+                    elif preflight == "local_rework":
+                        request = state["paper_rework"]
+                        original = state["outputs"][request["router"]]
+                        candidate = state["outputs"].get(request["target"])
+                        _check_paper_rework(original, payload, candidate, request, state["outputs"].get("astra_fact_check"))
+                        payload = _with_paper_review_notes(payload, original, candidate)
+                    elif preflight == "revision":
+                        if payload.get("operation_type") != intake.get("mode"):
+                            raise ValueError("The proposal must use the edit mode identified during intake")
+                        if intake.get("mode") == "author_polish":
+                            payload = _paper_author_polish_preview(
+                                payload, intake, state["outputs"].get("astra_fact_check"),
+                                state["outputs"].get("neon_author_polish"),
+                            )
+                    elif preflight == "partition" and payload.get("operation_type") != "partition":
+                        raise ValueError("The partition route requires a partition proposal")
+                    workdir = _resolve_existing_dir(_node_workdir(workflow, config, state))
+                    receipt = _paper_preflight(workdir, payload)
+                    if "comparison_ids" in receipt:
+                        rows = zip(payload["comparisons"], receipt["comparison_ids"], strict=True)
+                        payload = {**payload, "comparisons": [{**row, "id": item} for row, item in rows]}
+                except (KeyError, OSError, RuntimeError, ValueError) as exc:
+                    target = config.get("default")
+                    payload = {"status": "preflight_failed", "review_notes": [str(exc)]}
             if verifier := config.get("requires_verifier"):
                 receipt = state["outputs"].get(verifier)
                 if not _verification_passed(receipt):
@@ -1330,6 +1898,8 @@ class WorkflowV3Executor:
                     for value in upstream.values() if value is not None and value != ""
                 ), {}
             return payload, {}
+        if self.before_external_node is not None:
+            self.before_external_node()
         capabilities = _capabilities(workflow, config)
         preset = config.get("capability_preset", workflow.get("capability_preset", "read_only"))
         write_approval = None
@@ -1342,15 +1912,30 @@ class WorkflowV3Executor:
             data = {**config.get("payload", {}), **data}
             if write_approval:
                 data["write_approval"] = write_approval
+            metric_id = uuid4().hex
+            started = time.monotonic()
+            meta = {"started_at": datetime.now(UTC).isoformat(timespec="milliseconds")}
+            self._emit_metric(workflow, node, {}, meta, metric_id=metric_id, latency_ms=0, status="running")
             try:
                 result = self._invoke_tool(workflow, node, name, data, capabilities, state, demo=demo)
                 if config.get("write_result_validation") == "receipt_v1":
                     _validate_write_approval(workflow, node_id, config, state)
                     _require_write_receipt(result, write_approval)
             except Exception as exc:
-                raise RuntimeError(self._safe(str(exc) or type(exc).__name__)) from None
+                message = sanitize_error_text(self._safe(str(exc) or type(exc).__name__))
+                self._emit_metric(
+                    workflow, node, {}, meta, metric_id=metric_id,
+                    latency_ms=round((time.monotonic() - started) * 1_000), status="failed", error_message=message,
+                )
+                raise RuntimeError(message) from None
+            latency_ms = round((time.monotonic() - started) * 1_000)
+            meta["finished_at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
+            self._emit_metric(
+                workflow, node, {}, meta, metric_id=metric_id, latency_ms=latency_ms, status="completed",
+            )
             return result, {
-                "tool_name": name, "capability_preset": preset,
+                "tool_name": name, "capability_preset": preset, "metric_id": metric_id,
+                "latency_ms": latency_ms, **meta,
             }
 
         started = time.monotonic()
@@ -1378,23 +1963,27 @@ class WorkflowV3Executor:
         })
         state["active_bindings"][node_id] = binding
         workdir = _node_workdir(workflow, config, state)
+        approval_only = config.get("paper_approval_only", False)
         context = deepcopy({
-            "user_input": state["user_input"], "payload": payload, "upstream": upstream,
-            "human_feedback": state["decisions"], "capabilities": capabilities, "workdir": workdir,
-            "history": state["history"] if config.get("include_history", True) else [],
+            "user_input": None if approval_only else state["user_input"],
+            "payload": None if approval_only else payload, "upstream": {} if approval_only else upstream,
+            "human_feedback": {} if approval_only else state["decisions"],
+            "capabilities": capabilities, "workdir": workdir,
+            "history": state["history"] if not approval_only and config.get("include_history", True) else [],
         })
         if write_approval:
             context["write_approval"] = deepcopy(write_approval)
         continuation_feedback = state.get("continuation_feedback")
-        if continuation_feedback is not None and state.get("continuation_feedback_node", node_id) == node_id:
+        if not approval_only and continuation_feedback is not None and state.get("continuation_feedback_node", node_id) == node_id:
             context["continuation_feedback"] = deepcopy(continuation_feedback)
-        if reference_key:
+        if reference_key and not approval_only:
             context[reference_key] = deepcopy(state[reference_key])
             context["reference_scope"] = REFERENCE_SCOPE
         card = resolved["card"]
         metric_id = uuid4().hex
         meta = {"usage": normalize_usage(None), "prompt_chars": 0, "output_chars": 0, "started_at": started_at}
         event_lock = Lock()
+        event_context = copy_context()
         finished = False
 
         def emit_running(usage_update=None, *, recovery=None):
@@ -1409,7 +1998,8 @@ class WorkflowV3Executor:
                         "node_id": node_id, "type": "model_recovery", "event": "recovery",
                         "metric_id": metric_id, "recovery": recovery,
                     })
-                self._emit_metric(
+                event_context.run(
+                    self._emit_metric,
                     workflow, node, binding, meta, metric_id=metric_id, recovery=recovery,
                     latency_ms=round((time.monotonic() - started) * 1_000), status="running",
                 )
@@ -1438,7 +2028,7 @@ class WorkflowV3Executor:
             runner = self.model_runner or (_demo_model if demo else None)
             if runner:
                 max_chars = workflow.get("schedule", {}).get("max_context_chars", DEFAULT_SCHEDULE["max_context_chars"])
-                retry_note = state.get("retry_notes", {}).get(node_id)
+                retry_note = None if approval_only else state.get("retry_notes", {}).get(node_id)
                 fits = lambda prompt: len(prompt) <= max_chars
                 self._render_model_prompt(workflow, node, context, retry_note, max_chars, card["provider"], fits, meta)
                 if retry_note:
@@ -1465,6 +2055,13 @@ class WorkflowV3Executor:
             if config.get("write_result_validation") == "receipt_v1":
                 _validate_write_approval(workflow, node_id, config, state)
                 _require_write_receipt(result, write_approval)
+                if approval_only:
+                    verified = _paper_transaction("verify", [
+                        "--approval-dir", str(Path(write_approval["path"]).parent),
+                        "--op-id", write_approval["op_id"], "--record-sha256", write_approval["record_sha256"],
+                    ])
+                    result = {key: value for key, value in verified.items() if key != "ok"}
+                    result.update(status="written", verification=verified)
             safe_result = self._safe(result, card)
         except Exception as exc:
             failed_usage = getattr(exc, "usage", None)
@@ -1476,6 +2073,7 @@ class WorkflowV3Executor:
             if isinstance(final_usage, Mapping) and final_usage:
                 meta["usage"] = normalize_usage(final_usage)
             latency_ms = round((time.monotonic() - started) * 1_000)
+            meta["finished_at"] = datetime.now(UTC).isoformat(timespec="milliseconds")
         failed = error_text is not None
         self._emit_metric(
             workflow, node, binding, meta, metric_id=metric_id, latency_ms=latency_ms,
@@ -1487,6 +2085,7 @@ class WorkflowV3Executor:
             "capability_preset": preset,
             "metric_id": metric_id,
             "started_at": started_at,
+            "finished_at": meta["finished_at"],
             "usage": meta["usage"],
             "latency_ms": latency_ms,
             "prompt_chars": meta["prompt_chars"],
@@ -1499,6 +2098,10 @@ class WorkflowV3Executor:
             raise _ModelInvocationError(error_text, details) from None
         if meta.get("invalid_structured_output"):
             state.setdefault("invalid_structured_outputs", []).append(node_id)
+        if config.get("paper_intake"):
+            safe_result = _paper_intake_draft(
+                safe_result, state["user_input"], workdir, continuation_feedback=context.get("continuation_feedback"),
+            )
         return safe_result, details
 
     def _emit_metric(
@@ -1511,6 +2114,7 @@ class WorkflowV3Executor:
         event = self._safe({
             "id": metric_id,
             "created_at": meta["started_at"],
+            "finished_at": meta.get("finished_at"),
             "flow_name": workflow.get("name") or "",
             "node_id": node["id"],
             "node_label": node.get("label") or node["id"],
@@ -1697,7 +2301,7 @@ class WorkflowV3Executor:
         if fits(prompt):
             return add_reference(data, prompt)
 
-        # AGY also limits the fully escaped Windows command. Search for a smaller JSON budget.
+        # Legacy argv-only AGY preparation can need a smaller escaped JSON budget.
         best_data = required
         low, high = minimum_input_chars, available - 1
         while low <= high:
@@ -1769,15 +2373,17 @@ class WorkflowV3Executor:
         ):
             conv_key = f"{resolved.get('card_id') or ''}:{card.get('model_id') or ''}:{context.get('workdir') or ''}"
             resume_conv_id = (state.get("agy_conversations") or {}).get(conv_key)
+        strict = workflow.get("schedule", {}).get("fail_on_compaction", False)
+
         def fits(prompt):
             return len(prompt) <= max_chars and (
                 provider != "agy_cli" or agy_prompt_fits(
                     card, prompt, effort=resolved["effort"], timeout_s=timeout_s,
-                    resume_conversation_id=resume_conv_id, max_chars=max_chars,
+                    resume_conversation_id=resume_conv_id, max_chars=max_chars, argv_only=not strict,
                 )
             )
 
-        retry_note = state.get("retry_notes", {}).get(node["id"])
+        retry_note = None if config.get("paper_approval_only") else state.get("retry_notes", {}).get(node["id"])
         prompt = self._render_model_prompt(workflow, node, context, retry_note, max_chars, provider, fits, meta)
         invoke = self.adapter_registry.invoke
         try:

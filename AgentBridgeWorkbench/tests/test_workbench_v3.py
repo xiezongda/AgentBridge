@@ -6,12 +6,14 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stdout, redirect_stderr
 from copy import deepcopy
+from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
+from queue import Queue
 import re
 import sqlite3
 import subprocess
@@ -23,7 +25,10 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from mcp_server import GlobalMCPServer
 from run_flow import run_cli
+from scripts import paper_revision_tx
+from scripts.register_paper_flow import TEMPLATE_PATH
 from workbench.adapters import AdapterRegistry
 from workbench.models import DEFAULT_TEMPLATES, normalize_workflow
 from workbench.registry_sync import SharedRegistryBridge
@@ -480,6 +485,81 @@ class WorkbenchV3Tests(unittest.TestCase):
         self.assertEqual(approved["output"], {"receipt": "applied"})
         self.assertEqual(calls, ["write_fixture"])
 
+    def test_http_resume_rejects_top_level_drafts_before_paper_write(self):
+        template = json.loads(TEMPLATE_PATH.read_text(encoding="utf-8"))
+        source = self.directory / "source.md"
+        part = self.directory / "parts" / "intro.md"
+        part.parent.mkdir()
+        baseline, displayed, new_draft = "Original section.\n", "Displayed section.\n", "New author draft.\n"
+        source.write_bytes(baseline.encode())
+        part.write_bytes(baseline.encode())
+        proposal = {
+            "status": "ready", "operation_type": "direct_apply", "section_id": "intro", "sequence": 1,
+            "mode": "section_merge", "final_text": displayed, "evidence": {},
+            "source": {"path": source.name, "sha256": sha256(source.read_bytes()).hexdigest()},
+            "baselines": {"paper_manifest.md": None, "revisions/changelog.md": None,
+                          "parts/intro.md": {"sha256": sha256(part.read_bytes()).hexdigest(), "text": baseline}},
+        }
+        calls = []
+
+        def respond(node, _resolved, _prompt, context):
+            node_id = node["id"]
+            calls.append(node_id)
+            if node_id == "sol_intake":
+                value = {"mode": "direct_apply", "section_id": "intro"}
+            elif node_id == "sol_prepare_direct":
+                value = proposal
+            else:
+                self.assertEqual(node_id, "sol_apply_write")
+                approval = context["write_approval"]
+                args = (Path(approval["path"]).parent, approval["op_id"], approval["record_sha256"])
+                value = {**paper_revision_tx.apply(*args), "verification": paper_revision_tx.verify(*args)}
+            return json.dumps(value)
+
+        def start(base):
+            status, pending = http_json(base, "/api/sessions", "POST", {
+                "flow_ref": template, "workdir": str(self.directory), "user_input": {
+                    "mode": "direct_apply", "section_id": "intro", "author_draft_verbatim": displayed,
+                },
+            })
+            self.assertEqual((status, pending["status"]), (201, "awaiting_human"))
+            self.assertEqual(pending["preview"]["final_text"], displayed)
+            return "/api/sessions/" + pending["session_id"], pending["checkpoint_id"]
+
+        with listening(create_server(self.db_path, port=0, registry=self.registry, model_runner=respond)) as base:
+            endpoint, checkpoint = start(base)
+            for field, value in {"author_draft_verbatim": new_draft, "author_draft_path": "new.md",
+                                 "final_text": new_draft, "decisions": [], "user_input_typo": new_draft}.items():
+                with self.subTest(field=field):
+                    status, response = http_json(base, endpoint + "/resume", "POST", {
+                        "decision": "approve", "checkpoint_id": checkpoint, field: value,
+                    })
+                    self.assertEqual(status, 400)
+                    for term in (field, 'decision="revise"', "user_input"):
+                        self.assertIn(term, response["error"])
+            pending = http_json(base, endpoint)[1]
+            self.assertEqual((pending["checkpoint_id"], pending["preview"]["final_text"]), (checkpoint, displayed))
+            self.assertNotIn("sol_apply_write", calls)
+            self.assertFalse((self.directory / ".agentbridge-approvals").exists())
+            self.assertEqual(part.read_bytes(), baseline.encode())
+
+            status, revised = http_json(base, endpoint + "/resume", "POST", {
+                "decision": "revise", "checkpoint_id": checkpoint, "user_input": {
+                    "mode": "author_polish", "author_draft_verbatim": new_draft,
+                },
+            })
+            self.assertEqual((status, revised["status"]), (200, "revision_requested"))
+            self.assertNotIn("sol_apply_write", calls)
+            self.assertEqual(part.read_bytes(), baseline.encode())
+
+            endpoint, checkpoint = start(base)
+            status, approved = http_json(base, endpoint + "/resume", "POST", {
+                "decision": "approve", "checkpoint_id": checkpoint, "user_input": "", "model_overrides": {},
+            })
+            self.assertEqual((status, approved["status"]), (200, "completed"))
+            self.assertEqual(calls.count("sol_apply_write"), 1)
+            self.assertEqual(part.read_bytes(), displayed.encode())
+
     def test_http_real_adapter_echo_redacted_in_response_and_sqlite(self):
         requests = []
 
@@ -619,6 +699,67 @@ class WorkbenchV3Tests(unittest.TestCase):
         self.assertEqual(result(8)["status"], "rejected")
         self.assertEqual(result(9)["status"], "rejected")
         self.assertTrue(responses[10]["result"]["isError"])
+
+    def test_mcp_stdio_queries_complete_while_workflow_requests_are_pending(self):
+        with closing(self.store()) as store:
+            runtime = SessionRuntime(store, self.registry)
+            thread_id = store.create_thread("Concurrent reads")["thread_id"]
+            pending = runtime.start_session("zotero_v3_gated", "Pending for status query")
+            server = GlobalMCPServer(runtime, self.registry)
+            incoming, outgoing = Queue(), Queue()
+            entered, release = threading.Event(), threading.Event()
+            invoke = server._invoke
+
+            class Output:
+                def write(self, line):
+                    outgoing.put(json.loads(line))
+
+                def flush(self):
+                    pass
+
+            def blocked(name, args):
+                if name in {"run_flow", "resume_flow"}:
+                    entered.set()
+                    if not release.wait(10):
+                        raise RuntimeError("The test did not release the workflow")
+                return invoke(name, args)
+
+            def send(request_id, name, **arguments):
+                incoming.put(json.dumps({"id": request_id, "jsonrpc": "2.0", "method": "tools/call",
+                                         "params": {"name": name, "arguments": arguments}}))
+
+            with patch.object(server, "_invoke", side_effect=blocked):
+                worker = threading.Thread(target=server.serve_stdio, args=(iter(incoming.get, None), Output()), daemon=True)
+                worker.start()
+                try:
+                    cases = (
+                        ("run_flow", {"flow_id": "zotero_v3_gated", "input": "New turn"}, "awaiting_human"),
+                        ("resume_flow", {"session_id": pending["session_id"], "checkpoint_id": pending["checkpoint_id"],
+                                         "decision": "reject"}, "rejected"),
+                    )
+                    for index, (name, arguments, result_status) in enumerate(cases):
+                        entered.clear()
+                        release.clear()
+                        request_id = index * 4
+                        send(request_id, name, **arguments)
+                        self.assertTrue(entered.wait(2))
+                        send(request_id + 1, "get_thread", thread_id=thread_id)
+                        send(request_id + 2, "get_session", session_id=pending["session_id"])
+                        send(request_id + 3, "open_workbench")
+                        for query_id in range(request_id + 1, request_id + 4):
+                            query = outgoing.get(timeout=2)
+                            self.assertEqual(query["id"], query_id)
+                            self.assertFalse(query["result"]["isError"])
+                        self.assertTrue(outgoing.empty())
+                        release.set()
+                        completed = outgoing.get(timeout=3)
+                        self.assertEqual(completed["id"], request_id)
+                        self.assertEqual(completed["result"]["structuredContent"]["status"], result_status)
+                finally:
+                    release.set()
+                    incoming.put(None)
+                    worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
 
     def test_frontend_api_persists_binding_and_offline_dist_is_reproducible(self):
         frontend = ROOT / "frontend"
