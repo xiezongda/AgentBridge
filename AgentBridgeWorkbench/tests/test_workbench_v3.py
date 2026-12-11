@@ -186,7 +186,9 @@ class WorkbenchV3Tests(unittest.TestCase):
             self.assertEqual(status, 200)
             compiled_id = compiled["template_id"]
             expected_v3 = {"zotero_v3_gated", "zotero_obsidian_live", "research_project_flow",
-                           "engineering_build_flow", compiled_id}
+                           "research_project_dual_audit_flow",
+                           "engineering_build_flow", "engineering_build_astra_first_flow",
+                           "paper_style_profile_flow", compiled_id}
             status, legacy = http_json(base, "/api/templates")
             self.assertEqual(status, 200)
             self.assertEqual(legacy["templates"], store.list_templates())
@@ -512,7 +514,7 @@ class WorkbenchV3Tests(unittest.TestCase):
             else:
                 self.assertEqual(node_id, "sol_apply_write")
                 approval = context["write_approval"]
-                args = (Path(approval["path"]).parent, approval["op_id"], approval["record_sha256"])
+                args = (Path(approval["path"]).parent, approval["op_id"])
                 value = {**paper_revision_tx.apply(*args), "verification": paper_revision_tx.verify(*args)}
             return json.dumps(value)
 

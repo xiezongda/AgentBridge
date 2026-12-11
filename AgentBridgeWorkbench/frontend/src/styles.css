@@ -476,6 +476,59 @@ pre { font-family: var(--ab-mono); }
 .v3-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ab-space-2); }
 .v3-inline, .v3-override, .registry-binding { display: grid; min-width: 0; gap: var(--ab-space-2); align-items: end; }
 .v3-inline { grid-template-columns: minmax(0, 1fr) auto; }
+.run-flow-picker { display: grid; min-width: 0; gap: var(--ab-space-2); font-size: .86rem; }
+.run-flow-field {
+  display: flex;
+  min-width: 0;
+  border: 1px solid var(--ab-line);
+  border-radius: var(--ab-radius-sm);
+  background: var(--ab-field);
+}
+.run-flow-field:focus-within { outline: 2px solid var(--ab-accent); outline-offset: 2px; }
+.run-flow-field input:not([type='checkbox']) { border: 0; border-radius: inherit; outline: 0; background: transparent; }
+.run-flow-field input:not(:focus) { text-overflow: ellipsis; }
+.run-flow-trigger {
+  display: grid;
+  flex: 0 0 var(--ab-control-sm);
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-inline-start: 1px solid var(--ab-line);
+  border-start-end-radius: inherit;
+  border-end-end-radius: inherit;
+  outline-offset: -3px;
+  background: transparent;
+  color: var(--ab-muted);
+}
+.run-flow-trigger:not(:disabled):hover, .run-flow-trigger[aria-expanded='true'] {
+  background: var(--ab-accent-dim);
+  color: var(--ab-text);
+}
+.run-flow-trigger[aria-expanded='true'] svg { transform: rotate(180deg); }
+.run-flow-list {
+  position: fixed;
+  inset: auto;
+  max-height: min(18rem, var(--run-flow-list-space, 100dvh));
+  margin: 0;
+  padding: var(--ab-space-1);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--ab-accent-line);
+  border-radius: var(--ab-radius-sm);
+  background: var(--ab-panel);
+  color: var(--ab-text);
+  box-shadow: var(--ab-shadow-lg);
+}
+.run-flow-list:focus { outline: none; }
+.run-flow-list [role='option'] {
+  padding: var(--ab-space-2) var(--ab-space-3);
+  border-radius: var(--ab-radius-sm);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.run-flow-list [aria-selected='true'] { font-weight: 650; }
+.run-flow-list [data-active='true'], .run-flow-list [role='option']:hover { background: var(--ab-accent-dim); }
+.run-flow-feedback { overflow-wrap: anywhere; }
 .registry-bindings { display: grid; gap: var(--ab-space-2); }
 .registry-binding { grid-template-columns: minmax(105px, .7fr) minmax(0, 1.25fr) minmax(0, 1fr) auto; padding-bottom: var(--ab-space-2); border-bottom: 1px solid var(--ab-line); }
 .registry-role { display: grid; align-self: center; gap: var(--ab-space-1); min-width: 0; overflow-wrap: anywhere; }

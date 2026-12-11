@@ -10,6 +10,7 @@ import errno
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead, RemoteDisconnected
 import inspect
 import json
+import math
 import os
 from queue import Empty, Queue
 import re
@@ -26,11 +27,22 @@ from .models import _validate_base_url
 from .telemetry import normalize_usage
 
 
-_HTTP_READ_IDLE_S = 120
+def _env_timeout_seconds(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if math.isfinite(value) and value > 0 else default
+
+
+_HTTP_READ_IDLE_S = _env_timeout_seconds("AGENTBRIDGE_HTTP_READ_IDLE_S", 900)
 _PROBE_TIMEOUT_S = 3
-_CODEX_RECONNECT_GRACE_S = 45
-_CODEX_THINKING_IDLE_S = 300
-_CODEX_TOOL_IDLE_S = 600
+_CODEX_RECONNECT_GRACE_S = _env_timeout_seconds("AGENTBRIDGE_CODEX_RECONNECT_GRACE_S", 300)
+_CODEX_THINKING_IDLE_S = _env_timeout_seconds("AGENTBRIDGE_CODEX_THINKING_IDLE_S", 3600)
+_CODEX_TOOL_IDLE_S = _env_timeout_seconds("AGENTBRIDGE_CODEX_TOOL_IDLE_S", 3600)
 _PROCESS_CLEANUP_S = 1
 _TEMPORARY_HTTP_CODES = {429, 502, 503, 504}
 _AGY_ARGV_LIMIT = 15_000
@@ -86,7 +98,8 @@ _NETWORK_ERROR_RE = re.compile(
     r"eai_again|enotfound|temporary failure in name resolution|"
     r"connection (?:reset|closed|refused|aborted|lost|timed out)|"
     r"failed to connect|network (?:error|unreachable|request failed)|"
-    r"socket hang up|stream disconnected|transport error|error sending request)\b",
+    r"socket hang up|stream disconnected|transport error|error sending request|"
+    r"falling back from websockets|workspace routing discovery failed)\b",
     re.IGNORECASE,
 )
 _CODEX_RECONNECT_RE = re.compile(r"^reconnecting(?:\.{1,3}|\s)\s*\d+\s*/\s*\d+\b", re.IGNORECASE)
@@ -567,9 +580,16 @@ class _CodexTransientError(ValueError):
 class _CodexStalledError(subprocess.TimeoutExpired):
     """A live Codex process stopped making progress."""
 
-    def __init__(self, executable, timeout, reason):
+    def __init__(self, executable, timeout, reason, idle_s=None):
         super().__init__([executable], timeout)
         self.reason = reason
+        self.idle_s = idle_s
+
+    def __str__(self):
+        if self.reason == "deadline":
+            return super().__str__()
+        detail = f"{self.reason} after {self.idle_s:g}s idle" if self.idle_s is not None else self.reason
+        return f"Command {self.cmd!r} stalled ({detail}; node timeout {self.timeout:g}s)"
 
 
 class _CodexUsage:
@@ -615,9 +635,10 @@ def parse_codex_stdout(stdout):
         if event_type in {"turn.failed", "error"}:
             report = event.get("error") or event
             detail = _error_text(report, "Codex reported an error")
-            if _codex_error_kind(report) not in ("reconnect", "network"):
+            error_kind = _codex_error_kind(report)
+            if error_kind == "terminal" or (event_type == "turn.failed" and error_kind not in ("reconnect", "network")):
                 raise ValueError(detail)
-            pending_error = _CodexTransientError(detail)
+            pending_error = _CodexTransientError(detail) if error_kind in ("reconnect", "network") else ValueError(detail)
             if event_type == "turn.failed":
                 raise pending_error
         if event_type == "thread.started":
@@ -630,9 +651,10 @@ def parse_codex_stdout(stdout):
                 raise ValueError(f"Invalid Codex item on line {line_number}")
             if item["type"] == "error":
                 detail = _error_text(item, "Codex reported an error")
-                if _codex_error_kind(item) not in ("reconnect", "network"):
+                error_kind = _codex_error_kind(item)
+                if error_kind == "terminal":
                     raise ValueError(detail)
-                pending_error = _CodexTransientError(detail)
+                pending_error = _CodexTransientError(detail) if error_kind in ("reconnect", "network") else ValueError(detail)
             if item["type"] == "agent_message":
                 if not isinstance(item.get("text"), str):
                     raise ValueError(f"Invalid Codex agent message on line {line_number}")
@@ -1536,7 +1558,14 @@ class AdapterRegistry:
                         break
                     if not remaining:
                         break
-                exc = _CodexStalledError(executable, invocation.timeout_s, reason)
+                stall_s = None
+                if reason == "reconnect_stalled":
+                    stall_s = _CODEX_RECONNECT_GRACE_S
+                elif reason in ("tool_stalled", "thinking_stalled"):
+                    stall_s = idle_limit
+                elif reason == "process_pipes_stalled":
+                    stall_s = _PROCESS_CLEANUP_S
+                exc = _CodexStalledError(executable, invocation.timeout_s, reason, idle_s=stall_s)
                 exc.usage = cumulative_usage.total()
                 exc.safe_restart = tree_killed and not open_streams and not terminal_error and _codex_replay_is_safe(
                     "".join(streams["stdout"]),

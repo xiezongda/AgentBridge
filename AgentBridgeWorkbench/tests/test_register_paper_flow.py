@@ -144,6 +144,45 @@ class RegisterPaperFlowTests(unittest.TestCase):
                 register_paper_flow.register(self.database)
         self.assertFalse(self.database.exists())
 
+    def test_legacy_engine_ignoring_cross_section_context_preserves_old_template(self):
+        current_validator = register_paper_flow.validate_workflow_v3
+
+        def legacy_validator(workflow):
+            legacy = {key: value for key, value in workflow.items() if key != "prior_sections_context"}
+            return current_validator(legacy)
+
+        with closing(WorkbenchStore(self.database)) as store:
+            workflow = register_paper_flow.load_template()["workflow"]
+            workflow.pop("prior_sections_context")
+            stored = store.create_template({
+                "id": self.flow_id,
+                "name": "Locally edited paper workflow",
+                "workflow": workflow,
+            }, group_ids=["custom"])
+
+        with (
+            patch.object(register_paper_flow, "validate_workflow_v3", side_effect=legacy_validator),
+            patch.object(register_paper_flow, "WorkbenchStore", side_effect=AssertionError("preflight must run first")),
+        ):
+            with self.assertRaisesRegex(ValueError, "does not validate prior_sections_context"):
+                register_paper_flow.register(self.database, update=True)
+
+        with closing(WorkbenchStore(self.database)) as store:
+            self.assertEqual(store.get_template(self.flow_id), stored)
+            self.assertEqual(store.flow_group_map()[self.flow_id], ["custom"])
+
+    def test_legacy_engine_ignoring_journal_style_context_leaves_database_absent(self):
+        current_validator = register_paper_flow.validate_workflow_v3
+
+        def legacy_validator(workflow):
+            legacy = {key: value for key, value in workflow.items() if key != "journal_style_context"}
+            return current_validator(legacy)
+
+        with patch.object(register_paper_flow, "validate_workflow_v3", side_effect=legacy_validator):
+            with self.assertRaisesRegex(ValueError, "does not validate journal_style_context"):
+                register_paper_flow.register(self.database, update=True)
+        self.assertFalse(self.database.exists())
+
     def test_missing_engine_api_preflight_leaves_database_absent(self):
         def old_resume(self, workflow, checkpoint):
             raise AssertionError("the obsolete API must not be invoked")

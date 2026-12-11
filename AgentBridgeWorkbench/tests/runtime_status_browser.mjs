@@ -8,6 +8,8 @@ import { dirname, extname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 // Run after `npm run build`. BROWSER_BIN can point to any Chromium executable.
+// Pass --workflow-picker to exercise the workflow picker with a larger fixture catalog.
+const pickerOnly = process.argv.includes('--workflow-picker')
 const browser = process.env.BROWSER_BIN || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'
 const dist = new URL('../frontend/dist/', import.meta.url)
 const mcpApp = new URL('../mcp_app/workbench_app.html', import.meta.url)
@@ -24,6 +26,12 @@ flow.workflow = {
   })),
 }
 flow.model_nodes = flow.workflow.nodes
+const pickerFixtures = Array.from({ length: 14 }, (_, index) => {
+  const name = index === 13 ? `名称很长的流程${'用于验证窄屏布局'.repeat(16)}` : `候选流程 ${index + 1}`
+  return { id: `picker-${index + 1}`, name, format_version: 3, group_ids: [], workflow: { ...flow.workflow, name } }
+})
+const pickerWrites = []
+let pickerReads = 0
 const registry = {
   cards: [{ id: 'card-active', name: 'Fixture card', default_effort: 'high', timeout_s: 1500 }],
   active_profile: 'fixture', profiles: { fixture: { executor: { card_id: 'card-active', effort: 'medium' } } },
@@ -126,8 +134,9 @@ const server = createServer(async (request, response) => {
   let payload
   switch (url.pathname) {
     case '/api/health': payload = {}; break
-    case '/api/models': case '/api/templates': case '/api/v3/groups': case '/api/v3/project-flows':
+    case '/api/models': case '/api/templates': case '/api/v3/groups':
     case '/api/v3/threads': payload = []; break
+    case '/api/v3/project-flows': payload = pickerOnly ? [{ flow_id: flow.id, project_id: 'picker-project' }] : []; break
     case '/api/tools': payload = { tools: [] }; break
     case '/api/registry': payload = { ...registry, workbench_cards: registry.cards }; break
     case '/api/conversations': payload = [room]; break
@@ -136,13 +145,28 @@ const server = createServer(async (request, response) => {
       await delay(3000)
       payload = { ...terminalTurn, id: 'new-turn' }
       break
-    case '/api/v3/flows': payload = [flow]; break
+    case '/api/v3/flows':
+      pickerReads += 1
+      payload = pickerOnly ? [flow, ...pickerFixtures] : [flow]
+      break
     case '/api/v3/validate': payload = { valid: true }; break
     case `/api/templates/${flow.id}`:
-      if (request.method === 'PUT') {
+      if (request.method === 'PUT' || request.method === 'PATCH') {
         const chunks = []
         for await (const chunk of request) chunks.push(chunk)
-        flow.workflow = JSON.parse(Buffer.concat(chunks)).workflow
+        const data = JSON.parse(Buffer.concat(chunks))
+        if (request.method === 'PATCH') {
+          pickerWrites.push(data)
+          if (data.name === '拒绝保存') {
+            response.writeHead(500, { 'Content-Type': 'application/json' }).end(JSON.stringify({ error: '测试用的保存失败' }))
+            return
+          }
+          await delay(150)
+          flow.name = data.name
+          flow.workflow = { ...flow.workflow, name: data.name }
+        } else {
+          flow.workflow = data.workflow
+        }
       }
       payload = flow
       break
@@ -212,34 +236,183 @@ chrome.on('error', (error) => { browserError += error.message })
 chrome.stderr.on('data', (data) => { browserError += data.toString() })
 let socket
 
-try {
-  const port = await waitFor(async () => (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0], 'Chromium DevTools port', 20000)
-  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
-  const page = targets.find((target) => target.type === 'page' && target.url.startsWith(base))
-  assert.ok(page, 'Expected local fixture page')
-  socket = new WebSocket(page.webSocketDebuggerUrl)
-  await new Promise((resolveSocket, rejectSocket) => {
-    socket.addEventListener('open', resolveSocket, { once: true })
-    socket.addEventListener('error', rejectSocket, { once: true })
-  })
-  let messageId = 0
-  async function evaluate(expression) {
-    const id = ++messageId
-    return new Promise((resolveValue, rejectValue) => {
-      const receive = ({ data }) => {
-        const message = JSON.parse(data)
-        if (message.id !== id) return
-        socket.removeEventListener('message', receive)
-        if (message.error || message.result.exceptionDetails) rejectValue(new Error(JSON.stringify(message)))
-        else resolveValue(message.result.result.value)
-      }
-      socket.addEventListener('message', receive)
-      socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }))
-    })
+async function checkWorkflowPicker({ dom, text, click, command }) {
+  const name = '#run-flow input[aria-label="流程名称"]'
+  const toggle = '#run-flow button[aria-label="选择流程"]'
+  const list = '#run-flow [role="listbox"]'
+  const cloneDialog = '[role="dialog"][aria-label="复制新建流程"]'
+  const project = '#run-flow select'
+  const value = () => dom((selector) => document.querySelector(selector)?.value, name)
+  const projectValue = () => dom((selector) => document.querySelector(selector)?.value, project)
+  const editable = () => dom((selector) => document.querySelector(selector)?.readOnly === false, name)
+  const expanded = () => dom((selector) => document.querySelector(selector)?.getAttribute('aria-expanded') === 'true', toggle)
+  const typeName = (next) => dom((selector, inputValue) => {
+    const input = document.querySelector(selector)
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, inputValue)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }, name, next)
+  async function pointerClick(selector) {
+    const point = await dom((locator) => {
+      const element = document.querySelector(locator)
+      element.scrollIntoView({ block: 'nearest' })
+      const rect = element.getBoundingClientRect()
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    }, selector)
+    await command('Input.dispatchMouseEvent', { ...point, type: 'mousePressed', button: 'left', clickCount: 1 })
+    await command('Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', button: 'left', clickCount: 1 })
   }
-  const dom = (fn, ...args) => evaluate(`(${fn})(${args.map((arg) => JSON.stringify(arg)).join(',')})`)
-  const text = (selector) => dom((sel) => document.querySelector(sel)?.textContent.trim(), selector)
-  const click = (selector) => dom((sel) => document.querySelector(sel)?.click(), selector)
+  async function key(key) {
+    const keyCode = { Enter: 13, Escape: 27, ArrowDown: 40 }[key]
+    await command('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code: key, windowsVirtualKeyCode: keyCode })
+    await command('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: keyCode })
+  }
+
+  await waitFor(() => text('button[title="流程库"]'), 'workflow library navigation')
+  await click('button[title="流程库"]')
+  const originalName = flow.name
+  await waitFor(async () => await value() === originalName, 'initial workflow name')
+  assert.match(await text('#run-flow'), /单轮总超时\s*3600 秒/)
+  await pointerClick(name)
+  assert.equal(await expanded(), false)
+  await typeName('放弃修改')
+  await key('Escape')
+  assert.equal(await value(), originalName)
+  await pointerClick(name)
+  await typeName('   ')
+  await key('Enter')
+  assert.equal(await value(), originalName)
+  await pointerClick(name)
+  await key('Enter')
+  assert.deepEqual(pickerWrites, [])
+
+  await pointerClick(name)
+  await typeName('  键盘保存名称  ')
+  const initialReads = pickerReads
+  await key('Enter')
+  await waitFor(async () => pickerReads > initialReads && await value() === '键盘保存名称' && await editable(), 'rename and catalog reload')
+  assert.deepEqual(pickerWrites, [{ name: '键盘保存名称' }])
+  await pointerClick(name)
+  await typeName('失焦保存名称')
+  await pointerClick('#run-flow .v3-actions button[aria-haspopup="dialog"]')
+  await waitFor(() => text(cloneDialog), 'clone dialog after rename on blur')
+  await waitFor(async () => pickerWrites.length === 2 && await value() === '失焦保存名称' && await editable(), 'rename on blur')
+  assert.deepEqual(pickerWrites[1], { name: '失焦保存名称' })
+  assert.deepEqual(await dom((selector) => {
+    const dialog = document.querySelector(selector)
+    return [dialog.querySelector('select').value, dialog.querySelector('input').value]
+  }, cloneDialog), [flow.id, '失焦保存名称（副本）'])
+  await key('Escape')
+  await waitFor(async () => !await text(cloneDialog), 'clone dialog closes')
+
+  await pointerClick(name)
+  await typeName('拒绝保存')
+  await key('Enter')
+  await waitFor(async () => (await text('#run-flow')).includes('测试用的保存失败'), 'rename error feedback')
+  assert.equal(await value(), '失焦保存名称')
+  assert.equal(pickerWrites.length, 3)
+
+  await pointerClick(toggle)
+  await waitFor(expanded, 'expanded workflow list')
+  assert.equal(await text(`${list} [aria-selected="true"]`), '失焦保存名称')
+  await key('Escape')
+  await waitFor(async () => !await expanded(), 'Escape closes the workflow list')
+  await pointerClick(toggle)
+  await waitFor(expanded, 'workflow list reopens')
+  await pointerClick(toggle)
+  await waitFor(async () => !await expanded(), 'toggle click closes the workflow list')
+  await pointerClick(toggle)
+  await waitFor(expanded, 'workflow list opens for outside click')
+  await pointerClick('.flow-library-page .page-title h1')
+  await waitFor(async () => !await expanded(), 'outside click closes the workflow list')
+  assert.equal(await value(), '失焦保存名称')
+
+  await dom((selector) => {
+    const select = document.querySelector(selector)
+    select.value = 'picker-project'
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  }, project)
+  assert.equal(await projectValue(), 'picker-project')
+  await pointerClick(toggle)
+  await waitFor(expanded, 'workflow list opens on the current workflow')
+  await key('Enter')
+  await waitFor(async () => !await expanded(), 'current workflow confirmation closes the list')
+  assert.equal(await value(), '失焦保存名称')
+  assert.equal(await projectValue(), 'picker-project')
+
+  await pointerClick(toggle)
+  await waitFor(expanded, 'workflow list opens for keyboard navigation')
+  assert.equal(await dom(() => document.activeElement?.getAttribute('role')), 'listbox')
+  const nextWorkflow = await dom((selector) => {
+    const options = [...document.querySelectorAll(`${selector} [role="option"]`)]
+    const active = options.findIndex((option) => option.dataset.active === 'true')
+    return options[(active + 1) % options.length]?.textContent
+  }, list)
+  await key('ArrowDown')
+  assert.equal(await text(`${list} [data-active="true"]`), nextWorkflow)
+  await key('Enter')
+  await waitFor(async () => await value() === nextWorkflow, 'keyboard selection of another workflow')
+  await waitFor(async () => !await expanded(), 'workflow selection closes the list')
+  assert.equal(await projectValue(), '')
+  assert.equal(pickerWrites.length, 3)
+
+  await command('Emulation.setDeviceMetricsOverride', { width: 640, height: 720, deviceScaleFactor: 1, mobile: false })
+  const backgrounds = []
+  for (const theme of ['light', 'dark']) {
+    await dom((next) => {
+      const select = document.querySelector('.theme-toggle select')
+      select.value = next
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    }, theme)
+    assert.equal(await dom(() => document.documentElement.dataset.theme), theme)
+    await pointerClick(toggle)
+    await waitFor(expanded, `${theme} narrow workflow list`)
+    const layout = await dom((selector) => {
+      const menu = document.querySelector(selector)
+      menu.scrollTop = 0
+      const rect = menu.getBoundingClientRect()
+      const options = [...menu.querySelectorAll('[role="option"]')]
+      const firstOption = options[0].getBoundingClientRect()
+      const lastOption = options.at(-1).getBoundingClientRect()
+      return {
+        fullyVisible: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight + 1,
+        scrollable: lastOption.bottom > rect.bottom && firstOption.top >= rect.top,
+        horizontalOverflow: menu.scrollWidth > menu.clientWidth,
+        background: getComputedStyle(menu).backgroundColor,
+      }
+    }, list)
+    assert.ok(layout.fullyVisible, `${theme} menu fits in the viewport`)
+    assert.ok(layout.scrollable, `${theme} menu limits the height of long catalogs`)
+    assert.equal(layout.horizontalOverflow, false, `${theme} menu accommodates long names`)
+    backgrounds.push(layout.background)
+    await pointerClick(`${list} [role="option"]:last-child`)
+    await waitFor(async () => await value() === pickerFixtures.at(-1).name, `${theme} scrolled option selection`)
+    await waitFor(async () => !await expanded(), `${theme} workflow selection closes the list`)
+  }
+  assert.notEqual(...backgrounds)
+
+  await pointerClick(toggle)
+  await waitFor(expanded, 'workflow list before opening saved workflow')
+  const savedOption = await dom((selector, expectedName) => {
+    const options = [...document.querySelectorAll(`${selector} [role="option"]`)]
+    return `#${CSS.escape(options.find((option) => option.textContent === expectedName).id)}`
+  }, list, flow.name)
+  await pointerClick(savedOption)
+  await waitFor(async () => await value() === flow.name, 'saved workflow selection')
+  await pointerClick(name)
+  await typeName('编辑器读取新名称')
+  await pointerClick('#run-flow .v3-actions button:first-child')
+  const editorName = '.v3-flow-settings input[type="text"], .v3-flow-settings input:not([type])'
+  await waitFor(async () => await dom((selector) => document.querySelector(selector)?.value, editorName) === '编辑器读取新名称', 'editor loads freshly renamed workflow')
+  assert.deepEqual(pickerWrites.at(-1), { name: '编辑器读取新名称' })
+  await click('button[title="运行流程"]')
+  await waitFor(async () => await value() === '当前草稿 · 编辑器读取新名称', 'draft selected on return to the Run Workflow form')
+  assert.equal(await editable(), false)
+  assert.match(await text('#run-flow'), /单轮总超时\s*3600 秒/)
+  assert.equal(await dom(() => document.querySelector('#run-flow .v3-actions button[aria-haspopup="dialog"]').disabled), true)
+  console.log('Workflow picker rename, selection, and narrow light and dark theme checks passed.')
+}
+
+async function checkRuntimeStatus({ dom, text, click, evaluate }) {
   await waitFor(() => text('.turn-trace'), 'chat trace')
   const trace = await text('.turn-trace')
   for (const label of ['部分完成', '已跳过', '未知状态 · future_state', '已重试', '2.5 s']) assert.ok(trace.includes(label), label)
@@ -392,6 +565,42 @@ try {
   assert.equal(gateDecisions[1].checkpoint_id, coreCheckpoint)
   assert.equal(gateDecisions[1].full_preview_sha256, gateProof)
   console.log('Production React and MCP App status, timing and model setting checks passed.')
+}
+
+try {
+  const port = await waitFor(async () => (await readFile(join(profile, 'DevToolsActivePort'), 'utf8').catch(() => '')).split('\n')[0], 'Chromium DevTools port', 20000)
+  const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()
+  const page = targets.find((target) => target.type === 'page' && target.url.startsWith(base))
+  assert.ok(page, 'Expected local fixture page')
+  socket = new WebSocket(page.webSocketDebuggerUrl)
+  await new Promise((resolveSocket, rejectSocket) => {
+    socket.addEventListener('open', resolveSocket, { once: true })
+    socket.addEventListener('error', rejectSocket, { once: true })
+  })
+  let messageId = 0
+  async function command(method, params) {
+    const id = ++messageId
+    return new Promise((resolveValue, rejectValue) => {
+      const receive = ({ data }) => {
+        const message = JSON.parse(data)
+        if (message.id !== id) return
+        socket.removeEventListener('message', receive)
+        if (message.error || message.result.exceptionDetails) rejectValue(new Error(JSON.stringify(message)))
+        else resolveValue(message.result)
+      }
+      socket.addEventListener('message', receive)
+      socket.send(JSON.stringify({ id, method, params }))
+    })
+  }
+  const evaluate = async (expression) => (await command('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true })).result.value
+  const dom = (fn, ...args) => evaluate(`(${fn})(${args.map((arg) => JSON.stringify(arg)).join(',')})`)
+  const text = (selector) => dom((sel) => document.querySelector(sel)?.textContent.trim(), selector)
+  const click = (selector) => dom((sel) => document.querySelector(sel)?.click(), selector)
+  if (pickerOnly) {
+    await checkWorkflowPicker({ dom, text, click, command })
+  } else {
+    await checkRuntimeStatus({ dom, text, click, evaluate })
+  }
 } catch (error) {
   if (browserError) console.error(browserError)
   throw error

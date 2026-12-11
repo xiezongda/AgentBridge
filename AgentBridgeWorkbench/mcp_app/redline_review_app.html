@@ -1,0 +1,2735 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>修订审阅</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: var(--color-background-primary, light-dark(#f8f8f5, #181a18));
+      --surface: var(--color-background-secondary, light-dark(#fff, #202320));
+      --ink: var(--color-text-primary, light-dark(#202620, #eef0ea));
+      --muted: var(--color-text-secondary, light-dark(#536055, #bac4b8));
+      --line: var(--color-border-primary, light-dark(#d1dbd0, #475047));
+      --accent: light-dark(#176149, #9ee2c3);
+      --action: light-dark(#176149, #a9e6cb);
+      --action-text: light-dark(#fff, #15251c);
+      --added: light-dark(#145338, #a9e6bd);
+      --deleted: light-dark(#922b2b, #ffb5b5);
+      --add-bg: light-dark(#eff8f0, #253b2d);
+      --delete-bg: light-dark(#fff2f0, #452b2c);
+      --edit-bg: light-dark(#eef4ff, #23324a);
+      --edit-ink: light-dark(#184e94, #a7cbff);
+      --active-ring: light-dark(#1b5fa5, #8ab9ff);
+      --active-bg: light-dark(#fff8db, #3f381b);
+      --focus: light-dark(#1b5fa5, #8ab9ff);
+      --font: var(--font-sans, 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif);
+      --mono: 'Cascadia Mono', Consolas, ui-monospace, monospace;
+      --split-left: 54%;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { max-width: 100%; overflow-x: hidden; }
+    body { margin: 0; padding: 10px 12px 16px; background: var(--paper); color: var(--ink); font: 14px/1.55 var(--font); }
+    main { width: 100%; max-width: none; margin: 0; display: grid; gap: 10px; min-width: 0; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: 19px; line-height: 1.2; }
+    h2 { font-size: 15px; line-height: 1.3; }
+    h3 { font-size: 13.5px; line-height: 1.3; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button, input, select, textarea, .panel, .card { border: 1px solid var(--line); border-radius: 7px; }
+    button { background: var(--surface); cursor: pointer; padding: 4px 9px; min-height: 30px; font-size: 13px; }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button.primary { background: var(--action); border-color: var(--action); color: var(--action-text); font-weight: 650; }
+    button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); font-weight: 650; background: var(--add-bg); }
+    button:disabled { cursor: default; opacity: .52; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    input, select, textarea { background: var(--paper); padding: 5px 8px; max-width: 100%; font-size: 13px; }
+    textarea { width: 100%; resize: vertical; }
+    textarea.source { min-height: 84px; font: 13px/1.5 var(--font); }
+    textarea.feedback { min-height: 110px; }
+    .panel, .card { padding: 10px 12px; background: var(--surface); min-width: 0; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+    .spread { justify-content: space-between; }
+    .stack, .cards { display: grid; gap: 8px; min-width: 0; }
+    .field { display: grid; gap: 3px; min-width: 0; }
+    .subtle, label > span, .metadata { color: var(--muted); font-size: 12px; }
+    summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
+    details[open] > summary { margin-bottom: 8px; }
+    .grow { flex: 1 1 150px; min-width: 0; }
+    #banner { overflow-wrap: anywhere; color: var(--accent); }
+    #banner[data-error="true"] { color: var(--deleted); }
+    #review-title { overflow-wrap: anywhere; }
+    #paper-list, #saved-picker { flex: 1 1 14rem; min-width: 0; }
+    #cards { scroll-margin-top: 8px; }
+
+    /* Card switcher strip */
+    .card-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px; }
+    .card-pills { display: flex; flex-wrap: wrap; gap: 5px; flex: 1 1 200px; min-width: 0; }
+    .card-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: 999px; font-size: 12.5px; min-height: 28px;
+      background: var(--paper); border: 1px solid var(--line);
+    }
+    .card-pill[aria-current="true"] {
+      background: var(--action); color: var(--action-text); border-color: var(--action); font-weight: 650;
+    }
+    .pill-badge {
+      font-size: 11px; padding: 0 5px; border-radius: 999px;
+      background: light-dark(rgba(0,0,0,.08), rgba(255,255,255,.14));
+    }
+
+    /* Responsive dual independent-scroll workspace */
+    .review-workspace { display: grid; gap: 8px; min-width: 0; }
+    .review-split {
+      display: grid; gap: 8px; min-width: 0; align-items: stretch;
+    }
+    .review-split[data-layout="split"] {
+      grid-template-columns: minmax(280px, var(--split-left, 54%)) 8px minmax(280px, 1fr);
+      gap: 0;
+    }
+    .review-split[data-layout="stacked"] {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .split-resizer {
+      display: none; cursor: col-resize; align-items: center; justify-content: center;
+      user-select: none; touch-action: none;
+    }
+    .review-split[data-layout="split"] > .split-resizer { display: flex; }
+    .split-resizer::before {
+      content: ''; width: 3px; height: 42px; border-radius: 3px; background: var(--line);
+      transition: background .15s;
+    }
+    .split-resizer:hover::before, .split-resizer.dragging::before { background: var(--accent); }
+
+    .pane {
+      display: flex; flex-direction: column; min-width: 0; min-height: 0;
+      background: var(--surface); border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
+    }
+    .pane-head {
+      padding: 8px 11px; border-bottom: 1px solid var(--line); background: var(--paper);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px;
+      flex: 0 0 auto;
+    }
+    .pane-body {
+      padding: 10px 12px; overflow-y: auto; overflow-x: hidden;
+      display: grid; gap: 10px; align-content: start; min-width: 0; flex: 1 1 auto;
+    }
+    .review-split[data-layout="split"] .pane {
+      height: clamp(360px, calc(100vh - 175px), 780px);
+    }
+    .review-split[data-layout="stacked"] .context-pane .pane-body {
+      max-height: 40vh;
+    }
+    .review-split[data-layout="stacked"] .context-pane[data-collapsed="true"] .pane-body {
+      display: none;
+    }
+    .review-split[data-layout="stacked"] .approval-pane .pane-body {
+      max-height: 52vh;
+    }
+
+    /* Comparison views (side-by-side and inline) */
+    .comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+    .comparison.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .version { border-radius: 6px; padding: 8px 10px; min-width: 0; overflow-x: auto; }
+    .version .label { display: block; font-size: 11px; font-weight: 700; margin-bottom: 4px; }
+    .before { background: var(--delete-bg); }
+    .after { background: var(--add-bg); }
+    .inline-box { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; padding: 9px 11px; min-width: 0; overflow-x: auto; }
+    .before .label, del { color: var(--deleted); }
+    .after .label, ins { color: var(--added); }
+    del, ins { text-decoration-thickness: 1.5px; text-decoration-skip-ink: none; }
+
+    /* Interactive segment highlights in overall comparison */
+    .seg-link {
+      cursor: pointer; border-radius: 3px; padding: 0 2px;
+      transition: background .12s, outline-color .12s;
+    }
+    .seg-link:hover { background: var(--active-bg); }
+    .seg-link.seg-active {
+      background: var(--active-bg); outline: 2px solid var(--active-ring); outline-offset: 1px;
+    }
+    .seg-link[data-verdict="reject"] ins { opacity: .42; }
+    .seg-link[data-verdict="reject"] del { text-decoration: none; font-weight: 500; }
+    .seg-link[data-verdict="edit"] { background: var(--edit-bg); }
+    .seg-num {
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 10px; line-height: 1; font-weight: 700; font-style: normal; text-decoration: none;
+      min-width: 15px; height: 15px; padding: 0 3px; margin-inline-end: 2px;
+      border-radius: 999px; vertical-align: super;
+      background: var(--line); color: var(--ink);
+    }
+    .seg-link.seg-active .seg-num { background: var(--active-ring); color: #fff; }
+    .seg-link[data-verdict="accept"] .seg-num { background: var(--added); color: var(--action-text); }
+    .seg-link[data-verdict="reject"] .seg-num { background: var(--deleted); color: #fff; }
+    .seg-link[data-verdict="edit"] .seg-num { background: var(--edit-ink); color: #fff; }
+
+    .draft-run { cursor: text; border-radius: 3px; }
+    .draft-run[data-seg-id]:hover, .draft-run[data-seg-id].seg-active { background: var(--active-bg); }
+    .manuscript-editor { margin-block: 6px; padding: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
+    .section-anchor { margin-inline: 4px; vertical-align: middle; }
+
+    .math-text, .raw { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .raw { margin: 0; color: var(--muted); font: 12px/1.5 var(--mono); }
+    math { font-size: 1.04em; }
+    .display-math { display: block; overflow-x: auto; max-width: 100%; padding: 4px 0; }
+    .display-math.is-tagged { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; column-gap: .65em; }
+    .display-math.is-tagged > math { grid-column: 2; }
+    .math-tag { justify-self: end; white-space: nowrap; }
+    .math-fallback, .code-source { font: .92em/1.5 var(--mono); }
+    .formula-ctx {
+      background: var(--paper); border: 1px dashed var(--line); border-radius: 5px;
+      padding: 6px 8px; overflow-x: auto; max-width: 100%;
+    }
+
+    /* Quick action buttons */
+    .quick-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .qbtn {
+      padding: 3px 8px; min-height: 27px; font-size: 12px; border-radius: 6px;
+      background: var(--paper); border: 1px solid var(--line);
+    }
+    .qbtn.accept[aria-pressed="true"] { background: var(--add-bg); color: var(--added); border-color: var(--added); }
+    .qbtn.reject[aria-pressed="true"] { background: var(--delete-bg); color: var(--deleted); border-color: var(--deleted); }
+    .qbtn.edit[aria-pressed="true"] { background: var(--edit-bg); color: var(--edit-ink); border-color: var(--edit-ink); }
+    .qbtn.pending[aria-pressed="true"] { background: var(--surface); color: var(--muted); border-color: var(--muted); }
+
+    /* Segment approval cards */
+    .segments { display: grid; gap: 8px; min-width: 0; }
+    .segment {
+      display: grid; gap: 6px; padding: 8px 10px;
+      border: 1px solid var(--line); border-inline-start: 3px solid var(--line);
+      border-radius: 7px; background: var(--paper); min-width: 0;
+      scroll-margin-top: 8px;
+    }
+    .segment[data-verdict="accept"] { border-inline-start-color: var(--added); }
+    .segment[data-verdict="reject"] { border-inline-start-color: var(--deleted); }
+    .segment[data-verdict="edit"] { border-inline-start-color: var(--edit-ink); }
+    .segment.seg-active { border-color: var(--active-ring); background: var(--surface); box-shadow: 0 0 0 1px var(--active-ring); }
+    .segment[data-inherited="true"] .segment-state { color: var(--muted); }
+    .segment-state { font-size: 11.5px; }
+    .seg-title-btn {
+      background: transparent; border: none; padding: 0; min-height: 0;
+      font-weight: 700; font-size: 13px; text-align: left; color: var(--ink);
+    }
+    .seg-title-btn:hover { color: var(--accent); text-decoration: underline; }
+
+    .preview-output { max-height: 280px; overflow: auto; background: var(--paper); padding: 8px; border-radius: 5px; }
+    .document-note { color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
+    .short-note { flex: 1 1 150px; min-width: 110px; }
+    .empty-version { font-size: 12px; font-style: italic; color: var(--muted); }
+    .section-note { border-top: 1px solid var(--line); padding-top: 8px; }
+    a { color: var(--accent); }
+    @media (max-width: 520px) {
+      body { padding: 8px; }
+      .panel, .card { padding: 8px; }
+      .comparison { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="row spread">
+      <h1>修订审阅</h1>
+      <span id="save-status" class="subtle" role="status">正在连接</span>
+    </header>
+    <p id="banner" role="status" hidden></p>
+
+    <details id="sources" class="panel" open>
+      <summary>打开审阅材料</summary>
+      <div class="stack">
+        <div class="stack">
+          <label class="field"><span>带修订标记的 Markdown、CriticMarkup 或对照 JSON</span><textarea id="source-text" class="source" spellcheck="false" placeholder="例如 {~~原句~&gt;建议句~~}"></textarea></label>
+          <div class="row">
+            <input id="source-title" class="grow" type="text" aria-label="审阅标题" placeholder="审阅标题（选填）" />
+            <button id="import-text" type="button" class="primary" data-host>导入文本</button>
+            <button id="choose-file" type="button" data-host>导入文件</button>
+            <input type="file" id="source-file" accept=".md,.markdown,.txt,.json,text/plain,text/markdown,application/json" hidden />
+          </div>
+        </div>
+        <div class="row section-note">
+          <select id="saved-picker" aria-label="已保存的审阅" disabled><option value="">暂无已保存的审阅</option></select>
+          <button id="restore" type="button" disabled>恢复审阅</button>
+        </div>
+        <div class="row section-note">
+          <button id="fetch-paper" type="button" data-host>读取论文闸门</button>
+          <select id="paper-list" aria-label="论文待审与历史闸门" hidden></select>
+          <button id="open-paper" type="button" hidden>打开闸门副本</button>
+        </div>
+      </div>
+    </details>
+
+    <section id="review" class="stack" aria-labelledby="review-title" hidden>
+      <section class="panel stack">
+        <div class="row spread">
+          <h2 id="review-title"></h2>
+          <span id="counts" class="subtle" aria-live="polite"></span>
+        </div>
+        <p id="origin" class="subtle" hidden></p>
+        <div class="row">
+          <button id="view-cards" type="button" aria-controls="cards" aria-pressed="true">修订对照</button>
+          <button id="view-results" type="button" aria-controls="outputs" aria-pressed="false">定稿与反馈</button>
+          <button id="save-now" type="button">立即保存</button>
+          <button id="reload-saved" type="button" hidden>重新读取已保存版本</button>
+          <button id="recover-draft" type="button" hidden>恢复本机未保存草稿</button>
+        </div>
+      </section>
+      <details class="panel">
+        <summary>全局意见与处理策略</summary>
+        <div class="stack">
+          <label class="field"><span>全局意见</span><textarea id="overall-note" rows="2"></textarea></label>
+          <div id="overall-choice"></div>
+          <label class="field"><span>反馈前缀</span><input type="text" id="feedback-prefix" /></label>
+        </div>
+      </details>
+      <div id="cards" class="cards"></div>
+      <section id="rework" class="panel stack" hidden>
+        <h2>论文局部返工</h2>
+        <p class="subtle">在修订项中勾选返工条款，填写本轮要求。</p>
+        <label class="field"><span>返工要求</span><textarea id="rework-instruction" rows="2"></textarea></label>
+      </section>
+      <section id="outputs" class="panel stack" aria-labelledby="output-title">
+        <h2 id="output-title">审阅结果</h2>
+        <details open>
+          <summary>定稿预览</summary>
+          <div id="final-preview" class="preview-output math-text" tabindex="0" aria-label="定稿预览"></div>
+          <details class="section-note">
+            <summary>Markdown / LaTeX 源码</summary>
+            <pre id="final-raw" class="preview-output raw"></pre>
+          </details>
+        </details>
+        <div class="row section-note">
+          <label for="feedback-mode">反馈范围</label>
+          <select id="feedback-mode">
+            <option value="incremental">增量反馈</option>
+            <option value="full">全部反馈</option>
+          </select>
+          <button id="reset-feedback" type="button">恢复自动生成</button>
+        </div>
+        <label class="field"><span id="feedback-label">反馈文本</span><textarea id="feedback-draft" class="feedback" spellcheck="false"></textarea></label>
+        <details id="feedback-reading">
+          <summary>反馈阅读预览</summary>
+          <div id="feedback-rendered" class="preview-output math-text" tabindex="0" aria-label="反馈阅读预览"></div>
+        </details>
+        <div class="row">
+          <button type="button" id="copy-feedback">复制反馈</button>
+          <button type="button" id="copy-final">复制定稿</button>
+          <button type="button" id="send-message" data-host>发送到对话</button>
+          <button type="button" id="send-context" data-host>加入对话上下文</button>
+        </div>
+        <div class="row section-note">
+          <button type="button" data-export="review">下载审阅结果 JSON</button>
+          <button type="button" data-export="decisions">下载逐项决定 JSON</button>
+          <button type="button" data-export="final_text" id="download-final">下载定稿 JSON</button>
+          <button type="button" data-export="local_rework" id="download-rework">下载局部返工 JSON</button>
+        </div>
+        <details id="export-fallback" class="section-note" hidden>
+          <summary>查看或复制导出的 JSON</summary>
+          <label class="field"><span>导出 JSON</span><textarea id="export-json" rows="5" readonly></textarea></label>
+          <button type="button" id="copy-export">复制导出 JSON</button>
+        </details>
+      </section>
+    </section>
+  </main>
+  <script>
+    (() => {
+      'use strict';
+      const PROTOCOL_VERSION = '2026-01-26';
+      const DEFAULT_PREFIX = '修改意见：没有意见的默认同意修改。';
+      const STATUSES = { pending: '待定', accept: '接受建议', reject: '保留原文', edit: '改成自写文本' };
+      const SHORT_STATUSES = { accept: '✓ 接受', reject: '✕ 保留', edit: '✎ 自写', pending: '待定' };
+      const EMPTY_DECISION = { status: 'pending', edited_text: '', note: '' };
+      const $ = (id) => document.getElementById(id);
+      const state = {
+        active: null,
+        connected: false,
+        caps: {},
+        paper: [],
+        busy: false,
+        view: 'cards',
+        selectedCardId: null,
+        activeSegId: null,
+        compareModeOverride: null,
+        pendingOnly: false,
+        contextCollapsed: false,
+        splitPct: 54,
+        cardUi: null,
+      };
+      const requests = new Map();
+      let rpcId = 0;
+      let lastHeight = 0;
+
+      function node(tag, className, value) {
+        const element = document.createElement(tag);
+        if (className) element.className = className;
+        if (value !== undefined) element.textContent = value;
+        return element;
+      }
+
+      function post(message) {
+        window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+      }
+
+      function rpc(method, params, timeout = 30000) {
+        if (window.parent === window) return Promise.reject(new Error('请在支持 MCP App 的对话中打开。'));
+        return new Promise((resolve, reject) => {
+          const id = ++rpcId;
+          const timer = setTimeout(() => {
+            requests.delete(id);
+            reject(new Error('宿主响应超时。'));
+          }, timeout);
+          requests.set(id, { resolve, reject, timer });
+          post({ id, method, params });
+        });
+      }
+
+      function payloadOf(result) {
+        if (result?.structuredContent && typeof result.structuredContent === 'object') return result.structuredContent;
+        const text = result?.content?.find((item) => item.type === 'text')?.text;
+        if (typeof text === 'string') {
+          try { return JSON.parse(text); } catch { return { error: text }; }
+        }
+        return result;
+      }
+
+      async function callTool(name, args = {}) {
+        const response = await rpc('tools/call', { name, arguments: args });
+        const payload = payloadOf(response);
+        if (response?.isError || payload?.error) throw new Error(payload?.error || '工具调用失败。');
+        return payload;
+      }
+
+      function notice(text, error = false) {
+        const banner = $('banner');
+        banner.hidden = !text;
+        banner.textContent = text;
+        banner.dataset.error = error;
+      }
+
+      function applyHostContext(context) {
+        if (context?.theme === 'dark' || context?.theme === 'light') document.documentElement.style.colorScheme = context.theme;
+        for (const [key, value] of Object.entries(context?.styles?.variables || {})) {
+          if (key.startsWith('--') && typeof value === 'string') document.documentElement.style.setProperty(key, value);
+        }
+      }
+
+      function reportSize() {
+        if (!state.connected) return;
+        const height = Math.min(860, Math.max(180, Math.ceil(document.querySelector('main').getBoundingClientRect().height) + 24));
+        if (height === lastHeight) return;
+        lastHeight = height;
+        post({ method: 'ui/notifications/size-changed', params: { height } });
+      }
+
+      function layoutKind() {
+        return window.innerWidth >= 900 ? 'split' : 'stacked';
+      }
+
+      function effectiveCompareMode() {
+        if (state.compareModeOverride) return state.compareModeOverride;
+        return window.innerWidth >= 1200 ? 'side' : 'inline';
+      }
+
+      function syncResponsiveLayout() {
+        const split = document.querySelector('.review-split');
+        if (!split) return;
+        const kind = layoutKind();
+        if (split.dataset.layout !== kind) split.dataset.layout = kind;
+        const ctxPane = split.querySelector('.context-pane');
+        if (ctxPane) {
+          ctxPane.dataset.collapsed = kind === 'stacked' && state.contextCollapsed ? 'true' : 'false';
+        }
+        const collapseBtn = split.querySelector('#toggle-context-collapse');
+        if (collapseBtn) {
+          collapseBtn.hidden = kind !== 'stacked';
+          collapseBtn.textContent = state.contextCollapsed ? '展开总体对照' : '收起总体对照';
+        }
+        if (state.cardUi && state.compareModeOverride === null) {
+          const desired = effectiveCompareMode();
+          if (state.cardUi.renderedCompareMode !== desired) {
+            state.cardUi.renderContextComparison(desired);
+          }
+        }
+      }
+
+      function journalKey(record) { return 'agentbridge-redline-v1:' + record.session.session_id; }
+
+      function getJournal(record) {
+        try { return JSON.parse(localStorage.getItem(journalKey(record))); } catch { return null; }
+      }
+
+      function setJournal(record) {
+        try {
+          localStorage.setItem(journalKey(record), JSON.stringify({
+            revision: record.revision, state: record.reviewState, pending: record.pendingSnapshot,
+          }));
+          return true;
+        } catch { return false; }
+      }
+
+      function clearJournal(record) {
+        try { localStorage.removeItem(journalKey(record)); } catch { /* Browser storage can be unavailable. */ }
+      }
+
+      function saveStatus(record = state.active) {
+        if (!record || state.active !== record) return;
+        $('save-status').textContent = record.error ? '保存失败' : record.inFlight ? '正在保存' : record.serial !== record.saved ? '有改动待保存' : '已保存';
+        $('reload-saved').hidden = !record.error;
+        $('recover-draft').hidden = !record.recovery;
+      }
+
+      async function flush(record = state.active) {
+        if (!record) return;
+        clearTimeout(record.timer);
+        while (record.inFlight) await record.inFlight;
+        if (record.serial === record.saved) return;
+        const serial = record.serial;
+        const snapshot = JSON.parse(JSON.stringify(record.reviewState));
+        record.error = '';
+        record.pendingSnapshot = snapshot;
+        setJournal(record);
+        const saving = (async () => {
+          try {
+            const response = await callTool('app_save_redline_state', {
+              session_id: record.session.session_id, revision: record.revision, state: snapshot,
+            });
+            if (!Number.isInteger(response?.revision)) throw new Error('宿主没有返回保存版本。');
+            record.revision = response.revision;
+            record.pendingSnapshot = null;
+            record.session.updated_at = response.updated_at || record.session.updated_at;
+            record.saved = serial;
+            if (record.serial === serial) {
+              clearJournal(record);
+              if (response.feedback !== undefined && response.final_text !== undefined) {
+                record.preview = response;
+                if (state.active === record) renderPreview();
+              }
+            } else {
+              setJournal(record);
+            }
+          } catch (error) {
+            record.error = error.message;
+            setJournal(record);
+            if (state.active === record) notice(`保存失败。${error.message}`, true);
+            throw error;
+          }
+        })();
+        record.inFlight = saving;
+        saveStatus(record);
+        try { await saving; } finally {
+          if (record.inFlight === saving) record.inFlight = null;
+          saveStatus(record);
+        }
+        if (record.serial !== record.saved) return flush(record);
+      }
+
+      function changed(record, immediate = false) {
+        record.serial++;
+        record.error = '';
+        record.preview = null;
+        const journaled = setJournal(record);
+        clearTimeout(record.timer);
+        if (state.active === record) {
+          saveStatus(record);
+          renderPreview();
+          updateCounts();
+          state.cardUi?.syncVisuals?.();
+        }
+        if (immediate || !journaled) void flush(record).catch(() => {});
+        else record.timer = setTimeout(() => void flush(record).catch(() => {}), 300);
+      }
+
+      function updateEnabled() {
+        document.querySelectorAll('[data-host]').forEach((button) => { button.disabled = !state.connected || state.busy; });
+        $('restore').disabled = !state.connected || state.busy || !$('saved-picker').value;
+        $('open-paper').disabled = !state.connected || state.busy || !$('paper-list').value;
+        const canMessage = textCapability('message');
+        const canContext = textCapability('updateModelContext');
+        $('send-message').disabled ||= !canMessage;
+        $('send-context').disabled ||= !canContext;
+        $('send-message').title = canMessage ? '' : '当前宿主未提供发送消息功能，可复制反馈。';
+        $('send-context').title = canContext ? '' : '当前宿主未提供更新上下文功能，可复制反馈。';
+      }
+
+      function textCapability(name) {
+        const value = state.caps[name];
+        return value !== false && value !== null && (
+          typeof value !== 'object' || !Object.keys(value).length || (Object.hasOwn(value, 'text') && value.text !== false)
+        );
+      }
+
+      async function action(fn) {
+        if (state.busy) return;
+        state.busy = true;
+        notice('');
+        updateEnabled();
+        try { await fn(); } catch (error) { notice(error.message, true); }
+        finally { state.busy = false; updateEnabled(); }
+      }
+
+      function setSessions(items) {
+        if (!Array.isArray(items)) return;
+        const select = $('saved-picker');
+        const previous = select.value;
+        const active = state.active?.session.session_id;
+        select.replaceChildren(new Option(items.length ? '选择已保存的审阅' : '暂无已保存的审阅', ''));
+        for (const item of items) {
+          const when = formatDate(item.updated_at);
+          select.add(new Option([item.title || item.session_id, when].filter(Boolean).join(' · '), item.session_id));
+        }
+        if (items.some((item) => item.session_id === previous)) select.value = previous;
+        else if (items.some((item) => item.session_id === active)) select.value = active;
+        select.disabled = !items.length;
+        updateEnabled();
+      }
+
+      function formatDate(value) {
+        if (!value) return '';
+        const date = new Date(value);
+        return Number.isNaN(date.valueOf()) ? '' : date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      }
+
+      function normalizeState(value) {
+        const source = value || {};
+        return {
+          ...source,
+          overall: { ...EMPTY_DECISION, ...source.overall },
+          cards: source.cards || {},
+          mode: source.mode === 'full' ? 'full' : 'incremental',
+          prefix: typeof source.prefix === 'string' ? source.prefix : DEFAULT_PREFIX,
+          feedback_draft: typeof source.feedback_draft === 'string' ? source.feedback_draft : null,
+          rework_items: Array.isArray(source.rework_items) ? source.rework_items : [],
+          rework_instruction: typeof source.rework_instruction === 'string' ? source.rework_instruction : '',
+        };
+      }
+
+      function sortedJson(value) {
+        if (Array.isArray(value)) return '[' + value.map(sortedJson).join(',') + ']';
+        if (value && typeof value === 'object') {
+          return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + sortedJson(value[key])).join(',') + '}';
+        }
+        return JSON.stringify(value);
+      }
+
+      async function openPayload(payload, userTriggered = false, reloadSaved = false) {
+        if (payload?.sessions) setSessions(payload.sessions);
+        if (!payload?.session) return;
+        const session = payload.session;
+        const record = {
+          session,
+          revision: session.revision || 0,
+          reviewState: normalizeState(session.state),
+          serial: 0,
+          saved: 0,
+          inFlight: null,
+          timer: null,
+          error: '',
+          pendingSnapshot: null,
+          recovery: null,
+          preview: session.feedback !== undefined ? {
+            feedback: session.feedback, generated_feedback: session.generated_feedback, final_text: session.final_text,
+          } : null,
+        };
+        const journal = getJournal(record);
+        let replay = false;
+        if (journal?.state) {
+          if (reloadSaved) {
+            if (sortedJson(normalizeState(journal.state)) !== sortedJson(normalizeState(session.state))) {
+              record.recovery = journal.state;
+              notice('已重新读取已保存版本；早先未保存的本机草稿可点击「恢复本机未保存草稿」。');
+            } else {
+              clearJournal(record);
+            }
+          } else if (journal.revision === record.revision) {
+            record.reviewState = normalizeState(journal.state);
+            if (sortedJson(record.reviewState) !== sortedJson(normalizeState(session.state))) {
+              record.serial = 1;
+              record.preview = null;
+              replay = true;
+            } else {
+              clearJournal(record);
+            }
+          } else if (journal.pending && sortedJson(normalizeState(journal.pending)) === sortedJson(normalizeState(session.state))) {
+            record.reviewState = normalizeState(journal.state);
+            if (sortedJson(record.reviewState) !== sortedJson(normalizeState(session.state))) {
+              record.serial = 1;
+              record.preview = null;
+              replay = true;
+            } else {
+              clearJournal(record);
+            }
+          } else {
+            record.recovery = journal.state;
+            notice('发现早先未保存的本机草稿，可点击「恢复本机未保存草稿」。');
+          }
+        }
+        const sameSession = state.active?.session.session_id === session.session_id;
+        state.active = record;
+        if (!sameSession) {
+          state.selectedCardId = session.review.cards[0]?.id ?? null;
+          state.activeSegId = null;
+          if (state.compareModeOverride === 'section') state.compareModeOverride = 'draft';
+        } else if (!session.review.cards.some((c) => c.id === state.selectedCardId)) {
+          state.selectedCardId = session.review.cards[0]?.id ?? null;
+          state.activeSegId = null;
+        }
+        $('sources').open = false;
+        renderReview();
+        if (replay) void flush(record).catch(() => {});
+        if (userTriggered) $('cards').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+
+      function knownDecision(map, id) {
+        return Object.hasOwn(map, id) ? map[id] : EMPTY_DECISION;
+      }
+
+      function cardDecision(record, id) {
+        const cards = record.reviewState.cards;
+        if (!Object.hasOwn(cards, id)) Object.defineProperty(cards, id, { value: { ...EMPTY_DECISION, segments: {} }, enumerable: true });
+        cards[id].segments ||= {};
+        return cards[id];
+      }
+
+      function segmentDecision(card, id) {
+        if (!Object.hasOwn(card.segments, id)) Object.defineProperty(card.segments, id, { value: { ...EMPTY_DECISION }, enumerable: true });
+        return card.segments[id];
+      }
+
+      function verdict(decision) { return Object.hasOwn(STATUSES, decision.status) ? decision.status : 'pending'; }
+
+      function preferred(...decisions) {
+        return decisions.map(verdict).find((status) => status === 'accept' || status === 'reject') || 'accept';
+      }
+
+      function effectiveSegmentVerdict(record, card, segId) {
+        const cardChoice = knownDecision(record.reviewState.cards, card.id);
+        const sub = knownDecision(cardChoice.segments || {}, segId);
+        const subStatus = verdict(sub);
+        if (subStatus !== 'pending') return subStatus;
+        const cardStatus = verdict(cardChoice) === 'edit' ? resumableStatus(cardChoice) : verdict(cardChoice);
+        if (cardStatus !== 'pending') return cardStatus;
+        const ovStatus = verdict(record.reviewState.overall);
+        return ovStatus !== 'pending' ? ovStatus : 'pending';
+      }
+
+      function resumableStatus(choice) {
+        return ['pending', 'accept', 'reject'].includes(choice.resume_status) ? choice.resume_status : 'pending';
+      }
+
+      function resumeSegmentReview(choice) {
+        if (verdict(choice) !== 'edit') return;
+        choice.status = resumableStatus(choice);
+        delete choice.resume_status;
+      }
+
+      function startCardEdit(choice, currentText) {
+        if (verdict(choice) !== 'edit') choice.resume_status = verdict(choice);
+        choice.status = 'edit';
+        choice.edited_text = currentText;
+      }
+
+      function effectivePartText(part, decision, ...defaults) {
+        if (verdict(decision) === 'edit') return decision.edited_text ?? '';
+        return preferred(decision, ...defaults) === 'reject' ? part.before : part.after;
+      }
+
+      function composeCard(record, card, choice = knownDecision(record.reviewState.cards, card.id)) {
+        const overall = record.reviewState.overall;
+        if (verdict(choice) === 'edit' || !card.segments?.length) {
+          return { source: effectivePartText(card, choice, overall), ranges: [] };
+        }
+        let source = '';
+        const ranges = card.segments.map((seg) => {
+          const start = source.length;
+          source += seg.kind === 'equal' ? seg.after
+            : effectivePartText(seg, knownDecision(choice.segments || {}, seg.id), choice, overall);
+          return { seg, start, end: source.length };
+        });
+        if (!Object.keys(choice.segments || {}).length) {
+          const whole = effectivePartText(card, choice, overall);
+          if (whole !== source) return { source: whole, ranges: [] };
+        }
+        return { source, ranges };
+      }
+
+      function cardIsRejected(record, card) {
+        const choice = knownDecision(record.reviewState.cards, card.id);
+        const cardStatus = verdict(choice);
+        if (cardStatus === 'edit') return false;
+        const overallStatus = verdict(record.reviewState.overall);
+        const defaultStatus = overallStatus === 'reject' ? 'reject' : 'accept';
+        const effectiveDefault = (cardStatus === 'accept' || cardStatus === 'reject') ? cardStatus : defaultStatus;
+        const changeSegs = (card.segments || []).filter((seg) => seg.kind !== 'equal');
+        if (!changeSegs.length) return effectiveDefault === 'reject';
+        return changeSegs.every((seg) => {
+          const sub = knownDecision(choice.segments || {}, seg.id);
+          const subStatus = verdict(sub);
+          if (subStatus === 'edit') return false;
+          return ((subStatus === 'accept' || subStatus === 'reject') ? subStatus : effectiveDefault) === 'reject';
+        });
+      }
+
+      function exactSectionAnchors(source, cards, resolved, options = {}) {
+        const { original = null, assembly = null, isFrozenFinal = false } = options;
+        const assemblyIndex = new Map((assembly?.card_ids || []).map((id, idx) => [id, idx]));
+        const matches = [];
+        for (const card of cards) {
+          const text = resolved.get(card.id);
+          if (!text) continue;
+          const start = source.indexOf(text);
+          if (start >= 0 && source.indexOf(text, start + 1) < 0) {
+            if (isFrozenFinal && typeof original === 'string' && card.before !== card.after && original.includes(text)) {
+              const idx = assemblyIndex.get(card.id);
+              const prefix = idx !== undefined ? assembly.parts[idx] : '';
+              const suffix = idx !== undefined ? assembly.parts[idx + 1] : '';
+              const confirmed = idx !== undefined && Boolean(prefix || suffix)
+                && source.slice(0, start).endsWith(prefix)
+                && source.slice(start + text.length).startsWith(suffix);
+              if (!confirmed) continue;
+            }
+            matches.push({ cardId: card.id, start, end: start + text.length });
+          }
+        }
+        return matches.filter((anchor) => !matches.some((other) => other !== anchor
+          && other.start < anchor.end && other.end > anchor.start)).sort((a, b) => a.start - b.start);
+      }
+
+      function composeSection(record) {
+        // Match resolve_paper_text for the preview of decisions that have not been saved yet.
+        const review = record.session.review;
+        const { cards, assembly } = review;
+        const resolved = new Map(cards.map((card) => [card.id, composeCard(record, card).source]));
+        let assembled;
+        if (assembly) {
+          const anchors = [];
+          let source = assembly.parts[0];
+          assembly.card_ids.forEach((cardId, index) => {
+            const start = source.length;
+            source += resolved.get(cardId);
+            anchors.push({ cardId, start, end: source.length });
+            source += assembly.parts[index + 1];
+          });
+          assembled = { source, anchors, scope: 'section' };
+        }
+        const paper = review.paper;
+        const original = paper
+          ? (paper.operation_type === 'direct_apply' ? paper.baseline_text : (paper.author_draft ?? paper.baseline_text))
+          : null;
+        const wholeSection = (source, isFrozenFinal = false) => assembled?.source === source ? assembled
+          : {
+            source,
+            anchors: exactSectionAnchors(source, cards, resolved, { original, assembly, isFrozenFinal }),
+            scope: cards.length ? 'section' : 'reference_only',
+          };
+        if (paper) {
+          const allBefore = typeof original === 'string' && cards.length
+            && cards.every((card) => resolved.get(card.id) === card.before);
+          if (allBefore && cards.every((card) => cardIsRejected(record, card))) {
+            return wholeSection(original, false);
+          }
+          if (paper.mode === 'section_merge' && typeof paper.final_text === 'string'
+              && cards.every((card) => resolved.get(card.id) === card.after)) {
+            return wholeSection(paper.final_text, true);
+          }
+          if (allBefore) {
+            return wholeSection(original, false);
+          }
+        }
+        if (assembled) return assembled;
+        return cards.length
+          ? { source: [...resolved.values()].join(review.joiner ?? '\n\n'), anchors: [], scope: 'fragments' }
+          : { source: review.reference_section ?? '', anchors: [], scope: 'reference_only' };
+      }
+
+      function resolvedText(record) { return composeSection(record).source; }
+
+      function changeResponse(status, part, editedText) {
+        const { before, after } = part;
+        const quote = (text) => '“' + text + '”';
+        if (status === 'reject') {
+          if (!before && after) return quote(after) + '不添加。';
+          if (before && !after) return '保留' + quote(before) + '。';
+          return '保留' + quote(before) + '，取消改为' + quote(after) + '。';
+        }
+        if (status === 'accept') {
+          if (!before && after) return '同意添加' + quote(after) + '。';
+          if (before && !after) return '同意删除' + quote(before) + '。';
+          return '同意改为' + quote(after) + '。';
+        }
+        const label = !before ? '拟新增文字' : !after ? '拟删除文字' : '拟替换文字';
+        const original = (before && !after) ? before : after;
+        return label + quote(original) + '改为' + (editedText ? quote(editedText) : '空文本') + '。';
+      }
+
+      function feedbackLine(id, choice, full, inherited, part, { hidden = false, exceptions = false } = {}) {
+        const status = verdict(choice);
+        const show = !hidden && (full || status === 'reject' || status === 'edit' || (status === 'accept' && inherited === 'reject'));
+        const labels = { accept: '默认同意修改。', reject: '默认保留原文。' };
+        let statusText = '';
+        if (show) {
+          if (status === 'pending') statusText = labels[inherited];
+          else if (!part || exceptions) statusText = labels[status];
+          else statusText = changeResponse(status, part, choice.edited_text);
+        }
+        const note = choice.note?.trim();
+        const details = [statusText, note ? '意见：' + note : ''].filter(Boolean).join(' ');
+        return details ? id + '：' + details : '';
+      }
+
+      function autoFeedback(record) {
+        const reviewState = record.reviewState;
+        const full = reviewState.mode === 'full';
+        const overall = reviewState.overall;
+        const inherited = preferred(overall);
+        const prefix = reviewState.prefix === DEFAULT_PREFIX && inherited === 'reject'
+          ? '修改意见：没有意见的默认保留原文。' : reviewState.prefix;
+        const lines = [prefix, feedbackLine('总评', overall, full, 'accept')];
+        for (const card of record.session.review.cards) {
+          const choice = knownDecision(reviewState.cards, card.id);
+          const cardDefault = preferred(choice, overall);
+          const cardEdit = verdict(choice) === 'edit';
+          const exceptions = !cardEdit && Object.values(choice.segments || {}).some((segment) => {
+            return ['edit', cardDefault === 'accept' ? 'reject' : 'accept'].includes(verdict(segment));
+          });
+          lines.push(feedbackLine(card.id, choice, full, inherited, card, { exceptions }));
+          for (const segment of card.segments || []) {
+            if (segment.kind === 'equal') continue;
+            const label = card.id + '(' + segment.id.split('.').at(-1) + ')';
+            lines.push(feedbackLine(label, knownDecision(choice.segments || {}, segment.id), full,
+              cardDefault, segment, { hidden: cardEdit }));
+          }
+        }
+        return lines.filter(Boolean).join('\n');
+      }
+
+      function renderPreview() {
+        const record = state.active;
+        if (!record) return;
+        const final = record.preview?.final_text ?? resolvedText(record);
+        if (record.session.review.paper) {
+          const scope = composeSection(record).scope;
+          $('download-final').textContent = {
+            section: '下载完整定稿 JSON', fragments: '下载定稿片段 JSON', reference_only: '下载参考稿 JSON',
+          }[scope] || '下载定稿 JSON';
+        }
+        if ($('final-raw').textContent !== final || $('final-preview').dataset.rendered !== 'true') {
+          $('final-raw').textContent = final;
+          renderRich($('final-preview'), final || '（定稿为空）');
+          $('final-preview').dataset.rendered = 'true';
+        }
+        const draft = record.reviewState.feedback_draft;
+        const text = draft ?? record.preview?.generated_feedback ?? record.preview?.feedback ?? autoFeedback(record);
+        if ($('feedback-draft').value !== text) $('feedback-draft').value = text;
+        $('feedback-label').textContent = draft === null ? '反馈文本（自动生成，可编辑）' : '反馈文本（已手动编辑）';
+        $('reset-feedback').disabled = draft === null;
+        if ($('feedback-reading').open) renderRich($('feedback-rendered'), text || '（反馈为空）');
+      }
+
+      function cardProgress(record, card) {
+        const choice = knownDecision(record.reviewState.cards, card.id);
+        const changedSegs = (card.segments || []).filter((segment) => segment.kind !== 'equal');
+        const cardDone = verdict(choice) !== 'pending' || verdict(record.reviewState.overall) !== 'pending';
+        if (!changedSegs.length) return { done: cardDone ? 1 : 0, total: 1, completed: cardDone };
+        if (cardDone) return { done: changedSegs.length, total: changedSegs.length, completed: true };
+        const segDone = changedSegs.filter((seg) => verdict(knownDecision(choice.segments || {}, seg.id)) !== 'pending').length;
+        return { done: segDone, total: changedSegs.length, completed: segDone === changedSegs.length };
+      }
+
+      function updateCounts() {
+        const record = state.active;
+        if (!record) return;
+        let reviewed = 0;
+        for (const card of record.session.review.cards) {
+          const prog = cardProgress(record, card);
+          if (prog.completed) reviewed++;
+          const badge = document.querySelector(`[data-card-badge="${CSS.escape(card.id)}"]`);
+          if (badge) badge.textContent = prog.completed ? '✓' : `${prog.done}/${prog.total}`;
+        }
+        $('counts').textContent = '已处理 ' + reviewed + ' / ' + record.session.review.cards.length + ' 项';
+      }
+
+      function asText(value) {
+        if (value == null) return '';
+        if (typeof value === 'string') return value;
+        return JSON.stringify(value, null, 2);
+      }
+
+      function addDetail(parent, label, value) {
+        const content = asText(value);
+        if (!content || content === '[]' || content === '{}') return;
+        const detail = node('details');
+        detail.append(node('summary', '', label), node('pre', 'raw', content));
+        parent.append(detail);
+      }
+
+      // ---- Enhanced zero-CSP native LaTeX -> MathML parser ----
+      const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+      const SYMBOLS = {
+        alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ϵ', varepsilon: 'ε', zeta: 'ζ', eta: 'η',
+        theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π',
+        varpi: 'ϖ', rho: 'ρ', varrho: 'ϱ', sigma: 'σ', varsigma: 'ς', tau: 'τ', upsilon: 'υ', phi: 'ϕ',
+        varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω', Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ',
+        Xi: 'Ξ', Pi: 'Π', Sigma: 'Σ', Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω', infty: '∞',
+        partial: '∂', nabla: '∇', ell: 'ℓ', hbar: 'ℏ', imath: 'ı', jmath: 'ȷ', degree: '°',
+        emptyset: '∅', varnothing: '∅', aleph: 'ℵ', Re: 'ℜ', Im: 'ℑ', prime: '′', dagger: '†', ddagger: '‡',
+        star: '⋆', circ: '∘', bullet: '•',
+      };
+      const OPERATORS = {
+        times: '×', cdot: '⋅', ast: '∗', div: '÷', pm: '±', mp: '∓', le: '≤', leq: '≤', ge: '≥', geq: '≥',
+        neq: '≠', ne: '≠', approx: '≈', sim: '∼', simeq: '≃', equiv: '≡', cong: '≅', propto: '∝',
+        parallel: '∥', perp: '⊥', mid: '|', nmid: '∤', coloneqq: '≔', triangleq: '≜', gg: '≫', ll: '≪',
+        lt: '<', gt: '>', to: '→', mapsto: '↦', leftarrow: '←', rightarrow: '→', leftrightarrow: '↔',
+        Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔', in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆',
+        supset: '⊃', supseteq: '⊇', superset: '⊃', cup: '∪', cap: '∩', setminus: '∖',
+        oplus: '⊕', otimes: '⊗', odot: '⊙', land: '∧', lor: '∨', wedge: '∧', vee: '∨', neg: '¬',
+        forall: '∀', exists: '∃', sum: '∑', prod: '∏', int: '∫', iint: '∬', oint: '∮',
+        lim: 'lim', min: 'min', max: 'max', sup: 'sup', inf: 'inf', arg: 'arg', Pr: 'Pr', sgn: 'sgn',
+        sin: 'sin', cos: 'cos', tan: 'tan', sinh: 'sinh', cosh: 'cosh', tanh: 'tanh',
+        exp: 'exp', ln: 'ln', log: 'log', det: 'det',
+        uparrow: '↑', downarrow: '↓', cdots: '⋯', ldots: '…', dots: '…',
+      };
+      const FENCES = {
+        '{': '{', '}': '}', langle: '⟨', rangle: '⟩', lvert: '|', rvert: '|',
+        lVert: '‖', rVert: '‖', vert: '|', Vert: '‖', '|': '‖', lbrace: '{', rbrace: '}',
+        lfloor: '⌊', rfloor: '⌋', lceil: '⌈', rceil: '⌉',
+      };
+      const ACCENTS = { hat: '^', bar: '¯', overline: '¯', tilde: '~', vec: '→', dot: '˙', ddot: '¨', widehat: '^', widetilde: '~' };
+      const SPACES = { ',': '0.1667em', ':': '0.2222em', ';': '0.2778em', '!': '-0.1667em', ' ': '0.3333em', quad: '1em', qquad: '2em' };
+      const NOOP_CMDS = new Set([
+        'displaystyle', 'textstyle', 'scriptstyle', 'scriptscriptstyle', 'limits', 'nolimits',
+        'big', 'Big', 'bigg', 'Bigg', 'bigl', 'bigr', 'Bigl', 'Bigr', 'biggl', 'biggr', 'Biggl', 'Biggr',
+      ]);
+      const BLACKBOARD = {
+        R: 'ℝ', N: 'ℕ', Z: 'ℤ', Q: 'ℚ', C: 'ℂ', E: '𝔼', P: 'ℙ', I: '𝕀', '1': '𝟙',
+      };
+
+      function mathNode(tag, contents, attrs = {}) {
+        const element = document.createElementNS(MATH_NS, tag);
+        if (typeof contents === 'string') element.textContent = contents;
+        else if (contents) element.append(...contents);
+        for (const [key, value] of Object.entries(attrs)) element.setAttribute(key, value);
+        return element;
+      }
+
+      class LatexMath {
+        constructor(text, display = false) {
+          this.text = text;
+          this.i = 0;
+          this.depth = 0;
+          this.variant = '';
+          this.display = display;
+          this.tag = null;
+        }
+        fail() { throw new Error('不支持的 LaTeX 公式'); }
+        spaces() { while (this.i < this.text.length && /\s/u.test(this.text[this.i])) this.i++; }
+
+        command() {
+          this.i++;
+          const match = /^[A-Za-z]+|^./s.exec(this.text.slice(this.i));
+          if (!match) this.fail();
+          this.i += match[0].length;
+          return match[0];
+        }
+
+        sequence(stop = '') {
+          if (++this.depth > 50) this.fail();
+          const children = [];
+          this.spaces();
+          while (this.i < this.text.length && (!stop || !this.text.startsWith(stop, this.i))) {
+            const base = this.atom();
+            if (!base) { this.spaces(); continue; }
+            let sub = null;
+            let sup = null;
+            this.spaces();
+            while (this.text[this.i] === '_' || this.text[this.i] === '^' || this.text[this.i] === "'") {
+              const marker = this.text[this.i++];
+              if (marker === '_' && !sub) sub = this.parameter();
+              else if (marker === '^' && !sup) sup = this.parameter();
+              else if (marker === "'" && !sup) {
+                let primes = '′';
+                while (this.text[this.i] === "'") { primes += '′'; this.i++; }
+                sup = mathNode('mo', primes);
+              } else this.fail();
+              this.spaces();
+            }
+            if (sub && sup) children.push(mathNode('msubsup', [base, sub, sup]));
+            else if (sub) children.push(mathNode('msub', [base, sub]));
+            else if (sup) children.push(mathNode('msup', [base, sup]));
+            else children.push(base);
+          }
+          if (stop) {
+            if (!this.text.startsWith(stop, this.i)) this.fail();
+            this.i += stop.length;
+          }
+          this.depth--;
+          return mathNode('mrow', children);
+        }
+
+        group() {
+          this.spaces();
+          if (this.text[this.i++] !== '{') this.fail();
+          return this.sequence('}');
+        }
+
+        parameter() {
+          this.spaces();
+          return this.text[this.i] === '{' ? this.group() : this.atom(true);
+        }
+
+        rawGroup() {
+          this.spaces();
+          if (this.text[this.i++] !== '{') this.fail();
+          const start = this.i;
+          let depth = 1;
+          while (this.i < this.text.length) {
+            const ch = this.text[this.i++];
+            if (ch === '\\') { this.i++; continue; }
+            if (ch === '{') depth++;
+            else if (ch === '}' && --depth === 0) return this.text.slice(start, this.i - 1);
+          }
+          this.fail();
+        }
+
+        plainGroup() {
+          this.spaces();
+          if (this.text[this.i++] !== '{') this.fail();
+          let value = '';
+          let depth = 1;
+          while (this.i < this.text.length) {
+            const character = this.text[this.i++];
+            if (character === '{') depth++;
+            else if (character === '}') {
+              if (--depth === 0) return value;
+            } else if (character === '\\') {
+              const escaped = this.text[this.i++];
+              if (!'#$%&_{}\\ '.includes(escaped || '\0')) this.fail();
+              value += escaped;
+            } else value += character;
+          }
+          this.fail();
+        }
+
+        fence() {
+          this.spaces();
+          const character = this.text[this.i];
+          if (character === '\\') {
+            const command = this.command();
+            if (!Object.hasOwn(FENCES, command)) this.fail();
+            return mathNode('mo', FENCES[command], { fence: 'true', stretchy: 'true' });
+          }
+          if (!character || !'()[]|<>./'.includes(character)) this.fail();
+          this.i++;
+          return mathNode('mo', character === '.' ? '' : character, { fence: 'true', stretchy: 'true' });
+        }
+
+        parseMatrixRows(block) {
+          const rows = [];
+          let cells = [];
+          let start = 0;
+          let braces = 0;
+          for (let i = 0; i < block.length; i++) {
+            const ch = block[i];
+            if (ch === '\\') {
+              if (block[i + 1] === '\\' && braces === 0) {
+                cells.push(block.slice(start, i));
+                rows.push(cells);
+                cells = [];
+                start = i + 2;
+                // Skip optional [spacing] after \\
+                while (start < block.length && /\s/.test(block[start])) start++;
+                if (block[start] === '[') {
+                  const close = block.indexOf(']', start);
+                  if (close !== -1) { start = close + 1; i = close; continue; }
+                }
+              }
+              i++;
+            } else if (ch === '{') braces++;
+            else if (ch === '}') braces--;
+            else if (ch === '&' && braces === 0) {
+              cells.push(block.slice(start, i));
+              start = i + 1;
+            }
+          }
+          if (braces !== 0 || rows.length > 100) this.fail();
+          if (cells.length || block.slice(start).trim()) rows.push([...cells, block.slice(start)]);
+          if (!rows.length) this.fail();
+          return rows;
+        }
+
+        environment() {
+          const name = this.plainGroup();
+          const supported = new Set([
+            'cases', 'aligned', 'align', 'align*', 'equation', 'equation*',
+            'gather', 'gather*', 'gathered', 'split', 'pmatrix', 'bmatrix', 'matrix',
+          ]);
+          if (!supported.has(name)) this.fail();
+          const endMarker = `\\end{${name}}`;
+          const end = this.text.indexOf(endMarker, this.i);
+          if (end < 0) this.fail();
+          const block = this.text.slice(this.i, end);
+          this.i = end + endMarker.length;
+          const rows = this.parseMatrixRows(block);
+          const centered = name === 'gathered';
+          if (centered && rows.some((row) => row.length !== 1)) this.fail();
+          const tableRows = rows.map((row) => mathNode('mtr', row.map((cell) =>
+            mathNode('mtd', [new LatexMath(cell).sequence()]))));
+          const table = mathNode('mtable', tableRows, {
+            columnalign: centered ? 'center' : 'left',
+            columnspacing: '0.6em',
+            rowspacing: '0.3em',
+          });
+          if (name === 'cases') {
+            return mathNode('mrow', [mathNode('mo', '{', { fence: 'true', stretchy: 'true' }), table]);
+          }
+          if (name === 'pmatrix') {
+            return mathNode('mrow', [
+              mathNode('mo', '(', { fence: 'true', stretchy: 'true' }), table,
+              mathNode('mo', ')', { fence: 'true', stretchy: 'true' }),
+            ]);
+          }
+          if (name === 'bmatrix') {
+            return mathNode('mrow', [
+              mathNode('mo', '[', { fence: 'true', stretchy: 'true' }), table,
+              mathNode('mo', ']', { fence: 'true', stretchy: 'true' }),
+            ]);
+          }
+          return table;
+        }
+
+        atom(single = false) {
+          const c = this.text[this.i];
+          if (!c || '}^_'.includes(c)) this.fail();
+          if (c === '{') return this.group();
+          if (c === '\\') return this.commandAtom(single);
+          const numeric = single ? /^\d/.exec(this.text.slice(this.i)) : /^(?:\d+(?:\.\d*)?|\.\d+)/.exec(this.text.slice(this.i));
+          if (numeric) {
+            this.i += numeric[0].length;
+            const val = this.variant === 'double-struck' && BLACKBOARD[numeric[0]] ? BLACKBOARD[numeric[0]] : numeric[0];
+            return mathNode('mn', val, this.variant === 'bold' ? { mathvariant: 'bold' } : {});
+          }
+          const character = String.fromCodePoint(this.text.codePointAt(this.i));
+          this.i += character.length;
+          if (/\p{L}/u.test(character)) {
+            if (this.variant === 'double-struck' && BLACKBOARD[character]) return mathNode('mi', BLACKBOARD[character]);
+            return mathNode('mi', character, this.variant ? { mathvariant: this.variant } : {});
+          }
+          return mathNode('mo', character === '-' ? '−' : character);
+        }
+
+        withVariant(variant) {
+          const prev = this.variant;
+          this.variant = variant;
+          const body = this.parameter();
+          this.variant = prev;
+          return body;
+        }
+
+        commandAtom(single) {
+          const command = this.command();
+          if (NOOP_CMDS.has(command)) return null;
+          if (command === 'tag') {
+            if (single || !this.display || this.depth !== 1 || this.tag !== null) this.fail();
+            const starred = this.text[this.i] === '*';
+            if (starred) this.i++;
+            const label = this.plainGroup();
+            this.tag = starred ? label : '(' + label + ')';
+            return null;
+          }
+          if (command === '\\') return mathNode('mspace', null, { linebreak: 'newline' });
+          if (Object.hasOwn(SYMBOLS, command)) return mathNode('mi', SYMBOLS[command], this.variant ? { mathvariant: this.variant } : {});
+          if (Object.hasOwn(OPERATORS, command)) return mathNode('mo', OPERATORS[command]);
+          if (Object.hasOwn(FENCES, command)) return mathNode('mo', FENCES[command], { stretchy: 'false' });
+          if (Object.hasOwn(SPACES, command)) return mathNode('mspace', null, { width: SPACES[command] });
+          if (Object.hasOwn(ACCENTS, command)) return mathNode('mover', [this.parameter(), mathNode('mo', ACCENTS[command])], { accent: 'true' });
+          if (['frac', 'dfrac', 'tfrac'].includes(command)) return mathNode('mfrac', [this.parameter(), this.parameter()]);
+          if (command === 'sqrt') {
+            this.spaces();
+            if (this.text[this.i] === '[') {
+              this.i++;
+              const root = this.sequence(']');
+              return mathNode('mroot', [this.parameter(), root]);
+            }
+            return mathNode('msqrt', [this.parameter()]);
+          }
+          if (command === 'substack') {
+            const raw = this.rawGroup();
+            const rows = this.parseMatrixRows(raw);
+            return mathNode('mtable', rows.map((row) => mathNode('mtr', row.map((cell) =>
+              mathNode('mtd', [new LatexMath(cell).sequence()])))), { rowspacing: '0.1em' });
+          }
+          if (command === 'operatorname') {
+            if (this.text[this.i] === '*') this.i++;
+            return mathNode('mo', this.plainGroup());
+          }
+          if (command === 'text' || command === 'mbox' || command === 'textrm') return mathNode('mtext', this.plainGroup());
+          if (command === 'mathrm' || command === 'mathsf' || command === 'mathtt') return this.withVariant('normal');
+          if (command === 'mathbf' || command === 'boldsymbol' || command === 'bm') return this.withVariant('bold');
+          if (command === 'mathcal' || command === 'mathscr') return this.withVariant('script');
+          if (command === 'mathbb') return this.withVariant('double-struck');
+          if (command === 'mathit') return this.withVariant('italic');
+          if (command === 'left') {
+            const left = this.fence();
+            const middle = this.sequence('\\right');
+            return mathNode('mrow', [left, middle, this.fence()]);
+          }
+          if (command === 'begin') return this.environment();
+          if (['$', '#', '%', '_', '&'].includes(command)) return mathNode('mo', command);
+          this.fail();
+        }
+      }
+
+      function appendFormula(parent, original, expression, display) {
+        const wrapper = display ? node('span', 'display-math') : parent;
+        let formula;
+        let tag = null;
+        try {
+          if (typeof MathMLElement === 'undefined' || !expression.trim() || expression.length > 8000) throw new Error('公式无法预览');
+          const parser = new LatexMath(expression, display);
+          formula = mathNode('math', [parser.sequence()], { display: display ? 'block' : 'inline', title: original });
+          tag = parser.tag;
+        } catch {
+          formula = node('code', 'math-fallback', original);
+        }
+        wrapper.append(formula);
+        if (tag !== null) {
+          wrapper.classList.add('is-tagged');
+          wrapper.append(node('span', 'math-tag', tag));
+        }
+        if (display) parent.append(wrapper);
+      }
+
+      function escapedAt(text, offset) {
+        let count = 0;
+        while (offset > 0 && text[--offset] === '\\') count++;
+        return count % 2 === 1;
+      }
+
+      function closingDelimiter(text, delimiter, from, stopAtNewline) {
+        let offset = text.indexOf(delimiter, from);
+        while (offset !== -1 && (escapedAt(text, offset) || (delimiter === '$' && (text[offset - 1] === '$' || text[offset + 1] === '$')))) {
+          offset = text.indexOf(delimiter, offset + delimiter.length);
+        }
+        if (stopAtNewline && offset !== -1 && text.indexOf('\n', from) !== -1 && text.indexOf('\n', from) < offset) return -1;
+        return offset;
+      }
+
+      function findRichSpans(source) {
+        const text = String(source ?? '');
+        const spans = [];
+        const openers = /`+|~{3,}|\$\$?|\u005c(?:begin\{[A-Za-z*]+\}|[([])/g;
+        let cursor = 0;
+        for (const match of text.matchAll(openers)) {
+          const start = match.index;
+          const opening = match[0];
+          if (start < cursor || escapedAt(text, start)) continue;
+          const from = start + opening.length;
+          if (opening[0] === '`' || opening[0] === '~') {
+            if (opening[0] === '~' && start > 0 && text[start - 1] !== '\n') continue;
+            const end = text.indexOf(opening, from);
+            if (end === -1) continue;
+            const to = end + opening.length;
+            spans.push({ kind: 'code', start, end: to, original: text.slice(start, to) });
+            cursor = to;
+            continue;
+          }
+          if (opening === '$' && /\s/.test(text[from] || ' ')) continue;
+          const environment = opening.startsWith('\\begin{');
+          const display = environment || opening === '$$' || opening === '\\[';
+          const delimiter = environment ? '\\end' + opening.slice(6) : opening === '\\[' ? '\\]' : opening === '\\(' ? '\\)' : opening;
+          const end = closingDelimiter(text, delimiter, from, !display);
+          if (end === -1) continue;
+          let to = end + delimiter.length;
+          if (environment) {
+            const tag = /^\s*\\tag\*?\s*(?=\{)/u.exec(text.slice(to));
+            if (tag) {
+              const parser = new LatexMath(text);
+              parser.i = to + tag[0].length;
+              try {
+                parser.rawGroup();
+                to = parser.i;
+              } catch { /* An incomplete suffix remains visible as source text. */ }
+            }
+          }
+          spans.push({
+            kind: 'math', display, start, end: to,
+            original: text.slice(start, to),
+            expression: environment ? text.slice(start, to) : text.slice(from, end),
+          });
+          cursor = to;
+        }
+        return spans;
+      }
+
+      function renderRich(element, source) {
+        const text = String(source ?? '');
+        element.replaceChildren();
+        const fragment = document.createDocumentFragment();
+        const spans = findRichSpans(text);
+        let cursor = 0;
+        for (const span of spans) {
+          if (span.start > cursor) fragment.append(text.slice(cursor, span.start));
+          appendRichSpan(fragment, span);
+          cursor = span.end;
+        }
+        if (cursor < text.length) fragment.append(text.slice(cursor));
+        element.append(fragment);
+      }
+
+      function appendRichSpan(parent, span) {
+        if (span.kind === 'code') parent.append(node('code', 'code-source', span.original));
+        else appendFormula(parent, span.original, span.expression, span.display);
+      }
+
+      function renderSectionReading(host, { source, anchors, scope }, openCard) {
+        const note = {
+          fragments: '仅修订片段。缺少可靠的区段锚点。',
+          reference_only: '参考稿。当前材料没有可定位的修订。',
+          section: !anchors.length && '完整区段。当前版本没有可定位的修订锚点。',
+        }[scope];
+        const body = node('div', 'inline-box math-text');
+        const spans = findRichSpans(source);
+        let cursor = 0;
+        let index = 0;
+        function emitAnchors(until) {
+          while (index < anchors.length && anchors[index].start <= until) {
+            const { cardId, start } = anchors[index++];
+            if (start > cursor) body.append(source.slice(cursor, start));
+            const button = node('button', 'qbtn section-anchor', '编辑修订 ' + cardId);
+            button.type = 'button';
+            button.addEventListener('click', () => openCard(cardId));
+            body.append(button);
+            cursor = Math.max(cursor, start);
+          }
+          if (cursor < until) body.append(source.slice(cursor, until));
+          cursor = until;
+        }
+        for (const span of spans) {
+          emitAnchors(span.start);
+          appendRichSpan(body, span);
+          cursor = span.end;
+        }
+        emitAnchors(source.length);
+        host.replaceChildren();
+        if (note) host.append(node('p', 'subtle', note));
+        host.append(body);
+      }
+
+      function renderDraftSource(beforeEditor, afterEditor, composition, editorSegId, onEdit) {
+        const { source, ranges } = composition;
+        const spans = findRichSpans(source);
+        const before = document.createDocumentFragment();
+        const after = document.createDocumentFragment();
+        let target = before;
+        let rangeIndex = 0;
+
+        function emit(from, to, matched, span) {
+          const segIds = matched.filter(({ seg }) => seg.id).map(({ seg }) => seg.id);
+          const touchesEqual = !matched.length || matched.some(({ seg }) => !seg.id);
+          const run = node('span', 'draft-run');
+          if (segIds.length) {
+            run.dataset.segId = segIds[0];
+            run.dataset.segIds = segIds.join('\n');
+          }
+          run.dataset.editScope = touchesEqual ? 'card' : segIds.join(' ');
+          run.title = segIds.length > 1 ? '选择关联分段' : segIds.length ? '编辑此分段' : '编辑整卡';
+          run.tabIndex = 0;
+          run.setAttribute('role', 'button');
+          run.addEventListener('click', () => {
+            if (window.getSelection()?.isCollapsed === false) return;
+            onEdit(segIds);
+          });
+          run.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            onEdit(segIds);
+          });
+          if (span) appendRichSpan(run, span);
+          else run.append(source.slice(from, to));
+          target.append(run);
+        }
+
+        function matching(from, to, includeEmpty = false) {
+          while (ranges[rangeIndex]?.end <= from) rangeIndex++;
+          const matched = [];
+          for (let i = rangeIndex; ranges[i]?.start < to; i++) {
+            const range = ranges[i];
+            if (range.start !== range.end || (includeEmpty && range.start > from)) matched.push(range);
+          }
+          return matched;
+        }
+
+        const editorRange = ranges.find(({ seg }) => seg.id === editorSegId);
+        const formula = editorRange && spans.find(({ start, end }) => start < editorRange.end && editorRange.end < end);
+        const editorOffset = editorRange ? formula?.end ?? editorRange.end : 0;
+        function appendRun(from, to, matched, span) {
+          if (from >= editorOffset) target = after;
+          if (to > from) emit(from, to, matched, span);
+        }
+
+        function plain(from, to) {
+          if (to <= from) return;
+          const matched = matching(from, to);
+          if (!matched.length) appendRun(from, to, []);
+          for (const range of matched) appendRun(Math.max(from, range.start), Math.min(to, range.end), [range]);
+        }
+
+        let cursor = 0;
+        for (const span of spans) {
+          plain(cursor, span.start);
+          appendRun(span.start, span.end, matching(span.start, span.end, true), span);
+          cursor = span.end;
+        }
+        plain(cursor, source.length);
+        beforeEditor.replaceChildren(before);
+        afterEditor.replaceChildren(after);
+      }
+
+      // Compute exact character offsets of every segment inside full before/after text.
+      function segmentRanges(segments, side) {
+        const ranges = [];
+        let offset = 0;
+        for (const seg of segments || []) {
+          const text = seg[side] || '';
+          const end = offset + text.length;
+          ranges.push({ seg, start: offset, end });
+          offset = end;
+        }
+        return ranges;
+      }
+
+      // Render a complete side (before or after) by recognizing formulas on the FULL text first,
+      // then mapping segment IDs onto rendered runs so no formula is ever sliced mid-expression.
+      function renderFullSideWithSegments(container, fullText, segments, side, record, card, onSelectSeg) {
+        container.replaceChildren();
+        if (fullText === '') {
+          container.append(node('span', 'empty-version', '空'));
+          return;
+        }
+        if (!segments?.length) {
+          renderRich(container, fullText);
+          return;
+        }
+        const ranges = segmentRanges(segments, side);
+        const spans = findRichSpans(fullText);
+        const badged = new Set();
+        const frag = document.createDocumentFragment();
+
+        function wrapSegmentRun(seg, innerNode) {
+          if (!seg || seg.kind === 'equal') return innerNode;
+          const outer = node('span', 'seg-link');
+          outer.dataset.segId = seg.id;
+          outer.dataset.verdict = effectiveSegmentVerdict(record, card, seg.id);
+          if (state.activeSegId === seg.id) outer.classList.add('seg-active');
+          outer.title = '点击定位右侧审批项 ' + card.id + '(' + seg.id.split('.').at(-1) + ')';
+          outer.addEventListener('click', (event) => {
+            event.stopPropagation();
+            onSelectSeg(seg.id, 'context');
+          });
+          if (!badged.has(seg.id)) {
+            badged.add(seg.id);
+            outer.append(node('sup', 'seg-num', seg.id.split('.').at(-1)));
+          }
+          const tag = node(side === 'before' ? 'del' : 'ins');
+          tag.append(innerNode);
+          outer.append(tag);
+          return outer;
+        }
+
+        function emitPlainRange(from, to) {
+          if (to <= from) return;
+          for (const entry of ranges) {
+            if (entry.end <= from) continue;
+            if (entry.start >= to) break;
+            const s = Math.max(from, entry.start);
+            const e = Math.min(to, entry.end);
+            if (e <= s) continue;
+            const slice = fullText.slice(s, e);
+            frag.append(wrapSegmentRun(entry.seg, document.createTextNode(slice)));
+          }
+        }
+
+        let cursor = 0;
+        for (const span of spans) {
+          if (span.start > cursor) emitPlainRange(cursor, span.start);
+          const overlapping = ranges.filter((r) => r.end > span.start && r.start < span.end);
+          const changedSeg = overlapping.find((r) => r.seg.kind !== 'equal')?.seg || null;
+          const holder = document.createDocumentFragment();
+          if (span.kind === 'code') holder.append(node('code', 'code-source', span.original));
+          else appendFormula(holder, span.original, span.expression, span.display);
+          frag.append(wrapSegmentRun(changedSeg, holder));
+          cursor = span.end;
+        }
+        if (cursor < fullText.length) emitPlainRange(cursor, fullText.length);
+        container.append(frag);
+      }
+
+      function collectAbsorbedEqualIntervals(ranges, spans, absorbed) {
+        let index = 0;
+        for (const span of spans) {
+          while (ranges[index]?.end <= span.start) index++;
+          const indices = [];
+          for (let i = index; ranges[i]?.start < span.end; i++) {
+            if (ranges[i].end > ranges[i].start) indices.push(i);
+          }
+          const owner = indices.find((i) => ranges[i].seg.id);
+          if (owner === undefined) continue;
+          for (const i of indices) {
+            if (ranges[i].seg.id) continue;
+            const localStart = Math.max(span.start, ranges[i].start) - ranges[i].start;
+            const localEnd = Math.min(span.end, ranges[i].end) - ranges[i].start;
+            if (localEnd <= localStart) continue;
+            if (!absorbed.has(i)) absorbed.set(i, []);
+            absorbed.get(i).push({ localStart, localEnd, owner });
+          }
+        }
+      }
+
+      function splitRichSide(source, ranges, spans = findRichSpans(source), absorbed = null) {
+        const parts = ranges.map(() => document.createDocumentFragment());
+        let index = 0;
+        function overlapping(from, to) {
+          while (ranges[index]?.end <= from) index++;
+          const indices = [];
+          for (let i = index; ranges[i]?.start < to; i++) {
+            if (ranges[i].end > ranges[i].start) indices.push(i);
+          }
+          return indices;
+        }
+        function absorbedOwnerFor(i, from, to) {
+          if (ranges[i].seg.id || !absorbed?.has(i)) return undefined;
+          const localStart = from - ranges[i].start;
+          const localEnd = to - ranges[i].start;
+          return absorbed.get(i).find((entry) => entry.localStart < localEnd && entry.localEnd > localStart)?.owner;
+        }
+        function plain(from, to) {
+          if (from >= to) return;
+          for (const i of overlapping(from, to)) {
+            const { start, end } = ranges[i];
+            const s = Math.max(from, start);
+            const e = Math.min(to, end);
+            if (!ranges[i].seg.id && absorbed?.has(i)) {
+              const entries = [...absorbed.get(i)].sort((a, b) => a.localStart - b.localStart);
+              let cur = s;
+              for (const entry of entries) {
+                const absS = Math.max(cur, start + entry.localStart);
+                const absE = Math.min(e, start + entry.localEnd);
+                if (absE <= absS) continue;
+                if (absS > cur) parts[i].append(source.slice(cur, absS));
+                parts[entry.owner].append(source.slice(absS, absE));
+                cur = absE;
+              }
+              if (cur < e) parts[i].append(source.slice(cur, e));
+            } else {
+              parts[i].append(source.slice(s, e));
+            }
+          }
+        }
+        let cursor = 0;
+        for (const span of spans) {
+          plain(cursor, span.start);
+          const indices = overlapping(span.start, span.end);
+          let owner = indices.find((i) => ranges[i].seg.id);
+          if (owner === undefined) {
+            for (const i of indices) {
+              const candidate = absorbedOwnerFor(i, Math.max(span.start, ranges[i].start), Math.min(span.end, ranges[i].end));
+              if (candidate !== undefined) { owner = candidate; break; }
+            }
+          }
+          if (owner === undefined) owner = indices[0];
+          if (owner !== undefined) appendRichSpan(parts[owner], span);
+          cursor = span.end;
+        }
+        plain(cursor, source.length);
+        return parts;
+      }
+
+      // Render each formula once per frozen side, even in drafts whose old segments cut through it.
+      function renderInlineDiffWithSegments(container, record, card, onSelectSeg) {
+        container.replaceChildren();
+        const segments = card.segments || [];
+        if (!segments.length) {
+          const frag = document.createDocumentFragment();
+          if (card.before) { const d = node('del'); renderRich(d, card.before); frag.append(d); }
+          if (card.after) { const ins = node('ins'); renderRich(ins, card.after); frag.append(ins); }
+          container.append(frag);
+          return;
+        }
+        const beforeRanges = segmentRanges(segments, 'before');
+        const afterRanges = segmentRanges(segments, 'after');
+        const beforeSpans = findRichSpans(card.before);
+        const afterSpans = findRichSpans(card.after);
+        const absorbed = new Map();
+        collectAbsorbedEqualIntervals(beforeRanges, beforeSpans, absorbed);
+        collectAbsorbedEqualIntervals(afterRanges, afterSpans, absorbed);
+        const before = splitRichSide(card.before, beforeRanges, beforeSpans, absorbed);
+        const after = splitRichSide(card.after, afterRanges, afterSpans, absorbed);
+        const frag = document.createDocumentFragment();
+        for (let idx = 0; idx < segments.length; idx++) {
+          const seg = segments[idx];
+          if (seg.kind === 'equal') {
+            frag.append(before[idx]);
+            continue;
+          }
+          const outer = node('span', 'seg-link');
+          outer.dataset.segId = seg.id;
+          outer.dataset.verdict = effectiveSegmentVerdict(record, card, seg.id);
+          if (state.activeSegId === seg.id) outer.classList.add('seg-active');
+          outer.title = '点击定位审批项 ' + card.id + '(' + seg.id.split('.').at(-1) + ')';
+          outer.addEventListener('click', (event) => {
+            event.stopPropagation();
+            onSelectSeg(seg.id, 'context');
+          });
+          outer.append(node('sup', 'seg-num', seg.id.split('.').at(-1)));
+
+          if (before[idx].hasChildNodes()) {
+            const d = node('del');
+            d.append(before[idx]);
+            outer.append(d);
+          }
+          if (after[idx].hasChildNodes()) {
+            const ins = node('ins');
+            ins.append(after[idx]);
+            outer.append(ins);
+          }
+          frag.append(outer);
+        }
+        container.append(frag);
+      }
+
+      // Quick 1-click button controls (replaces slow dropdown) + note + optional edit textarea
+      function textareaValue(source) { return source.replace(/\r\n?/g, '\n'); }
+
+      function applyTextareaEdit(source, value) {
+        // Textareas normalize CRLF on read. Keep source line endings outside the edit.
+        const previous = textareaValue(source);
+        if (previous === value) return source;
+        if (!source.includes('\r')) return value;
+        let start = 0;
+        let oldEnd = previous.length;
+        let newEnd = value.length;
+        while (start < oldEnd && start < newEnd && previous[start] === value[start]) start++;
+        while (oldEnd > start && newEnd > start && previous[oldEnd - 1] === value[newEnd - 1]) {
+          oldEnd--;
+          newEnd--;
+        }
+        function sourceOffset(offset) {
+          for (const match of source.matchAll(/\r\n/g)) {
+            if (match.index >= offset) break;
+            offset++;
+          }
+          return offset;
+        }
+        const newline = source.match(/\r\n?|\n/)[0];
+        return source.slice(0, sourceOffset(start)) + value.slice(start, newEnd).replaceAll('\n', newline)
+          + source.slice(sourceOffset(oldEnd));
+      }
+
+      function bindReviewEditor(input, record, update) {
+        let composing = false;
+        function commit() { if (!composing) update(input.value); }
+        input.addEventListener('compositionstart', () => { composing = true; });
+        input.addEventListener('compositionend', () => { composing = false; commit(); });
+        input.addEventListener('input', commit);
+        input.addEventListener('blur', () => void flush(record).catch(() => {}));
+        return (source) => {
+          const value = textareaValue(source);
+          if (!composing && input.value !== value) input.value = value;
+        };
+      }
+
+      function quickChoiceControls({ record, subject, read, write, editSource, openEdit, canToggle = () => true, onChoice }) {
+        const wrapper = node('div', 'stack');
+        const row = node('div', 'row');
+        const actions = node('div', 'quick-actions');
+        actions.setAttribute('role', 'group');
+        actions.setAttribute('aria-label', subject + '的决定');
+
+        const canEdit = Boolean(editSource || openEdit);
+        const keys = canEdit ? ['accept', 'reject', 'edit'] : ['accept', 'reject', 'pending'];
+        const buttons = new Map();
+        for (const key of keys) {
+          const btn = node('button', 'qbtn ' + key, key === 'edit' && openEdit ? '编辑整卡' : SHORT_STATUSES[key]);
+          btn.type = 'button';
+          btn.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (key === 'edit' && openEdit) { openEdit(); return; }
+            const choice = write();
+            const current = verdict(choice);
+            const next = canEdit && current === key && canToggle() ? 'pending' : key;
+            if (next === 'edit') choice.edited_text = editSource();
+            choice.status = next;
+            sync();
+            onChoice?.(next);
+            changed(record, true);
+            if (next === 'edit') textarea.focus({ preventScroll: true });
+          });
+          actions.append(btn);
+          buttons.set(key, btn);
+        }
+
+        const note = node('input', 'short-note');
+        note.type = 'text';
+        note.placeholder = '填写意见';
+        note.setAttribute('aria-label', subject + '的意见');
+
+        const edit = node('label', 'field');
+        const textarea = node('textarea');
+        textarea.rows = 3;
+        textarea.spellcheck = false;
+        edit.append(node('span', '', '自写文本（保留 Markdown / LaTeX 源码）'), textarea);
+        const syncText = bindReviewEditor(textarea, record, (value) => {
+          const choice = write();
+          const current = choice.edited_text ?? '';
+          const next = applyTextareaEdit(current, value);
+          if (next === current) return;
+          choice.edited_text = next;
+          changed(record);
+        });
+
+        function sync() {
+          const choice = read();
+          const cur = verdict(choice);
+          for (const [key, btn] of buttons) {
+            btn.setAttribute('aria-pressed', cur === key ? 'true' : 'false');
+          }
+          edit.hidden = cur !== 'edit' || !canToggle();
+          syncText(choice.edited_text ?? '');
+          if (note.value !== (choice.note || '')) note.value = choice.note || '';
+        }
+
+        note.addEventListener('input', () => { write().note = note.value; changed(record); });
+        note.addEventListener('blur', () => void flush(record).catch(() => {}));
+
+        row.append(actions);
+        if (canEdit) row.append(note);
+        wrapper.append(row);
+        if (editSource) wrapper.append(edit);
+        sync();
+        return { wrapper, sync };
+      }
+
+      function attachSplitter(resizer, splitEl) {
+        let dragging = false;
+        resizer.addEventListener('pointerdown', (e) => {
+          dragging = true;
+          resizer.classList.add('dragging');
+          resizer.setPointerCapture(e.pointerId);
+        });
+        resizer.addEventListener('pointermove', (e) => {
+          if (!dragging) return;
+          const rect = splitEl.getBoundingClientRect();
+          if (rect.width <= 0) return;
+          const pct = Math.min(72, Math.max(28, ((e.clientX - rect.left) / rect.width) * 100));
+          state.splitPct = Math.round(pct);
+          splitEl.style.setProperty('--split-left', state.splitPct + '%');
+        });
+        const stop = (e) => {
+          if (!dragging) return;
+          dragging = false;
+          resizer.classList.remove('dragging');
+          try { resizer.releasePointerCapture(e.pointerId); } catch {}
+        };
+        resizer.addEventListener('pointerup', stop);
+        resizer.addEventListener('pointercancel', stop);
+      }
+
+      function renderActiveCardWorkspace(record, card) {
+        const split = node('div', 'review-split');
+        split.dataset.layout = layoutKind();
+        split.style.setProperty('--split-left', state.splitPct + '%');
+
+        const readCard = () => knownDecision(record.reviewState.cards, card.id);
+        const writeCard = () => cardDecision(record, card.id);
+        const isWholeEdit = () => verdict(readCard()) === 'edit';
+        const changeSegments = (card.segments || []).filter((segment) => segment.kind !== 'equal');
+        function readSegmentText(segment) {
+          const choice = readCard();
+          const cardDefault = isWholeEdit() ? { status: resumableStatus(choice) } : choice;
+          return effectivePartText(segment, knownDecision(choice.segments || {}, segment.id), cardDefault, record.reviewState.overall);
+        }
+
+        // ---- Left / Top Pane: Overall comparison (NO per-segment list inside!) ----
+        const contextPane = node('section', 'pane context-pane');
+        contextPane.dataset.collapsed = layoutKind() === 'stacked' && state.contextCollapsed ? 'true' : 'false';
+        const ctxHead = node('div', 'pane-head');
+        const ctxTitle = node('h3', '', '修订 ' + card.id + (card.title ? ' · ' + card.title : ''));
+        const ctxControls = node('div', 'row');
+        const btnInline = node('button', 'qbtn', '行内对照');
+        const btnSide = node('button', 'qbtn', '原文/建议并排');
+        const btnDraft = node('button', 'qbtn', '改后成稿');
+        const btnSection = node('button', 'qbtn', '通读整节');
+        const viewButtons = { inline: btnInline, side: btnSide, draft: btnDraft, section: btnSection };
+        for (const button of Object.values(viewButtons)) button.type = 'button';
+        const btnCollapse = node('button', 'qbtn', state.contextCollapsed ? '展开总体对照' : '收起总体对照');
+        btnCollapse.type = 'button';
+        btnCollapse.id = 'toggle-context-collapse';
+        btnCollapse.hidden = layoutKind() !== 'stacked';
+        ctxControls.append(...Object.values(viewButtons), btnCollapse);
+        ctxHead.append(ctxTitle, ctxControls);
+
+        const ctxBody = node('div', 'pane-body');
+        const contextDetails = node('div', 'stack');
+        if (card.reason) {
+          const reason = node('p', 'document-note');
+          renderRich(reason, card.reason);
+          contextDetails.append(reason);
+        }
+        const compareHost = node('div', 'stack');
+        const draftHost = node('div', 'stack');
+        const sectionHost = node('div', 'stack');
+        const wholePreview = node('div', 'inline-box stack');
+        const wholeText = node('div', 'math-text');
+        const restoreNote = node('p', 'subtle', '旧草稿未记录进入整卡编辑前的状态，恢复时继承全局默认。');
+        const restoreButton = () => {
+          const button = node('button', 'qbtn', '恢复逐段编辑');
+          button.type = 'button';
+          button.addEventListener('click', () => {
+            resumeSegmentReview(writeCard());
+            closeDraftEditor();
+            changed(record, true);
+          });
+          return button;
+        };
+        const previewActions = node('div', 'row');
+        previewActions.append(restoreButton());
+        wholePreview.append(node('h3', '', '当前整卡自写定稿'), wholeText, restoreNote, previewActions);
+
+        const draftActions = node('div', 'row');
+        const btnWholeEdit = node('button', 'qbtn edit-whole-card', '编辑整卡');
+        const btnCrossEdit = node('button', 'qbtn', '编辑选区所在整卡');
+        const draftRestore = restoreButton();
+        const draftRestoreNote = restoreNote.cloneNode(true);
+        btnWholeEdit.type = btnCrossEdit.type = 'button';
+        btnWholeEdit.addEventListener('click', () => openDraftEditor());
+        btnCrossEdit.addEventListener('click', () => openDraftEditor());
+        btnCrossEdit.hidden = true;
+        draftActions.append(btnWholeEdit, btnCrossEdit, draftRestore);
+
+        const relatedSegments = node('div', 'row');
+        relatedSegments.hidden = true;
+        const draftBody = node('div', 'inline-box math-text');
+        const draftBefore = node('div');
+        const draftAfter = node('div');
+        const draftEditor = node('div', 'manuscript-editor stack');
+        draftEditor.hidden = true;
+        const draftLabel = node('label', 'field');
+        const draftTitle = node('span');
+        const draftInput = node('textarea');
+        draftInput.spellcheck = false;
+        const closeEditor = node('button', 'qbtn', '结束编辑');
+        closeEditor.type = 'button';
+        closeEditor.addEventListener('click', () => { closeDraftEditor(); btnWholeEdit.focus(); });
+        const editorActions = node('div', 'row');
+        editorActions.append(closeEditor);
+        draftLabel.append(draftTitle, draftInput);
+        draftEditor.append(draftLabel, editorActions);
+        draftBody.append(draftBefore, draftEditor, draftAfter);
+        draftHost.append(draftActions, draftRestoreNote, relatedSegments, draftBody);
+
+        let editing = null;
+        let draftSnapshot = null;
+        let sectionSnapshot = null;
+        let wholeSnapshot = null;
+        const syncDraftInput = bindReviewEditor(draftInput, record, (value) => {
+          if (!editing) return;
+          const current = editing.segment ? readSegmentText(editing.segment) : composeCard(record, card).source;
+          const next = applyTextareaEdit(current, value);
+          if (next === current) return;
+          if (editing.segment) {
+            const choice = segmentDecision(writeCard(), editing.segment.id);
+            choice.status = 'edit';
+            choice.edited_text = next;
+          } else {
+            startCardEdit(writeCard(), next);
+          }
+          changed(record);
+        });
+
+        function openDraftEditor(segment = null) {
+          if (segment) selectSegment(segment.id, 'context');
+          editing = { segment };
+          relatedSegments.hidden = true;
+          btnCrossEdit.hidden = true;
+          draftInput.rows = segment ? 3 : 9;
+          draftTitle.textContent = segment ? '编辑分段 ' + segment.id + ' · Markdown / LaTeX 源码'
+            : '编辑整卡 · Markdown / LaTeX 源码';
+          setCompareMode('draft');
+          draftInput.focus();
+        }
+
+        function closeDraftEditor() {
+          editing = null;
+          relatedSegments.hidden = true;
+          syncReading();
+        }
+
+        function selectDraftRun(segIds) {
+          if (segIds.length <= 1) {
+            openDraftEditor(changeSegments.find((segment) => segment.id === segIds[0]));
+            return;
+          }
+          relatedSegments.replaceChildren(node('span', 'subtle', '此公式或代码关联多个分段，选择要编辑的一处。'));
+          for (const id of segIds) {
+            const button = node('button', 'qbtn', '编辑分段 ' + id);
+            button.type = 'button';
+            button.addEventListener('click', () => openDraftEditor(changeSegments.find((segment) => segment.id === id)));
+            relatedSegments.append(button);
+          }
+          relatedSegments.hidden = false;
+          relatedSegments.querySelector('button')?.focus();
+        }
+
+        draftBody.addEventListener('pointerup', () => {
+          const selection = window.getSelection();
+          if (!selection?.rangeCount || selection.isCollapsed) { btnCrossEdit.hidden = true; return; }
+          const range = selection.getRangeAt(0);
+          const runs = [...draftBody.querySelectorAll('.draft-run')].filter((run) => range.intersectsNode(run));
+          const scopes = new Set(runs.map((run) => run.dataset.editScope));
+          const multiSegmentRun = runs.some((run) => {
+            const ids = (run.dataset.segIds || '').split('\n').filter(Boolean);
+            return ids.length > 1 || (ids.length >= 1 && run.dataset.editScope === 'card');
+          });
+          btnCrossEdit.hidden = scopes.size < 2 && !multiSegmentRun;
+        });
+
+        ctxBody.append(compareHost, draftHost, sectionHost, wholePreview, contextDetails);
+        addDetail(contextDetails, '原文与建议源码', '【原文】\n' + card.before + '\n\n【建议】\n' + card.after);
+        addDetail(contextDetails, '修改依据', card.evidence);
+        addDetail(contextDetails, '保护项', card.protected_item_ids);
+        addDetail(contextDetails, '审阅记录', card.review_notes);
+        contextPane.append(ctxHead, ctxBody);
+
+        // ---- Resizer ----
+        const resizer = node('div', 'split-resizer');
+        resizer.setAttribute('role', 'separator');
+        resizer.setAttribute('aria-orientation', 'vertical');
+        resizer.title = '拖动调整左右栏宽度';
+        attachSplitter(resizer, split);
+
+        // ---- Right / Bottom Pane: Card overall + per-segment approval ----
+        const approvalPane = node('section', 'pane approval-pane');
+        const appHead = node('div', 'pane-head');
+        const appTitle = node('h3', '', changeSegments.length ? `逐段审批 · ${changeSegments.length} 处` : '本条审批');
+        const appHeadBtns = node('div', 'row');
+        const batchAccept = node('button', 'qbtn accept', '整卡接受');
+        const batchReject = node('button', 'qbtn reject', '整卡保留');
+        const filterBtn = node('button', 'qbtn', state.pendingOnly ? '显示全部' : '只看未处理');
+        batchAccept.type = batchReject.type = filterBtn.type = 'button';
+        filterBtn.setAttribute('aria-pressed', state.pendingOnly ? 'true' : 'false');
+        filterBtn.hidden = changeSegments.length === 0;
+        appHeadBtns.append(batchAccept, batchReject, filterBtn);
+        appHead.append(appTitle, appHeadBtns);
+
+        const appBody = node('div', 'pane-body');
+
+        // Card-level decision control
+        const cardControlBox = node('div', 'stack');
+        const cardControl = quickChoiceControls({
+          record, subject: '修订 ' + card.id,
+          read: readCard, write: writeCard,
+          openEdit: () => openDraftEditor(),
+          onChoice: () => {
+            delete writeCard().resume_status;
+            closeDraftEditor();
+          },
+        });
+        cardControlBox.append(node('span', 'subtle', '整卡决定（对未单独指定的分段生效）'), cardControl.wrapper);
+
+        if (record.session.review.paper?.can_export_local_rework && card.source_id != null) {
+          const label = node('label', 'row');
+          const checkbox = node('input');
+          checkbox.type = 'checkbox';
+          checkbox.checked = record.reviewState.rework_items.includes(card.id) || record.reviewState.rework_items.includes(card.source_id);
+          checkbox.addEventListener('change', () => {
+            const items = new Set(record.reviewState.rework_items);
+            items.delete(card.source_id);
+            if (checkbox.checked) items.add(card.id);
+            else items.delete(card.id);
+            record.reviewState.rework_items = [...items];
+            changed(record, true);
+          });
+          label.append(checkbox, node('span', '', '选入局部返工'));
+          cardControlBox.append(label);
+        }
+        appBody.append(cardControlBox);
+
+        // Per-segment list with formula context fallback for legacy cut formulas
+        const beforeMathSpans = findRichSpans(card.before).filter((s) => s.kind === 'math');
+        const afterMathSpans = findRichSpans(card.after).filter((s) => s.kind === 'math');
+        const beforeRanges = segmentRanges(card.segments, 'before');
+        const afterRanges = segmentRanges(card.segments, 'after');
+
+        const segEntries = [];
+        const segList = node('div', 'segments');
+
+        function selectSegment(segId, source) {
+          state.activeSegId = segId;
+          syncSelection();
+          if (source === 'context') {
+            const target = segEntries.find((e) => e.segment.id === segId);
+            if (target) {
+              if (target.row.hidden) {
+                state.pendingOnly = false;
+                filterBtn.textContent = '只看未处理';
+                filterBtn.setAttribute('aria-pressed', 'false');
+                syncAllSegments();
+              }
+              target.row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+          } else if (source === 'approval') {
+            if (layoutKind() === 'stacked' && state.contextCollapsed) {
+              state.contextCollapsed = false;
+              syncResponsiveLayout();
+            }
+            const readingHost = ui.renderedCompareMode === 'draft' ? draftBody : compareHost;
+            const target = readingHost.querySelector('.seg-active');
+            if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        }
+
+        function crossingFormula(spans, start, end) {
+          if (end <= start) return null;
+          return spans.find((sp) => sp.start < end && sp.end > start && (sp.start < start || sp.end > end));
+        }
+
+        if (changeSegments.length) {
+          const allSegs = card.segments || [];
+          for (let idx = 0; idx < allSegs.length; idx++) {
+            const segment = allSegs[idx];
+            if (segment.kind === 'equal') continue;
+            const row = node('section', 'segment');
+            row.dataset.segId = segment.id;
+            if (state.activeSegId === segment.id) row.classList.add('seg-active');
+
+            const head = node('div', 'row spread');
+            const label = card.id + '(' + segment.id.split('.').at(-1) + ')';
+            const titleBtn = node('button', 'seg-title-btn', label);
+            titleBtn.type = 'button';
+            titleBtn.title = '点击在左侧正文定位本处';
+            titleBtn.addEventListener('click', () => selectSegment(segment.id, 'approval'));
+            const hint = node('span', 'segment-state subtle');
+            head.append(titleBtn, hint);
+
+            // Show full formula context if a legacy draft sliced inside a math span
+            const cutB = crossingFormula(beforeMathSpans, beforeRanges[idx].start, beforeRanges[idx].end);
+            const cutA = crossingFormula(afterMathSpans, afterRanges[idx].start, afterRanges[idx].end);
+            const ctxNotes = [];
+            if (cutB || cutA) {
+              const box = node('div', 'formula-ctx stack');
+              box.append(node('span', 'subtle', '完整公式上下文（旧草稿原子分段）'));
+              if (cutB) {
+                const line = node('div', 'math-text');
+                line.append(node('span', 'subtle', '原式：'));
+                appendFormula(line, cutB.original, cutB.expression, cutB.display);
+                box.append(line);
+              }
+              if (cutA && (!cutB || cutA.original !== cutB.original)) {
+                const line = node('div', 'math-text');
+                line.append(node('span', 'subtle', '新式：'));
+                appendFormula(line, cutA.original, cutA.expression, cutA.display);
+                box.append(line);
+              }
+              ctxNotes.push(box);
+            }
+
+            // Compact before/after snippet for this segment
+            const snippet = node('div', 'comparison compact');
+            const beforePane = node('div', 'version before');
+            beforePane.append(node('span', 'label', '原文'));
+            const beforeMath = node('div', 'math-text');
+            if (segment.before) { const d = node('del'); renderRich(d, segment.before); beforeMath.append(d); }
+            else beforeMath.append(node('span', 'empty-version', '空'));
+            beforePane.append(beforeMath);
+
+            const afterPane = node('div', 'version after');
+            afterPane.append(node('span', 'label', '建议'));
+            const afterMath = node('div', 'math-text');
+            if (segment.after) { const ins = node('ins'); renderRich(ins, segment.after); afterMath.append(ins); }
+            else afterMath.append(node('span', 'empty-version', '空'));
+            afterPane.append(afterMath);
+            snippet.append(beforePane, afterPane);
+
+            const controls = quickChoiceControls({
+              record, subject: '分段 ' + segment.id,
+              read: () => knownDecision(readCard().segments || {}, segment.id),
+              write: () => segmentDecision(writeCard(), segment.id),
+              editSource: () => readSegmentText(segment),
+              canToggle: () => !isWholeEdit(),
+              onChoice: () => {
+                if (isWholeEdit()) closeDraftEditor();
+                resumeSegmentReview(writeCard());
+                selectSegment(segment.id, 'approval');
+              },
+            });
+
+            row.addEventListener('click', (event) => {
+              if (event.target.closest('button, input, textarea, select')) return;
+              selectSegment(segment.id, 'approval');
+            });
+
+            row.append(head, ...ctxNotes, snippet, controls.wrapper);
+            segList.append(row);
+            segEntries.push({ segment, sync: controls.sync, row, hint });
+          }
+          appBody.append(segList);
+        }
+        approvalPane.append(appHead, appBody);
+
+        function syncSelection() {
+          for (const el of compareHost.querySelectorAll('.seg-link')) {
+            el.classList.toggle('seg-active', el.dataset.segId === state.activeSegId);
+          }
+          for (const el of draftBody.querySelectorAll('.draft-run[data-seg-id]')) {
+            el.classList.toggle('seg-active', el.dataset.segIds.split('\n').includes(state.activeSegId));
+          }
+          for (const { row, segment } of segEntries) row.classList.toggle('seg-active', segment.id === state.activeSegId);
+        }
+
+        function syncReading() {
+          const mode = ui.renderedCompareMode;
+          const whole = isWholeEdit();
+          const legacyWhole = whole && !Object.hasOwn(readCard(), 'resume_status');
+          const comparing = mode === 'inline' || mode === 'side';
+          wholePreview.hidden = !whole || !comparing;
+          restoreNote.hidden = draftRestoreNote.hidden = !legacyWhole;
+          draftRestore.hidden = !whole;
+          if (!wholePreview.hidden) {
+            const text = readCard().edited_text ?? '';
+            if (wholeSnapshot !== text) {
+              renderRich(wholeText, text || '（整卡自写为空）');
+              wholeSnapshot = text;
+            }
+          }
+          if (mode === 'draft') {
+            const composition = composeCard(record, card);
+            const editSegId = editing?.segment?.id;
+            if (editing) syncDraftInput(editing.segment ? readSegmentText(editing.segment) : composition.source);
+            draftEditor.hidden = !editing;
+            const next = JSON.stringify([editSegId, composition.source, composition.ranges.map(({ end }) => end)]);
+            if (next !== draftSnapshot) {
+              renderDraftSource(draftBefore, draftAfter, composition, editSegId, selectDraftRun);
+              draftSnapshot = next;
+              btnCrossEdit.hidden = true;
+            }
+          } else if (mode === 'section') {
+            const composition = composeSection(record);
+            const next = JSON.stringify(composition);
+            if (next !== sectionSnapshot) {
+              renderSectionReading(sectionHost, composition, (cardId) => {
+                state.selectedCardId = cardId;
+                state.activeSegId = null;
+                state.contextCollapsed = false;
+                state.compareModeOverride = 'draft';
+                renderCardsArea();
+                $('cards').querySelector('.edit-whole-card')?.focus();
+              });
+              sectionSnapshot = next;
+            }
+          }
+          syncSelection();
+        }
+
+        let frozenMode = null;
+        const ui = {
+          renderedCompareMode: null,
+          renderContextComparison(mode) {
+            ui.renderedCompareMode = mode;
+            for (const [key, button] of Object.entries(viewButtons)) button.setAttribute('aria-pressed', mode === key);
+            ctxTitle.textContent = mode === 'section' ? '通读整节' : '修订 ' + card.id + (card.title ? ' · ' + card.title : '');
+            const comparing = mode === 'inline' || mode === 'side';
+            compareHost.hidden = contextDetails.hidden = !comparing;
+            draftHost.hidden = mode !== 'draft';
+            sectionHost.hidden = mode !== 'section';
+            if (comparing && mode !== frozenMode) renderFrozenComparison(mode);
+            ui.syncVisuals();
+            requestAnimationFrame(reportSize);
+          },
+          syncVisuals() {
+            cardControl.sync();
+            syncAllSegments();
+            for (const el of compareHost.querySelectorAll('.seg-link')) {
+              el.dataset.verdict = effectiveSegmentVerdict(record, card, el.dataset.segId);
+            }
+            syncReading();
+          },
+        };
+
+        function renderFrozenComparison(mode) {
+          frozenMode = mode;
+          if (mode === 'inline') {
+            const box = node('div', 'inline-box math-text');
+            renderInlineDiffWithSegments(box, record, card, selectSegment);
+            compareHost.replaceChildren(box);
+          } else {
+            const pair = node('div', 'comparison');
+            for (const [side, label] of [['before', '原文'], ['after', '建议']]) {
+              const pane = node('div', 'version ' + side);
+              const body = node('div', 'math-text');
+              renderFullSideWithSegments(body, card[side], card.segments, side, record, card, selectSegment);
+              pane.append(node('span', 'label', label), body);
+              pair.append(pane);
+            }
+            compareHost.replaceChildren(pair);
+          }
+        }
+
+        function syncAllSegments() {
+          const cardChoice = readCard();
+          const inherited = verdict(cardChoice);
+          const defaultStatus = inherited === 'pending' ? verdict(record.reviewState.overall) : inherited;
+          let pendingCount = 0;
+          for (const entry of segEntries) {
+            entry.sync();
+            const sub = knownDecision(cardChoice.segments || {}, entry.segment.id);
+            const subStatus = verdict(sub);
+            const eff = effectiveSegmentVerdict(record, card, entry.segment.id);
+            entry.row.dataset.verdict = eff;
+            entry.row.dataset.inherited = defaultStatus !== 'pending' ? 'true' : 'false';
+            entry.hint.textContent = inherited === 'edit' ? '沿用整卡自写（点下方可恢复逐段）'
+              : defaultStatus === 'reject' && subStatus === 'pending' ? '继承：保留原文'
+              : defaultStatus === 'accept' && subStatus === 'pending' ? '继承：接受建议'
+              : subStatus === 'pending' ? '待定' : '';
+            entry.hint.hidden = !entry.hint.textContent;
+            const hide = state.pendingOnly && eff !== 'pending' && entry.segment.id !== state.activeSegId;
+            entry.row.hidden = hide;
+            if (eff === 'pending') pendingCount++;
+          }
+          appTitle.textContent = changeSegments.length
+            ? (state.pendingOnly ? `逐段审批 · 待定 ${pendingCount}/${changeSegments.length} 处` : `逐段审批 · ${changeSegments.length} 处`)
+            : '本条审批';
+        }
+
+        function setCompareMode(mode) {
+          state.compareModeOverride = mode;
+          state.contextCollapsed = false;
+          syncResponsiveLayout();
+          ui.renderContextComparison(mode);
+        }
+        for (const [mode, button] of Object.entries(viewButtons)) {
+          button.addEventListener('click', () => setCompareMode(mode === 'section' && ui.renderedCompareMode === mode ? 'draft' : mode));
+        }
+        btnCollapse.addEventListener('click', () => { state.contextCollapsed = !state.contextCollapsed; syncResponsiveLayout(); });
+        batchAccept.addEventListener('click', () => {
+          const choice = writeCard();
+          choice.status = 'accept';
+          delete choice.resume_status;
+          for (const sub of Object.values(choice.segments)) sub.status = 'pending';
+          closeDraftEditor();
+          changed(record, true);
+        });
+        batchReject.addEventListener('click', () => {
+          const choice = writeCard();
+          choice.status = 'reject';
+          delete choice.resume_status;
+          for (const sub of Object.values(choice.segments)) sub.status = 'pending';
+          closeDraftEditor();
+          changed(record, true);
+        });
+        filterBtn.addEventListener('click', () => {
+          state.pendingOnly = !state.pendingOnly;
+          filterBtn.textContent = state.pendingOnly ? '显示全部' : '只看未处理';
+          filterBtn.setAttribute('aria-pressed', state.pendingOnly ? 'true' : 'false');
+          syncAllSegments();
+        });
+
+        ui.renderContextComparison(effectiveCompareMode());
+        state.cardUi = ui;
+
+        split.append(contextPane, resizer, approvalPane);
+        return split;
+      }
+
+      function renderCardsArea() {
+        const record = state.active;
+        const container = $('cards');
+        container.replaceChildren();
+        state.cardUi = null;
+        if (!record) return;
+        const allCards = record.session.review.cards;
+        if (!allCards.length) {
+          container.append(node('p', 'panel subtle', '材料中没有逐项修订。'));
+          if (record.session.review.paper || record.session.review.reference_section) {
+            const section = node('section', 'panel stack');
+            const reading = node('div', 'stack');
+            section.append(node('h3', '', '通读整节'), reading);
+            renderSectionReading(reading, composeSection(record));
+            container.append(section);
+          }
+        } else {
+          if (!allCards.some((c) => c.id === state.selectedCardId)) {
+            state.selectedCardId = allCards[0].id;
+            state.activeSegId = null;
+          }
+          const workspace = node('div', 'review-workspace');
+          if (allCards.length > 1) {
+            const nav = node('nav', 'panel card-nav');
+            nav.setAttribute('aria-label', '修订条目切换');
+            const pills = node('div', 'card-pills');
+            for (const item of allCards) {
+              const pill = node('button', 'card-pill');
+              pill.type = 'button';
+              pill.setAttribute('aria-current', item.id === state.selectedCardId ? 'true' : 'false');
+              const prog = cardProgress(record, item);
+              const badge = node('span', 'pill-badge', prog.completed ? '✓' : `${prog.done}/${prog.total}`);
+              badge.dataset.cardBadge = item.id;
+              pill.append(node('span', '', '修订 ' + item.id), badge);
+              pill.addEventListener('click', () => {
+                if (state.selectedCardId === item.id) return;
+                state.selectedCardId = item.id;
+                state.activeSegId = null;
+                renderCardsArea();
+              });
+              pills.append(pill);
+            }
+            const idx = allCards.findIndex((c) => c.id === state.selectedCardId);
+            const prevBtn = node('button', 'qbtn', '← 上一项');
+            const nextBtn = node('button', 'qbtn', '下一项 →');
+            prevBtn.type = nextBtn.type = 'button';
+            prevBtn.disabled = idx <= 0;
+            nextBtn.disabled = idx >= allCards.length - 1;
+            prevBtn.addEventListener('click', () => {
+              if (idx > 0) { state.selectedCardId = allCards[idx - 1].id; state.activeSegId = null; renderCardsArea(); }
+            });
+            nextBtn.addEventListener('click', () => {
+              if (idx < allCards.length - 1) { state.selectedCardId = allCards[idx + 1].id; state.activeSegId = null; renderCardsArea(); }
+            });
+            nav.append(pills, prevBtn, nextBtn);
+            workspace.append(nav);
+          }
+          const activeCard = allCards.find((c) => c.id === state.selectedCardId) || allCards[0];
+          workspace.append(renderActiveCardWorkspace(record, activeCard));
+          container.append(workspace);
+        }
+        if (record.session.review.reference_section || record.session.review.review_notes) {
+          const notes = node('section', 'panel stack');
+          addDetail(notes, '参考稿源码', record.session.review.reference_section);
+          addDetail(notes, '全稿审阅记录', record.session.review.review_notes);
+          container.append(notes);
+        }
+        updateCounts();
+        requestAnimationFrame(reportSize);
+      }
+
+      function renderReview() {
+        const record = state.active;
+        if (!record) return;
+        const { session, reviewState } = record;
+        $('review').hidden = false;
+        $('review-title').textContent = session.title || '未命名审阅';
+        $('overall-note').value = reviewState.overall.note;
+        $('feedback-prefix').value = reviewState.prefix;
+        $('feedback-mode').value = reviewState.mode;
+        $('rework-instruction').value = reviewState.rework_instruction;
+        $('export-fallback').hidden = true;
+        const overall = quickChoiceControls({
+          record, subject: '全局默认',
+          read: () => reviewState.overall, write: () => reviewState.overall,
+        });
+        $('overall-choice').replaceChildren(overall.wrapper);
+        const paper = session.review.paper;
+        $('origin').hidden = !paper;
+        $('origin').textContent = paper ? [
+          '论文闸门副本 · 只读来源', paper.section_id, paper.sequence != null ? '第 ' + paper.sequence + ' 轮' : '',
+          { section: '完整区段', fragments: '仅修订片段', reference_only: '参考稿' }[paper.final_text_scope],
+        ].filter(Boolean).join(' · ') : '';
+        $('download-rework').hidden = !paper?.can_export_local_rework;
+        $('download-final').textContent = {
+          section: '下载完整定稿 JSON', fragments: '下载定稿片段 JSON', reference_only: '下载参考稿 JSON',
+        }[paper?.final_text_scope] || '下载定稿 JSON';
+        const decisionsButton = document.querySelector('[data-export="decisions"]');
+        decisionsButton.hidden = !paper?.can_export_decisions;
+        renderCardsArea();
+        renderPreview();
+        updateCounts();
+        saveStatus();
+        showView(state.view);
+      }
+
+      function showView(view) {
+        state.view = view;
+        const showCards = view === 'cards';
+        $('view-cards').setAttribute('aria-pressed', showCards);
+        $('view-results').setAttribute('aria-pressed', !showCards);
+        $('cards').hidden = !showCards;
+        $('rework').hidden = !showCards || !state.active?.session.review.paper?.can_export_local_rework;
+        $('outputs').hidden = showCards;
+        requestAnimationFrame(reportSize);
+      }
+
+      async function loadSession(id, skipFlush = false) {
+        if (!skipFlush) await flush();
+        const payload = await callTool('app_read_redline_review', id ? { session_id: id } : {});
+        await openPayload(payload, true, skipFlush);
+      }
+
+      async function importSource(source, title) {
+        if (!source.trim()) throw new Error('请先粘贴或选择要审阅的材料。');
+        await flush();
+        const input = { source };
+        if (title?.trim()) input.title = title.trim();
+        await openPayload(await callTool('app_import_redline_review', input));
+        notice('已打开审阅材料。');
+      }
+
+      function setPaperSessions(items) {
+        state.paper = Array.isArray(items) ? items : [];
+        const select = $('paper-list');
+        select.replaceChildren(new Option(state.paper.length ? '选择论文待审或历史闸门' : '暂无可打开的论文闸门', ''));
+        state.paper.forEach((item, index) => {
+          const label = item.label || [item.section_id, '第 ' + item.sequence + ' 轮'].filter(Boolean).join(' · ');
+          select.add(new Option((item.pending ? '待审' : '历史') + ' · ' + label, String(index)));
+        });
+        select.hidden = false;
+        $('open-paper').hidden = !state.paper.length;
+        updateEnabled();
+      }
+
+      async function copyText(text) {
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          const originalFocus = document.activeElement;
+          const box = node('textarea');
+          box.value = text;
+          box.style.cssText = 'position:fixed;left:0;top:0;opacity:0;width:1px;height:1px;';
+          document.body.append(box);
+          box.select();
+          try { copied = document.execCommand('copy'); } finally {
+            box.remove();
+            originalFocus?.focus({ preventScroll: true });
+          }
+        }
+        if (!copied) throw new Error('宿主未开放剪贴板。可在文本框或源码区手动复制。');
+        notice('已复制。');
+      }
+
+      async function exportCurrent() {
+        const record = state.active;
+        await flush(record);
+        const exported = await callTool('export_redline_feedback', { session_id: record.session.session_id });
+        if (!exported || typeof exported.final_text !== 'string' || typeof exported.feedback !== 'string') {
+          throw new Error('工具没有返回有效的审阅结果。');
+        }
+        if (typeof exported.revision === 'number' && exported.revision !== record.revision) {
+          record.error = '版本冲突';
+          saveStatus();
+          throw new Error('另一处视图已更新此草稿，请先点击「重新读取已保存版本」确认当前内容后再发送或导出。');
+        }
+        return exported;
+      }
+
+      async function downloadJson(data, kind) {
+        const text = JSON.stringify(data, null, 2) + '\n';
+        const name = 'redline-' + kind + '.json';
+        $('export-json').value = text;
+        $('export-fallback').hidden = false;
+        if (state.caps.downloadFile) {
+          const response = await rpc('ui/download-file', {
+            contents: [{ type: 'resource', resource: { uri: 'file:///' + name, mimeType: 'application/json', text } }],
+          });
+          if (response?.isError) throw new Error('宿主未完成下载，可复制导出的 JSON。');
+          notice('已请求下载 ' + name + '。');
+          return;
+        }
+        const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+        const link = node('a');
+        link.download = name;
+        link.href = url;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        notice('已生成 ' + name + '。');
+      }
+
+      async function exportFile(kind) {
+        const exported = await exportCurrent();
+        if (kind === 'review') {
+          await downloadJson(exported, kind);
+        } else if (kind === 'decisions') {
+          if (!exported.decisions) throw new Error(exported.decisions_error || '当前材料没有可用的逐项决定。');
+          await downloadJson({ decisions: exported.decisions }, kind);
+        } else if (kind === 'final_text') {
+          const scope = exported.paper?.final_text_scope;
+          const data = { final_text: exported.final_text };
+          if (scope === 'section') data.mode = 'section_merge';
+          else if (scope) data.final_text_scope = scope;
+          await downloadJson(data, kind);
+        } else {
+          if (!exported.local_rework) throw new Error(exported.local_rework_error || '请先选择返工条款并填写返工要求。');
+          await downloadJson(exported.local_rework, kind);
+        }
+      }
+
+      async function send(method) {
+        const visibleFeedback = $('feedback-draft').value;
+        const result = await exportCurrent();
+        if (result.feedback !== visibleFeedback) {
+          state.active.error = '版本不一致';
+          saveStatus();
+          throw new Error('当前面板显示的反馈与已保存版本不一致，请先重新读取或确认后再发送。');
+        }
+        if (!result.feedback.trim()) throw new Error('反馈文本为空。');
+        const params = { content: [{ type: 'text', text: result.feedback }] };
+        if (method === 'ui/message') params.role = 'user';
+        const response = await rpc(method, params);
+        if (response?.isError) throw new Error('宿主未接收反馈，可复制反馈。');
+        notice(method === 'ui/message' ? '反馈已发送到对话。' : '反馈已加入对话上下文。');
+      }
+
+      function bindField(id, update) {
+        const input = $(id);
+        input.addEventListener('input', () => {
+          const record = state.active;
+          if (!record) return;
+          update(record.reviewState, input.value);
+          changed(record, input.tagName === 'SELECT');
+        });
+        input.addEventListener('blur', () => void flush().catch(() => {}));
+      }
+
+      $('import-text').addEventListener('click', () => void action(() => importSource($('source-text').value, $('source-title').value)));
+      $('choose-file').addEventListener('click', () => $('source-file').click());
+      $('source-file').addEventListener('change', () => {
+        const file = $('source-file').files[0];
+        $('source-file').value = '';
+        if (!file) return;
+        void action(async () => {
+          const bytes = await file.arrayBuffer();
+          const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          await importSource(source, $('source-title').value || file.name);
+        });
+      });
+      $('saved-picker').addEventListener('change', updateEnabled);
+      $('restore').addEventListener('click', () => void action(() => loadSession($('saved-picker').value)));
+      $('fetch-paper').addEventListener('click', () => void action(async () => {
+        setPaperSessions((await callTool('app_list_redline_paper_sessions')).sessions);
+      }));
+      $('paper-list').addEventListener('change', updateEnabled);
+      $('open-paper').addEventListener('click', () => void action(async () => {
+        const item = state.paper[Number($('paper-list').value)];
+        if (!item) return;
+        await flush();
+        const args = { session_id: item.session_id };
+        if (item.pending && item.checkpoint_id) args.checkpoint_id = item.checkpoint_id;
+        await openPayload(await callTool('app_import_redline_paper_session', args), true);
+        notice('已打开论文闸门副本。');
+      }));
+      $('save-now').addEventListener('click', () => void action(async () => {
+        await flush();
+        notice('审阅决定已保存。');
+      }));
+      $('view-cards').addEventListener('click', () => showView('cards'));
+      $('view-results').addEventListener('click', () => showView('results'));
+      $('reload-saved').addEventListener('click', () => void action(async () => {
+        const old = state.active;
+        clearTimeout(old.timer);
+        setJournal(old);
+        await loadSession(old.session.session_id, true);
+      }));
+      $('recover-draft').addEventListener('click', () => {
+        const record = state.active;
+        if (!record?.recovery) return;
+        record.reviewState = normalizeState(record.recovery);
+        record.recovery = null;
+        renderReview();
+        changed(record, true);
+      });
+      bindField('overall-note', (draft, value) => { draft.overall.note = value; });
+      bindField('feedback-prefix', (draft, value) => { draft.prefix = value; });
+      bindField('feedback-mode', (draft, value) => { draft.mode = value; });
+      bindField('feedback-draft', (draft, value) => { draft.feedback_draft = value; });
+      bindField('rework-instruction', (draft, value) => { draft.rework_instruction = value; });
+      $('reset-feedback').addEventListener('click', () => {
+        const record = state.active;
+        record.reviewState.feedback_draft = null;
+        changed(record, true);
+      });
+      $('feedback-reading').addEventListener('toggle', renderPreview);
+      $('copy-feedback').addEventListener('click', () => void action(() => copyText($('feedback-draft').value)));
+      $('copy-final').addEventListener('click', () => void action(() => copyText($('final-raw').textContent)));
+      $('copy-export').addEventListener('click', () => void action(() => copyText($('export-json').value)));
+      $('send-message').addEventListener('click', () => void action(() => send('ui/message')));
+      $('send-context').addEventListener('click', () => void action(() => send('ui/update-model-context')));
+      for (const button of document.querySelectorAll('[data-export]')) {
+        button.addEventListener('click', () => void action(() => exportFile(button.dataset.export)));
+      }
+
+      let requestedId = '';
+      let pushVersion = 0;
+      window.addEventListener('message', (event) => {
+        if (event.source !== window.parent || event.data?.jsonrpc !== '2.0') return;
+        const message = event.data;
+        if (message.id !== undefined && !message.method) {
+          const pending = requests.get(message.id);
+          if (!pending) return;
+          requests.delete(message.id);
+          clearTimeout(pending.timer);
+          if (message.error) pending.reject(new Error(message.error.message || '宿主调用失败。'));
+          else pending.resolve(message.result);
+          return;
+        }
+        if (message.method === 'ping' && message.id !== undefined) post({ id: message.id, result: {} });
+        if (message.method === 'ui/notifications/host-context-changed') applyHostContext(message.params);
+        if (message.method === 'ui/notifications/tool-input' && message.params?.arguments?.session_id) {
+          requestedId = message.params.arguments.session_id;
+        }
+        if (message.method === 'ui/notifications/tool-result') {
+          const payload = payloadOf(message.params);
+          if (payload?.session) {
+            pushVersion++;
+            void openPayload(payload).then(async () => {
+              if (payload.sessions?.length) return;
+              const id = payload.session.session_id;
+              const result = await callTool('app_read_redline_review', { session_id: id });
+              if (state.active?.session.session_id === id) setSessions(result.sessions);
+            }).catch((error) => notice(error.message, true));
+          } else if (payload?.error) notice(payload.error, true);
+        }
+        if (message.method === 'ui/resource-teardown' && message.id !== undefined) {
+          void flush().catch(() => {}).finally(() => post({ id: message.id, result: {} }));
+        }
+      });
+      window.addEventListener('pagehide', () => void flush().catch(() => {}));
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') void flush().catch(() => {});
+      });
+      if (typeof ResizeObserver === 'function') new ResizeObserver(reportSize).observe(document.querySelector('main'));
+      window.addEventListener('resize', () => {
+        syncResponsiveLayout();
+        reportSize();
+      });
+
+      async function boot() {
+        updateEnabled();
+        try {
+          const response = await rpc('ui/initialize', {
+            protocolVersion: PROTOCOL_VERSION,
+            appInfo: { name: 'AgentBridge Redline Review', version: '2.0.0' },
+            appCapabilities: {},
+          }, 12000);
+          state.caps = response?.hostCapabilities || {};
+          state.connected = true;
+          applyHostContext(response?.hostContext);
+          post({ method: 'ui/notifications/initialized', params: {} });
+          updateEnabled();
+          syncResponsiveLayout();
+          reportSize();
+          if (state.active) return;
+          const version = pushVersion;
+          const payload = await callTool('app_read_redline_review', requestedId ? { session_id: requestedId } : {});
+          if (version === pushVersion && !state.active) await openPayload(payload);
+          if (!state.active) $('save-status').textContent = '已连接';
+        } catch (error) {
+          notice(error.message, true);
+          $('save-status').textContent = state.connected ? '读取失败' : '连接失败';
+        }
+      }
+
+      void boot();
+    })();
+  </script>
+</body>
+</html>

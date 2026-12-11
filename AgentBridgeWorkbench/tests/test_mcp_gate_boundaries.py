@@ -111,27 +111,23 @@ class MCPGateBoundaryTests(unittest.TestCase):
         self.assertEqual(self.decide(pending)["status"], "completed")
         self.assertEqual(self.applied, ["apply_fixture"])
 
-    def test_core_truncation_requires_exact_checkpoint_digest_before_apply(self):
+    def test_core_truncation_preserves_full_session_preview_without_digest_friction(self):
         self.preview["final_text"] = "终" * 4200 + "完整定稿末尾"
         pending = self.start()
-        other = self.start()
         summary = self.snapshot(pending)
         self.assertTrue(summary["preview_core_truncated"])
         self.assertTrue(summary["preview_baseline_text_folded"])
         self.assertNotIn("完整定稿末尾", summary["preview"])
         self.assertNotIn("full_preview_sha256", summary)
+        self.assertNotIn("full_preview_sha256", pending)
 
-        for proof in ({}, {"full_preview_sha256": "0" * 64},
-                      {"full_preview_sha256": other["full_preview_sha256"]}):
-            blocked = self.decide(pending, error=True, **proof)
-            self.assertIn("Approval preview is truncated", blocked["error"])
-            self.assertEqual(self.snapshot(pending)["checkpoint_id"], pending["checkpoint_id"])
-            self.assertEqual(self.applied, [])
-        self.assertTrue(self.call("resume_flow", error=True, session_id=pending["session_id"], decision="approve"))
+        # Stale checkpoint ID is still rejected; no 64-char preview hash is required or emitted.
+        self.assertTrue(self.call("resume_flow", error=True, session_id=pending["session_id"],
+                                  checkpoint_id="stale", decision="approve"))
         full = self.call("get_session", session_id=pending["session_id"])
         self.assertEqual(full["preview"], self.preview)
-        self.assertEqual(full["full_preview_sha256"], pending["full_preview_sha256"])
-        resumed = self.decide(pending, full_preview_sha256=full["full_preview_sha256"])
+        self.assertNotIn("full_preview_sha256", full)
+        resumed = self.decide(pending)
         self.assertEqual(resumed["status"], "completed")
         self.assertEqual(self.applied, ["apply_fixture"])
 

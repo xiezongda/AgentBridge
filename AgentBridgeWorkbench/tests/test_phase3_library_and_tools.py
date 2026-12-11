@@ -31,6 +31,7 @@ from workbench.workflow_v3 import validate_workflow_v3
 ZOTERO = "zotero_obsidian_live"
 RESEARCH = "research_project_flow"
 ENGINEERING = "engineering_build_flow"
+ENGINEERING_ASTRA_FIRST = "engineering_build_astra_first_flow"
 RUN_ID = "a123bc"
 INTENT = {
     "name": "Summarize a review", "goal": "Assemble a traceable review summary",
@@ -121,6 +122,8 @@ class Phase3Tests(unittest.TestCase):
             self.assertEqual({row["name"]: row["side_effect"] for row in result["tools"]}, {
                 "zotero_status": "read_only", "zotero_inventory": "read_only", "zotero_recall": "read_only",
                 "zotero_extract_preview": "read_only", "zotero_apply": "workspace_edit", "run_verifier": "read_only",
+                "paper_style_collect": "read_only", "paper_style_preview": "read_only",
+                "paper_style_write": "workspace_edit",
             })
             settings = {"zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)}
             status, _ = self.http(port, "PUT", "/api/tools/settings", {
@@ -252,7 +255,8 @@ class Phase3Tests(unittest.TestCase):
             self.assertIn("[redacted]", message)
 
     def test_05_seeded_flows_validate_and_legacy_catalog_stays_legacy(self):
-        expected = {"zotero_v3_gated", ZOTERO, RESEARCH, ENGINEERING}
+        expected = {"zotero_v3_gated", ZOTERO, RESEARCH, "research_project_dual_audit_flow",
+                    ENGINEERING, ENGINEERING_ASTRA_FIRST, "paper_style_profile_flow"}
         flows = SessionRuntime(self.store, self.registry).list_flows()
         self.assertEqual({flow["id"] for flow in flows if flow["format_version"] == 3}, expected)
         self.assertEqual({flow["id"] for flow in self.store.list_templates()}, {
@@ -343,6 +347,7 @@ class Phase3Tests(unittest.TestCase):
         self.assertIn("run_tests", completed_nodes(engineering))
 
     def test_09_intent_autosaves_on_http_and_mcp_and_accepts_explicit_preview(self):
+        initial_count = len(self.store.list_templates(include_v3=True))
         with self.server() as port:
             status, saved = self.http(port, "POST", "/api/v3/compile-intent", {"intent": INTENT})
             self.assertEqual(status, 200)
@@ -356,7 +361,7 @@ class Phase3Tests(unittest.TestCase):
         self.assertFalse(failure)
         self.assertEqual(set(mcp_preview), {"workflow"})
         library = {item["id"]: item for item in self.store.list_templates(include_v3=True)}
-        self.assertEqual(len(library), 10)
+        self.assertEqual(len(library), initial_count + 2)
         self.assertEqual(library[saved["template_id"]]["workflow"], saved["workflow"])
         self.assertEqual(library[mcp_saved["template_id"]]["workflow"], mcp_saved["workflow"])
 
@@ -683,6 +688,33 @@ class Phase3Tests(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertIn(group, catalog["groups"])
 
+    def test_name_only_patch_renames_v3_template_without_changing_its_workflow_or_groups(self):
+        path = f"/api/templates/{RESEARCH}"
+        with self.server() as port:
+            status, original = self.http(port, "GET", path)
+            self.assertEqual(status, 200, original)
+            self.assertTrue(original["group_ids"])
+            other_name = self.store.get_template(ENGINEERING)["name"]
+
+            for name, expected_status in (("  ", 400), (f" {other_name} ", 409)):
+                status, result = self.http(port, "PATCH", path, {"name": name})
+                self.assertEqual(status, expected_status, result)
+            self.assertEqual(self.http(port, "GET", path), (200, original))
+
+            expected = {
+                **original,
+                "name": "Renamed research flow",
+                "workflow": {**original["workflow"], "name": "Renamed research flow"},
+            }
+            self.assertEqual(
+                self.http(port, "PATCH", path, {"name": "  Renamed research flow  "}), (200, expected),
+            )
+            self.assertEqual(self.http(port, "GET", path), (200, expected))
+            self.assertEqual(self.library_records(port)[RESEARCH]["name"], expected["name"])
+
+            self.store.create_template({"name": expected["name"], "workflow": original["workflow"]})
+            self.assertEqual(self.http(port, "PATCH", path, {"name": expected["name"]}), (200, expected))
+
     def test_19_migration_groups_legacy_v3_categories_once(self):
         old_path = self.directory / "pre-groups.sqlite3"
         research = self.store.get_template(RESEARCH)
@@ -710,7 +742,11 @@ class Phase3Tests(unittest.TestCase):
             self.assertEqual(set(groups), {"文献素材", "科研课题", "工程构建", "自定义"})
             records = self.library_records(port)
             self.assertEqual({key: value["group_ids"] for key, value in records.items()}, {
-                RESEARCH: [groups["科研课题"]], ENGINEERING: [groups["工程构建"]],
+                RESEARCH: [groups["科研课题"]],
+                "research_project_dual_audit_flow": [groups["科研课题"]],
+                ENGINEERING: [groups["工程构建"]],
+                ENGINEERING_ASTRA_FIRST: [groups["工程构建"]],
+                "paper_style_profile_flow": [groups["科研课题"]],
                 "old_uncategorized": [groups["自定义"]], "zotero_v3_gated": [groups["文献素材"]], "direct_sol": [],
             })
             self.assertEqual(records[RESEARCH]["workflow"], research["workflow"])

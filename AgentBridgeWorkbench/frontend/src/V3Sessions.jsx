@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Check, Clock3, Copy, GitBranch, Pencil, Play, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { api } from './api.js'
 import { CardOptions, EffortOptions, isV3, registryCards } from './v3Options.jsx'
 import { DEFAULT_TURN_TIMEOUT_S, effortSources, IntentDialog, resolveNodeModel, turnTimeoutDescription } from './V3Controls.jsx'
 import { CloneFlowDialog, FlowCatalog, ProjectFlowBindings, ToolSettings } from './FlowLibrary.jsx'
 import FlowMonitorPanel from './FlowMonitorPanel.jsx'
+import RunFlowPicker from './RunFlowPicker.jsx'
 import {
   elapsedMs, formatLatency, modelWallClockDescription, modelWallClockLabel, RuntimeStatus, useElapsedClock,
 } from './runtimeDisplay.jsx'
@@ -201,7 +202,7 @@ function approvalWorkdirField(flow) {
   }
 }
 
-export default function V3Sessions({ draft, onOpen, onBack, entry }) {
+export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry }) {
   const [flows, setFlows] = useState([])
   const [groups, setGroups] = useState(null)
   const [catalogError, setCatalogError] = useState('')
@@ -225,15 +226,21 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
   const [busy, setBusy] = useState(false)
   const [executionStartedAt, setExecutionStartedAt] = useState(null)
   const [error, setError] = useState('')
-  const chosen = (flowId === draftId && draft ? { id: draftId, workflow: draft.workflow } : flows.find((flow) => flow.id === flowId)) ?? flows[0]
+  const catalogVersion = useRef(0)
+  const renameRequest = useRef(null)
+  const draftOption = draft && {
+    id: draftId, name: `当前草稿 · ${draft.workflow.name}`, workflow: draft.workflow, readOnlyHint: '在编辑器中修改草稿名称',
+  }
+  const chosen = (flowId === draftId ? draftOption : flows.find((flow) => flow.id === flowId)) ?? flows[0]
   const { placeholder: workdirPlaceholder = '可留空，使用默认目录', hint: workdirHint } = approvalWorkdirField(chosen)
   const selectedSessionId = session?.session_id
   const runningSessions = session?.status === 'running' || sessions?.some((record) => record.status === 'running')
   const now = useElapsedClock(executionStartedAt != null)
 
   async function refreshCatalog(signal) {
+    const version = ++catalogVersion.current
     const [flowResult, groupResult] = await Promise.allSettled([api.v3Flows(signal), api.v3Groups(signal)])
-    if (signal?.aborted) return
+    if (signal?.aborted || version !== catalogVersion.current) return
     if (flowResult.status === 'fulfilled') setFlows(flowResult.value.filter(isV3))
     if (groupResult.status === 'fulfilled') setGroups(groupResult.value)
     setCatalogError([
@@ -320,6 +327,18 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
     document.getElementById('run-flow')?.scrollIntoView({ block: 'start' })
   }
 
+  async function renameFlow(flow, name) {
+    const pending = api.renameTemplate(flow.id, name).then(async (template) => {
+      setFlows((current) => current.map((item) => item.id === template.id ? { ...item, ...template } : item))
+      onRenameDraft(flow, template)
+      await refreshCatalog()
+      return template
+    })
+    renameRequest.current = pending
+    try { await pending }
+    finally { renameRequest.current = null }
+  }
+
   function openDraft() {
     const savedFlow = flows.find((flow) => flow.id === draft.templateId)
     const groupIds = draft.groupIdsChanged ? draft.groupIds : savedFlow?.group_ids ?? draft.groupIds
@@ -360,6 +379,8 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
     event.preventDefault()
     if (!chosen || busy) return
     run(async () => {
+      const renamed = await renameRequest.current?.catch(() => null)
+      const flow = renamed?.id === chosen.id ? renamed : chosen
       const model_overrides = modelOverrides(overrides)
       const scope = {
         ...(workdir.trim() ? { workdir: workdir.trim() } : {}),
@@ -369,7 +390,7 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
       if (selectedThreadId === newThreadId) {
         const created = await api.createThread({
           ...scope,
-          title: threadTitle.trim() || chosen.workflow?.name || chosen.name || '新建共享会话',
+          title: threadTitle.trim() || flow.workflow?.name || flow.name || '新建共享会话',
         })
         selectedThreadId = created.thread_id
         setThreads((current) => [created, ...(current ?? []).filter((thread) => thread.thread_id !== selectedThreadId)])
@@ -435,21 +456,17 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
       {chosen && (
         <FlowMonitorPanel
           flowId={chosen.id === draftId ? '' : chosen.id}
-          flowName={chosen.name ?? chosen.workflow?.name ?? chosen.id}
+          flowName={chosen.id === draftId ? draft.workflow.name : chosen.name ?? chosen.workflow?.name ?? chosen.id}
           workflow={chosen.workflow}
         />
       )}
       <form className="v3-card" id="run-flow" aria-busy={busy} onSubmit={start}>
         <h2>运行流程</h2>
-        <div className="v3-inline">
-          <label>流程<select value={chosen?.id ?? ''} onChange={(event) => {
-            setFlowId(event.target.value)
+        <RunFlowPicker chosen={chosen} options={draftOption ? [draftOption, ...flows] : flows} busy={busy}
+          onRename={renameFlow} onSelect={(id) => {
+            setFlowId(id)
             setProjectId('')
-          }} disabled={busy}>
-            {!chosen && <option value="">暂无可运行模板</option>}
-            {draft && <option value={draftId}>当前草稿 · {draft.workflow.name}</option>}
-            {flows.map((flow) => <option key={flow.id} value={flow.id}>{flow.name}</option>)}
-          </select></label>
+          }}>
           <div className="v3-actions">
             <button type="button" className="secondary-button" disabled={!chosen || busy} onClick={() =>
               run(async () => {
@@ -457,15 +474,19 @@ export default function V3Sessions({ draft, onOpen, onBack, entry }) {
                   openDraft()
                   return
                 }
+                await renameRequest.current?.catch(() => {})
                 const template = await api.template(chosen.id)
                 onOpen(template.workflow, template.id, { groupIds: template.group_ids ?? chosen.group_ids })
               })
             }><Pencil size={15} />打开流程</button>
             <button type="button" className="secondary-button" aria-haspopup="dialog"
               disabled={!chosen || chosen.id === draftId || busy}
-              onClick={() => setCloneSourceId(chosen.id)}><Copy size={15} />复制新建</button>
+              onClick={async () => {
+                await renameRequest.current?.catch(() => {})
+                setCloneSourceId(chosen.id)
+              }}><Copy size={15} />复制新建</button>
           </div>
-        </div>
+        </RunFlowPicker>
         {chosen?.workflow && <RoundTimeout workflow={chosen.workflow} />}
         <label>使用项目绑定<select value={projectId} disabled={busy} onChange={(event) => setProjectId(event.target.value)}>
           <option value="">使用流程默认绑定</option>

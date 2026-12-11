@@ -1,0 +1,1174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>定稿合并</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: var(--color-background-primary, light-dark(#f8f8f5, #181a18));
+      --surface: var(--color-background-secondary, light-dark(#fff, #202320));
+      --ink: var(--color-text-primary, light-dark(#202620, #eef0ea));
+      --muted: var(--color-text-secondary, light-dark(#536055, #b4beb2));
+      --line: var(--color-border-primary, light-dark(#d4ddd3, #3d453d));
+      --accent: light-dark(#176149, #86dfb7);
+      --action: light-dark(#176149, #9be4c2);
+      --action-text: light-dark(#fff, #13231a);
+      --ok-bg: light-dark(#eaf7ef, #1f3629);
+      --ok-ink: light-dark(#145338, #9de4ba);
+      --warn-bg: light-dark(#fff6e5, #3c301c);
+      --warn-ink: light-dark(#8a5300, #ffd280);
+      --err-ink: light-dark(#9e2a2b, #ffb3b3);
+      --mark-bg: light-dark(#fff0a6, #5e4b14);
+      --mark-active: light-dark(#ffd166, #946f0e);
+      --code-bg: light-dark(#f0f3ef, #272b27);
+      --focus: light-dark(#1b5fa5, #8ab9ff);
+      --font: var(--font-sans, 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif);
+      --mono: 'Cascadia Mono', Consolas, ui-monospace, monospace;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; padding: 10px 12px 24px; background: var(--paper); color: var(--ink); font: 14px/1.65 var(--font); }
+    main { max-width: 880px; margin: auto; display: grid; gap: 10px; }
+    h1, h2, h3, h4, p { margin: 0; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button, input, select, textarea, .panel, .section-card, .placeholder-strip {
+      border: 1px solid var(--line); border-radius: 7px;
+    }
+    button { background: var(--surface); cursor: pointer; padding: 4px 10px; min-height: 30px; font-size: 13px; }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button.primary { background: var(--action); border-color: var(--action); color: var(--action-text); font-weight: 600; }
+    button[aria-pressed="true"] { background: var(--ok-bg); color: var(--ok-ink); border-color: var(--accent); font-weight: 600; }
+    button:disabled { cursor: default; opacity: .5; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    input, select, textarea { background: var(--paper); padding: 5px 8px; max-width: 100%; font-size: 13px; }
+    .panel { padding: 10px 12px; background: var(--surface); min-width: 0; }
+    .stack { display: grid; gap: 8px; min-width: 0; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+    .spread { justify-content: space-between; }
+    .grow { flex: 1 1 160px; min-width: 0; }
+    .subtle { color: var(--muted); font-size: 12px; }
+    .title { font-size: 17px; font-weight: 700; line-height: 1.25; }
+    .sticky-bar {
+      position: sticky; top: 0; z-index: 10;
+      background: var(--surface); box-shadow: 0 2px 8px light-dark(rgba(0,0,0,.06), rgba(0,0,0,.28));
+    }
+    #banner { font-size: 13px; overflow-wrap: anywhere; color: var(--ok-ink); background: var(--ok-bg); border-color: var(--accent); }
+    #banner[data-error="true"] { color: var(--err-ink); background: light-dark(#fff2f0, #402424); border-color: var(--err-ink); }
+    .badge {
+      display: inline-flex; align-items: center; gap: 4px;
+      padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+      border: 1px solid var(--line); background: var(--paper); color: var(--muted); white-space: nowrap;
+    }
+    .badge.committed { background: var(--ok-bg); color: var(--ok-ink); border-color: transparent; }
+    .badge.warn { background: var(--warn-bg); color: var(--warn-ink); border-color: transparent; }
+    .toc-list { display: flex; flex-wrap: wrap; gap: 5px; }
+    .toc-chip {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 8px; border-radius: 6px; font-size: 12px; min-height: 26px;
+      background: var(--paper); border: 1px solid var(--line); max-width: 100%;
+    }
+    .toc-chip.committed { border-color: light-dark(#b7dec9, #2f5b45); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex: 0 0 auto; }
+    .dot.committed { background: var(--accent); }
+    .dot.warn { background: var(--warn-ink); }
+    .toc-chip span.label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }
+    .section-card {
+      background: var(--surface); padding: 14px 16px; display: grid; gap: 8px;
+      scroll-margin-top: 120px; min-width: 0;
+    }
+    .section-card.committed { border-inline-start: 3px solid var(--accent); }
+    .section-card.drift { border-inline-start: 3px solid var(--warn-ink); }
+    .section-head {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 6px; padding-bottom: 6px; border-bottom: 1px dashed var(--line);
+    }
+    .section-meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+    .placeholder-strip {
+      background: var(--paper); padding: 6px 10px; font-size: 12px; color: var(--muted);
+      scroll-margin-top: 120px;
+    }
+    .placeholder-strip > summary {
+      cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .placeholder-strip > summary::-webkit-details-marker { display: none; }
+    .placeholder-body { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); color: var(--ink); }
+    .md-body { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+    .md-body h1 { font-size: 18px; margin-top: 4px; line-height: 1.3; }
+    .md-body h2 { font-size: 16px; margin-top: 4px; line-height: 1.35; }
+    .md-body h3 { font-size: 14.5px; margin-top: 2px; line-height: 1.4; }
+    .md-body h4 { font-size: 14px; line-height: 1.4; }
+    .md-body p { white-space: pre-wrap; }
+    .md-body ul, .md-body ol { margin: 0; padding-inline-start: 20px; display: grid; gap: 4px; }
+    .md-body blockquote {
+      margin: 0; padding: 6px 10px; border-inline-start: 3px solid var(--line);
+      background: var(--paper); color: var(--muted); border-radius: 0 5px 5px 0;
+    }
+    .md-body pre {
+      margin: 0; padding: 8px 10px; background: var(--code-bg); border-radius: 6px;
+      overflow-x: auto; font: 12px/1.5 var(--mono);
+    }
+    .md-body code.code-source, .md-body code.math-fallback {
+      background: var(--code-bg); padding: 1px 4px; border-radius: 4px; font: .9em/1.4 var(--mono);
+    }
+    .table-wrap { overflow-x: auto; max-width: 100%; }
+    table.md-table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    table.md-table th, table.md-table td {
+      border: 1px solid var(--line); padding: 5px 8px; text-align: left; vertical-align: top;
+    }
+    table.md-table th { background: var(--paper); font-weight: 650; }
+    math { font-size: 1.04em; }
+    .display-math { display: block; overflow-x: auto; padding: 4px 0; text-align: center; }
+    mark.hit { background: var(--mark-bg); color: inherit; padding: 0 1px; border-radius: 2px; }
+    mark.hit.active { background: var(--mark-active); outline: 1px solid var(--focus); }
+    textarea.raw-source {
+      width: 100%; min-height: 360px; font: 12.5px/1.55 var(--mono); resize: vertical;
+      background: var(--paper); color: var(--ink);
+    }
+    .empty-box { padding: 24px 16px; text-align: center; color: var(--muted); }
+    details.compact > summary { cursor: pointer; font-size: 12px; color: var(--muted); font-weight: 600; }
+    details.compact[open] > summary { margin-bottom: 6px; }
+    .search-row input { flex: 1 1 140px; min-width: 110px; }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="panel stack sticky-bar">
+      <div class="row spread">
+        <div class="row">
+          <h1 class="title" id="project-title">定稿合并</h1>
+          <span class="badge committed" id="summary-badge" hidden></span>
+          <span class="badge" id="style-badge" hidden></span>
+        </div>
+        <div class="row">
+          <button id="refresh-btn" data-host title="重新读取磁盘最新定稿">刷新</button>
+          <button id="copy-btn" title="复制当前合并 Markdown">复制</button>
+          <button id="export-btn" class="primary" data-host title="导出合并后的 Markdown 到项目 exports/ 目录">导出合并 .md</button>
+        </div>
+      </div>
+
+      <div class="row spread">
+        <div class="row" role="group" aria-label="合并视角">
+          <button id="tab-committed" aria-pressed="true">仅已定稿</button>
+          <button id="tab-full" aria-pressed="false">全稿合体</button>
+          <button id="tab-raw" aria-pressed="false">合并源码</button>
+        </div>
+        <label class="row subtle" id="placeholder-toggle-wrap" style="gap:4px;cursor:pointer;">
+          <input type="checkbox" id="show-placeholders" checked />
+          <span>显示未定稿占位条</span>
+        </label>
+      </div>
+
+      <div class="row search-row">
+        <input id="search-input" type="search" placeholder="搜索前文术语 / 符号 / 数值（如 L=250、640）" aria-label="搜索正文" />
+        <span class="subtle" id="search-count"></span>
+        <button id="search-prev" disabled title="上一处">↑</button>
+        <button id="search-next" disabled title="下一处">↓</button>
+      </div>
+
+      <details class="compact" id="project-panel">
+        <summary>项目切换与导出设置</summary>
+        <div class="stack">
+          <div class="row">
+            <select id="project-picker" class="grow" aria-label="选择已发现的论文项目"></select>
+            <button id="open-selected-project" data-host>切换</button>
+          </div>
+          <div class="row">
+            <input id="custom-workdir" class="grow" type="text" placeholder="或粘贴其他论文项目目录路径（含 paper_manifest.md）" />
+            <button id="open-custom-workdir" data-host>打开目录</button>
+          </div>
+          <div class="row">
+            <input id="export-filename" class="grow" type="text" placeholder="导出文件名（默认 committed_merged.md，保存在 exports/ 下）" />
+            <button id="download-copy-btn" title="通过浏览器/宿主下载一份副本">下载副本</button>
+          </div>
+          <div class="subtle" id="workdir-path"></div>
+        </div>
+      </details>
+    </section>
+
+    <div class="panel" id="banner" hidden role="status" aria-live="polite"></div>
+
+    <details class="panel compact" id="toc-panel" open hidden>
+      <summary id="toc-summary">章节目录</summary>
+      <div class="toc-list" id="toc-list"></div>
+    </details>
+
+    <section id="reader-view" class="stack"></section>
+
+    <section id="raw-view" class="panel stack" hidden>
+      <div class="row spread">
+        <div class="row">
+          <strong style="font-size:13px;" id="raw-title">已定稿合并 Markdown</strong>
+          <span class="subtle" id="raw-stats"></span>
+        </div>
+        <div class="row">
+          <button id="raw-mode-committed" aria-pressed="true">仅已定稿源码</button>
+          <button id="raw-mode-full" aria-pressed="false">全稿合体源码</button>
+        </div>
+      </div>
+      <textarea id="raw-text" class="raw-source" readonly spellcheck="false"></textarea>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const PROTOCOL_VERSION = '2026-01-26';
+      const $ = (id) => document.getElementById(id);
+      const node = (tag, className, text) => {
+        const el = document.createElement(tag);
+        if (className) el.className = className;
+        if (text !== undefined) el.textContent = text;
+        return el;
+      };
+
+      const state = {
+        connected: false,
+        busy: false,
+        caps: {},
+        projects: [],
+        preview: null,
+        view: 'committed', // 'committed' | 'full' | 'raw'
+        rawScope: 'committed', // 'committed' | 'full'
+        showPlaceholders: true,
+        query: '',
+        hits: [],
+        hitIndex: -1,
+      };
+
+      let nextId = 1;
+      let lastHeight = 0;
+      const requests = new Map();
+
+      function post(message) {
+        window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+      }
+
+      function rpc(method, params = {}, timeout = 30000) {
+        return new Promise((resolve, reject) => {
+          const id = nextId++;
+          const timer = setTimeout(() => {
+            requests.delete(id);
+            reject(new Error('与宿主通信超时。'));
+          }, timeout);
+          requests.set(id, { resolve, reject, timer });
+          post({ id, method, params });
+        });
+      }
+
+      function payloadOf(result) {
+        if (result?.structuredContent && typeof result.structuredContent === 'object') return result.structuredContent;
+        const text = result?.content?.find((item) => item.type === 'text')?.text;
+        if (typeof text === 'string') {
+          try { return JSON.parse(text); } catch { return { error: text }; }
+        }
+        return result;
+      }
+
+      async function callTool(name, args = {}) {
+        const response = await rpc('tools/call', { name, arguments: args });
+        const payload = payloadOf(response);
+        if (response?.isError || payload?.error) throw new Error(payload?.error || '工具调用失败。');
+        return payload;
+      }
+
+      function notice(text, error = false) {
+        const banner = $('banner');
+        banner.hidden = !text;
+        banner.textContent = text || '';
+        banner.dataset.error = error ? 'true' : 'false';
+      }
+
+      function applyHostContext(context) {
+        if (context?.theme === 'dark' || context?.theme === 'light') {
+          document.documentElement.style.colorScheme = context.theme;
+        }
+        for (const [key, value] of Object.entries(context?.styles?.variables || {})) {
+          if (key.startsWith('--') && typeof value === 'string') {
+            document.documentElement.style.setProperty(key, value);
+          }
+        }
+      }
+
+      function reportSize() {
+        if (!state.connected) return;
+        const height = Math.min(820, Math.max(200, Math.ceil(document.querySelector('main').getBoundingClientRect().height) + 28));
+        if (height === lastHeight) return;
+        lastHeight = height;
+        post({ method: 'ui/notifications/size-changed', params: { height } });
+      }
+
+      function updateEnabled() {
+        document.querySelectorAll('[data-host]').forEach((btn) => {
+          btn.disabled = !state.connected || state.busy;
+        });
+        const hasPreview = Boolean(state.preview);
+        $('copy-btn').disabled = !hasPreview || state.busy;
+        $('export-btn').disabled = !state.connected || !hasPreview || state.busy;
+        $('download-copy-btn').disabled = !hasPreview || state.busy;
+        $('open-selected-project').disabled = !state.connected || state.busy || !$('project-picker').value;
+        $('open-custom-workdir').disabled = !state.connected || state.busy || !$('custom-workdir').value.trim();
+      }
+
+      async function runAction(fn) {
+        if (state.busy) return;
+        state.busy = true;
+        updateEnabled();
+        try { await fn(); } catch (err) { notice(err.message || String(err), true); }
+        finally { state.busy = false; updateEnabled(); }
+      }
+
+      // ---- Zero-dependency LaTeX -> MathML renderer (CSP-safe) ----
+      const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+      const SYMBOLS = {
+        alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ϵ', varepsilon: 'ε', zeta: 'ζ', eta: 'η',
+        theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π',
+        varpi: 'ϖ', rho: 'ρ', varrho: 'ϱ', sigma: 'σ', varsigma: 'ς', tau: 'τ', upsilon: 'υ', phi: 'ϕ',
+        varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω', Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ',
+        Xi: 'Ξ', Pi: 'Π', Sigma: 'Σ', Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω', infty: '∞',
+        partial: '∂', nabla: '∇', ell: 'ℓ', hbar: 'ℏ', imath: 'ı', jmath: 'ȷ', degree: '°',
+      };
+      const OPERATORS = {
+        times: '×', cdot: '⋅', ast: '∗', div: '÷', pm: '±', mp: '∓', le: '≤', leq: '≤', ge: '≥', geq: '≥',
+        neq: '≠', ne: '≠', approx: '≈', sim: '∼', simeq: '≃', equiv: '≡', propto: '∝', parallel: '∥', perp: '⊥',
+        lt: '<', gt: '>', to: '→', mapsto: '↦', leftarrow: '←', rightarrow: '→', leftrightarrow: '↔',
+        Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔', in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆',
+        superset: '⊃', cup: '∪', cap: '∩', land: '∧', lor: '∨', neg: '¬', forall: '∀', exists: '∃',
+        sum: '∑', prod: '∏', int: '∫', iint: '∬', oint: '∮', lim: 'lim', min: 'min', max: 'max',
+        sin: 'sin', cos: 'cos', tan: 'tan', exp: 'exp', ln: 'ln', log: 'log', det: 'det',
+        uparrow: '↑', downarrow: '↓', cdots: '⋯', ldots: '…', dots: '…',
+      };
+      const FENCES = {
+        '{': '{', '}': '}', langle: '⟨', rangle: '⟩', lvert: '|', rvert: '|',
+        lVert: '‖', rVert: '‖', vert: '|', Vert: '‖', '|': '‖', lbrace: '{', rbrace: '}',
+      };
+      const ACCENTS = { hat: '^', bar: '¯', overline: '¯', tilde: '~', vec: '→', dot: '˙', ddot: '¨' };
+      const SPACES = { ',': '0.1667em', ':': '0.2222em', ';': '0.2778em', '!': '-0.1667em', ' ': '0.3333em', quad: '1em', qquad: '2em' };
+
+      function mathNode(tag, contents, attrs = {}) {
+        const el = document.createElementNS(MATH_NS, tag);
+        if (typeof contents === 'string') el.textContent = contents;
+        else if (contents) el.append(...contents);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+        return el;
+      }
+
+      class LatexMath {
+        constructor(text) { this.text = text; this.i = 0; this.depth = 0; this.upright = 0; }
+        fail() { throw new Error('unsupported latex'); }
+        spaces() { while (this.i < this.text.length && /\s/u.test(this.text[this.i])) this.i++; }
+        command() {
+          this.i++;
+          const m = /^[A-Za-z]+|^./s.exec(this.text.slice(this.i));
+          if (!m) this.fail();
+          this.i += m[0].length;
+          return m[0];
+        }
+        sequence(stop = '') {
+          if (++this.depth > 40) this.fail();
+          const children = [];
+          this.spaces();
+          while (this.i < this.text.length && (!stop || !this.text.startsWith(stop, this.i))) {
+            const base = this.atom();
+            let sub = null, sup = null;
+            this.spaces();
+            while (this.text[this.i] === '_' || this.text[this.i] === '^' || this.text[this.i] === "'") {
+              const marker = this.text[this.i++];
+              if (marker === '_' && !sub) sub = this.parameter();
+              else if (marker === '^' && !sup) sup = this.parameter();
+              else if (marker === "'" && !sup) {
+                let primes = '′';
+                while (this.text[this.i] === "'") { primes += '′'; this.i++; }
+                sup = mathNode('mo', primes);
+              } else this.fail();
+              this.spaces();
+            }
+            if (sub && sup) children.push(mathNode('msubsup', [base, sub, sup]));
+            else if (sub) children.push(mathNode('msub', [base, sub]));
+            else if (sup) children.push(mathNode('msup', [base, sup]));
+            else children.push(base);
+          }
+          if (stop) {
+            if (!this.text.startsWith(stop, this.i)) this.fail();
+            this.i += stop.length;
+          }
+          this.depth--;
+          return mathNode('mrow', children);
+        }
+        group() {
+          this.spaces();
+          if (this.text[this.i++] !== '{') this.fail();
+          return this.sequence('}');
+        }
+        parameter() {
+          this.spaces();
+          return this.text[this.i] === '{' ? this.group() : this.atom(true);
+        }
+        plainGroup() {
+          this.spaces();
+          if (this.text[this.i++] !== '{') this.fail();
+          let value = '', depth = 1;
+          while (this.i < this.text.length) {
+            const ch = this.text[this.i++];
+            if (ch === '{') depth++;
+            else if (ch === '}') { if (--depth === 0) return value; }
+            else if (ch === '\\') {
+              const esc = this.text[this.i++];
+              if (!'#$%&_{}\\ '.includes(esc || '\0')) this.fail();
+              value += esc;
+            } else value += ch;
+          }
+          this.fail();
+        }
+        fence() {
+          this.spaces();
+          const ch = this.text[this.i];
+          if (ch === '\\') {
+            const cmd = this.command();
+            if (!Object.hasOwn(FENCES, cmd)) this.fail();
+            return mathNode('mo', FENCES[cmd], { fence: 'true', stretchy: 'true' });
+          }
+          if (!ch || !'()[]|<>./'.includes(ch)) this.fail();
+          this.i++;
+          return mathNode('mo', ch === '.' ? '' : ch, { fence: 'true', stretchy: 'true' });
+        }
+        cases() {
+          if (this.plainGroup() !== 'cases') this.fail();
+          const end = this.text.indexOf('\\end{cases}', this.i);
+          if (end < 0) this.fail();
+          const block = this.text.slice(this.i, end);
+          this.i = end + '\\end{cases}'.length;
+          const rows = [];
+          let cells = [], start = 0, braces = 0;
+          for (let i = 0; i < block.length; i++) {
+            const ch = block[i];
+            if (ch === '\\') {
+              if (block[i + 1] === '\\' && braces === 0) {
+                cells.push(block.slice(start, i));
+                rows.push(cells);
+                cells = [];
+                start = i + 2;
+              }
+              i++;
+            } else if (ch === '{') braces++;
+            else if (ch === '}') braces--;
+            else if (ch === '&' && braces === 0) {
+              cells.push(block.slice(start, i));
+              start = i + 1;
+            }
+          }
+          if (braces !== 0 || rows.length > 100) this.fail();
+          if (cells.length || block.slice(start).trim()) rows.push([...cells, block.slice(start)]);
+          if (!rows.length) this.fail();
+          const tableRows = rows.map((row) => mathNode('mtr', row.map((cell) => mathNode('mtd', [new LatexMath(cell).sequence()]))));
+          return mathNode('mrow', [
+            mathNode('mo', '{', { fence: 'true', stretchy: 'true' }),
+            mathNode('mtable', tableRows, { columnalign: 'left', columnspacing: '1em' }),
+          ]);
+        }
+        atom(single = false) {
+          const c = this.text[this.i];
+          if (!c || '}^_'.includes(c)) this.fail();
+          if (c === '{') return this.group();
+          if (c === '\\') return this.commandAtom();
+          const num = single ? /^\d/.exec(this.text.slice(this.i)) : /^(?:\d+(?:\.\d*)?|\.\d+)/.exec(this.text.slice(this.i));
+          if (num) { this.i += num[0].length; return mathNode('mn', num[0]); }
+          const ch = String.fromCodePoint(this.text.codePointAt(this.i));
+          this.i += ch.length;
+          if (/\p{L}/u.test(ch)) return mathNode('mi', ch, this.upright ? { mathvariant: 'normal' } : {});
+          return mathNode('mo', ch === '-' ? '−' : ch);
+        }
+        commandAtom() {
+          const cmd = this.command();
+          if (Object.hasOwn(SYMBOLS, cmd)) return mathNode('mi', SYMBOLS[cmd], this.upright ? { mathvariant: 'normal' } : {});
+          if (Object.hasOwn(OPERATORS, cmd)) return mathNode('mo', OPERATORS[cmd]);
+          if (Object.hasOwn(FENCES, cmd)) return mathNode('mo', FENCES[cmd], { stretchy: 'false' });
+          if (Object.hasOwn(SPACES, cmd)) return mathNode('mspace', null, { width: SPACES[cmd] });
+          if (Object.hasOwn(ACCENTS, cmd)) return mathNode('mover', [this.parameter(), mathNode('mo', ACCENTS[cmd])], { accent: 'true' });
+          if (['frac', 'dfrac', 'tfrac'].includes(cmd)) return mathNode('mfrac', [this.parameter(), this.parameter()]);
+          if (cmd === 'sqrt') {
+            this.spaces();
+            if (this.text[this.i] === '[') {
+              this.i++;
+              const root = this.sequence(']');
+              return mathNode('mroot', [this.parameter(), root]);
+            }
+            return mathNode('msqrt', [this.parameter()]);
+          }
+          if (cmd === 'text' || cmd === 'mbox' || cmd === 'operatorname') {
+            return mathNode(cmd === 'operatorname' ? 'mo' : 'mtext', this.plainGroup());
+          }
+          if (['mathrm', 'mathbf', 'boldsymbol', 'mathcal'].includes(cmd)) {
+            this.upright++;
+            const body = this.group();
+            this.upright--;
+            if (cmd === 'mathbf' || cmd === 'boldsymbol') body.setAttribute('mathvariant', 'bold');
+            return body;
+          }
+          if (cmd === 'left') {
+            const left = this.fence();
+            const middle = this.sequence('\\right');
+            return mathNode('mrow', [left, middle, this.fence()]);
+          }
+          if (cmd === 'begin') return this.cases();
+          if (['$', '#', '%', '_', '&'].includes(cmd)) return mathNode('mo', cmd);
+          this.fail();
+        }
+      }
+
+      function appendFormula(parent, original, expression, display) {
+        const wrapper = display ? node('span', 'display-math') : parent;
+        let formula;
+        try {
+          if (typeof MathMLElement === 'undefined' || !expression.trim() || expression.length > 8000) throw new Error('fallback');
+          formula = mathNode('math', [new LatexMath(expression).sequence()], { display: display ? 'block' : 'inline', title: original });
+        } catch {
+          formula = node('code', 'math-fallback', original);
+        }
+        wrapper.append(formula);
+        if (display) parent.append(wrapper);
+      }
+
+      function escapedAt(text, offset) {
+        let count = 0;
+        while (offset > 0 && text[--offset] === '\\') count++;
+        return count % 2 === 1;
+      }
+
+      function closingDelimiter(text, delimiter, from, stopAtNewline) {
+        let offset = text.indexOf(delimiter, from);
+        while (offset !== -1 && (escapedAt(text, offset) || (delimiter === '$' && (text[offset - 1] === '$' || text[offset + 1] === '$')))) {
+          offset = text.indexOf(delimiter, offset + delimiter.length);
+        }
+        if (stopAtNewline && offset !== -1 && text.indexOf('\n', from) !== -1 && text.indexOf('\n', from) < offset) return -1;
+        return offset;
+      }
+
+      function appendTextWithInlineStyles(parent, text) {
+        // Handle bold (**...**) and italic (*...*) outside math & code spans.
+        const pattern = /\*\*([^*\n]+)\*\*|\*([^*\n]+)\*/g;
+        let cursor = 0;
+        for (const m of text.matchAll(pattern)) {
+          if (m.index > cursor) parent.append(text.slice(cursor, m.index));
+          if (m[1] !== undefined) parent.append(node('strong', '', m[1]));
+          else parent.append(node('em', '', m[2]));
+          cursor = m.index + m[0].length;
+        }
+        if (cursor < text.length) parent.append(text.slice(cursor));
+      }
+
+      function renderInline(element, source) {
+        const text = String(source ?? '');
+        const frag = document.createDocumentFragment();
+        const openers = /`+|\$\$?|\u005c(?:begin\{[A-Za-z*]+\}|[([])/g;
+        let cursor = 0;
+        for (const match of text.matchAll(openers)) {
+          const start = match.index;
+          const opening = match[0];
+          if (start < cursor || escapedAt(text, start)) continue;
+          const from = start + opening.length;
+          if (opening[0] === '`') {
+            const end = text.indexOf(opening, from);
+            if (end === -1) continue;
+            appendTextWithInlineStyles(frag, text.slice(cursor, start));
+            frag.append(node('code', 'code-source', text.slice(from, end)));
+            cursor = end + opening.length;
+            continue;
+          }
+          if (opening === '$' && /\s/.test(text[from] || ' ')) continue;
+          const environment = opening.startsWith('\\begin{');
+          const display = environment || opening === '$$' || opening === '\\[';
+          const delimiter = environment ? '\\end' + opening.slice(6) : opening === '\\[' ? '\\]' : opening === '\\(' ? '\\)' : opening;
+          const end = closingDelimiter(text, delimiter, from, !display);
+          if (end === -1) continue;
+          const to = end + delimiter.length;
+          appendTextWithInlineStyles(frag, text.slice(cursor, start));
+          appendFormula(frag, text.slice(start, to), environment ? text.slice(start, to) : text.slice(from, end), display);
+          cursor = to;
+        }
+        appendTextWithInlineStyles(frag, text.slice(cursor));
+        element.append(frag);
+      }
+
+      function splitTableRow(line) {
+        let trimmed = line.trim();
+        if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+        if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+        return trimmed.split('|').map((cell) => cell.trim());
+      }
+
+      function isTableSeparator(line) {
+        const trimmed = line.trim();
+        return /^\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(trimmed);
+      }
+
+      function renderMarkdown(container, markdown) {
+        container.replaceChildren();
+        const lines = String(markdown || '').replace(/\r\n?/g, '\n').split('\n');
+        let i = 0;
+        while (i < lines.length) {
+          const line = lines[i];
+          const trimmed = line.trim();
+          if (!trimmed) { i++; continue; }
+
+          // Fenced code block
+          const fence = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+          if (fence) {
+            const marker = fence[1];
+            const codeLines = [];
+            i++;
+            while (i < lines.length && !lines[i].trim().startsWith(marker)) {
+              codeLines.push(lines[i]);
+              i++;
+            }
+            if (i < lines.length) i++;
+            container.append(node('pre', '', codeLines.join('\n')));
+            continue;
+          }
+
+          // Display math block ($$ ... $$ or \[ ... \])
+          if (trimmed.startsWith('$$') || trimmed.startsWith('\\[')) {
+            const close = trimmed.startsWith('$$') ? '$$' : '\\]';
+            const openLen = 2;
+            const singleEnd = trimmed.indexOf(close, openLen);
+            if (singleEnd !== -1 && singleEnd === trimmed.length - close.length) {
+              const p = node('p');
+              appendFormula(p, trimmed, trimmed.slice(openLen, singleEnd), true);
+              container.append(p);
+              i++;
+              continue;
+            }
+            const mathLines = [trimmed.slice(openLen)];
+            i++;
+            while (i < lines.length) {
+              const cur = lines[i];
+              const idx = cur.indexOf(close);
+              if (idx !== -1) {
+                mathLines.push(cur.slice(0, idx));
+                i++;
+                break;
+              }
+              mathLines.push(cur);
+              i++;
+            }
+            const expr = mathLines.join('\n');
+            const p = node('p');
+            appendFormula(p, (close === '$$' ? '$$\n' : '\\[\n') + expr + '\n' + close, expr, true);
+            container.append(p);
+            continue;
+          }
+
+          // ATX Heading
+          const heading = /^(#{1,4})\s+(.+?)\s*#*$/.exec(trimmed);
+          if (heading) {
+            const h = node('h' + Math.min(4, heading[1].length));
+            renderInline(h, heading[2]);
+            container.append(h);
+            i++;
+            continue;
+          }
+
+          // Markdown table
+          if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+            const headers = splitTableRow(line);
+            i += 2;
+            const rows = [];
+            while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+              rows.push(splitTableRow(lines[i]));
+              i++;
+            }
+            const wrap = node('div', 'table-wrap');
+            const table = node('table', 'md-table');
+            const thead = node('thead');
+            const trHead = node('tr');
+            for (const cell of headers) {
+              const th = node('th');
+              renderInline(th, cell);
+              trHead.append(th);
+            }
+            thead.append(trHead);
+            const tbody = node('tbody');
+            for (const row of rows) {
+              const tr = node('tr');
+              for (let c = 0; c < Math.max(headers.length, row.length); c++) {
+                const td = node('td');
+                renderInline(td, row[c] ?? '');
+                tr.append(td);
+              }
+              tbody.append(tr);
+            }
+            table.append(thead, tbody);
+            wrap.append(table);
+            container.append(wrap);
+            continue;
+          }
+
+          // Blockquote
+          if (trimmed.startsWith('>')) {
+            const qLines = [];
+            while (i < lines.length && lines[i].trim().startsWith('>')) {
+              qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+              i++;
+            }
+            const bq = node('blockquote');
+            renderInline(bq, qLines.join('\n'));
+            container.append(bq);
+            continue;
+          }
+
+          // Lists
+          if (/^(?:[-*+]|\d+[.)])\s+/.test(trimmed)) {
+            const ordered = /^\d+[.)]\s+/.test(trimmed);
+            const list = node(ordered ? 'ol' : 'ul');
+            const itemRe = ordered ? /^\d+[.)]\s+(.*)$/ : /^[-*+]\s+(.*)$/;
+            while (i < lines.length) {
+              const m = itemRe.exec(lines[i].trim());
+              if (!m) break;
+              const li = node('li');
+              renderInline(li, m[1]);
+              list.append(li);
+              i++;
+            }
+            container.append(list);
+            continue;
+          }
+
+          // Paragraph (stops on blank line or next block construct)
+          const pLines = [];
+          while (i < lines.length) {
+            const cur = lines[i];
+            const t = cur.trim();
+            if (!t || /^#{1,4}\s+/.test(t) || /^(`{3,}|~{3,})/.test(t) || t.startsWith('$$') || t.startsWith('\\[')
+                || t.startsWith('>') || /^(?:[-*+]|\d+[.)])\s+/.test(t)
+                || (cur.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))) {
+              break;
+            }
+            pLines.push(cur);
+            i++;
+          }
+          if (pLines.length) {
+            const p = node('p');
+            renderInline(p, pLines.join('\n'));
+            container.append(p);
+          } else {
+            i++;
+          }
+        }
+      }
+
+      // ---- Search highlight over rendered DOM (skips <math> internals safely) ----
+      function clearHighlights(root) {
+        for (const mark of [...root.querySelectorAll('mark.hit')]) {
+          const parent = mark.parentNode;
+          if (!parent) continue;
+          parent.replaceChild(document.createTextNode(mark.textContent), mark);
+          parent.normalize();
+        }
+        state.hits = [];
+        state.hitIndex = -1;
+      }
+
+      function applySearch() {
+        const reader = $('reader-view');
+        clearHighlights(reader);
+        const query = state.query.trim();
+        if (!query || state.view === 'raw') {
+          $('search-count').textContent = '';
+          $('search-prev').disabled = true;
+          $('search-next').disabled = true;
+          return;
+        }
+        const needle = query.toLowerCase();
+        const walker = document.createTreeWalker(reader, NodeFilter.SHOW_TEXT, {
+          acceptNode(textNode) {
+            if (!textNode.nodeValue || !textNode.parentElement) return NodeFilter.FILTER_REJECT;
+            if (textNode.parentElement.closest('math')) return NodeFilter.FILTER_REJECT;
+            return textNode.nodeValue.toLowerCase().includes(needle) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+          },
+        });
+        const textNodes = [];
+        let current;
+        while ((current = walker.nextNode())) textNodes.push(current);
+
+        for (const textNode of textNodes) {
+          const text = textNode.nodeValue;
+          const lower = text.toLowerCase();
+          const frag = document.createDocumentFragment();
+          let pos = 0, idx;
+          while ((idx = lower.indexOf(needle, pos)) !== -1) {
+            if (idx > pos) frag.append(text.slice(pos, idx));
+            const mark = node('mark', 'hit', text.slice(idx, idx + query.length));
+            state.hits.push(mark);
+            frag.append(mark);
+            pos = idx + query.length;
+          }
+          if (pos < text.length) frag.append(text.slice(pos));
+          textNode.parentNode.replaceChild(frag, textNode);
+        }
+
+        if (state.hits.length) {
+          state.hitIndex = 0;
+          focusHit(0, false);
+        } else {
+          $('search-count').textContent = '0 处';
+        }
+        $('search-prev').disabled = state.hits.length < 2;
+        $('search-next').disabled = state.hits.length < 2;
+      }
+
+      function focusHit(index, scroll = true) {
+        if (!state.hits.length) return;
+        for (const hit of state.hits) hit.classList.remove('active');
+        state.hitIndex = ((index % state.hits.length) + state.hits.length) % state.hits.length;
+        const target = state.hits[state.hitIndex];
+        target.classList.add('active');
+        const hiddenDetails = target.closest('details');
+        if (hiddenDetails && !hiddenDetails.open) hiddenDetails.open = true;
+        if (scroll) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        $('search-count').textContent = (state.hitIndex + 1) + ' / ' + state.hits.length;
+      }
+
+      // ---- Rendering ----
+      function setProjects(projects) {
+        state.projects = Array.isArray(projects) ? projects : [];
+        const select = $('project-picker');
+        const active = state.preview?.workdir || '';
+        select.replaceChildren();
+        if (!state.projects.length) {
+          select.add(new Option('暂无自动发现的论文项目', ''));
+        } else {
+          for (const item of state.projects) {
+            const label = `${item.name}（已定稿 ${item.committed_sections}/${item.total_sections} 节）`;
+            select.add(new Option(label, item.workdir));
+          }
+        }
+        if (active && state.projects.some((item) => item.workdir === active)) {
+          select.value = active;
+        }
+        updateEnabled();
+      }
+
+      function activeMergeMode() {
+        if (state.view === 'raw') return state.rawScope;
+        return state.view === 'full' ? 'full' : 'committed';
+      }
+
+      function activeMarkdown() {
+        if (!state.preview) return '';
+        return activeMergeMode() === 'full' ? state.preview.full_markdown : state.preview.committed_markdown;
+      }
+
+      function renderSectionCard(sec) {
+        const cls = sec.is_committed ? 'section-card committed' : sec.state === 'manual_drift' ? 'section-card drift' : 'section-card';
+        const card = node('article', cls);
+        card.id = 'sec-' + sec.section_id;
+        const head = node('div', 'section-head');
+        const left = node('div', 'row');
+        const badgeCls = sec.is_committed ? 'badge committed' : sec.state === 'partition_only' ? 'badge' : 'badge warn';
+        left.append(node('span', badgeCls, sec.state_label));
+        left.append(node('span', 'section-meta', sec.section_id));
+        const right = node('span', 'subtle', `${sec.char_count.toLocaleString()} 字 · ${sec.path}`);
+        head.append(left, right);
+        const body = node('div', 'md-body');
+        renderMarkdown(body, sec.text || '（本节暂无正文）');
+        card.append(head, body);
+        return card;
+      }
+
+      function renderPlaceholder(sec) {
+        const details = node('details', 'placeholder-strip');
+        details.id = 'sec-' + sec.section_id;
+        const summary = node('summary');
+        const left = node('span', '', `▸ ${sec.section_id} · ${sec.title}`);
+        const badgeCls = sec.state === 'partition_only' ? 'badge' : 'badge warn';
+        const right = node('span', 'row');
+        right.append(node('span', badgeCls, sec.state_label), node('span', 'subtle', '点击展开对照'));
+        summary.append(left, right);
+        const body = node('div', 'placeholder-body md-body');
+        renderMarkdown(body, sec.text || '（本节暂无正文）');
+        details.append(summary, body);
+        return details;
+      }
+
+      function renderAll() {
+        const preview = state.preview;
+        $('tab-committed').setAttribute('aria-pressed', state.view === 'committed');
+        $('tab-full').setAttribute('aria-pressed', state.view === 'full');
+        $('tab-raw').setAttribute('aria-pressed', state.view === 'raw');
+        $('placeholder-toggle-wrap').hidden = state.view !== 'committed';
+
+        if (!preview) {
+          $('project-title').textContent = '定稿合并';
+          $('summary-badge').hidden = true;
+          $('style-badge').hidden = true;
+          $('toc-panel').hidden = true;
+          $('raw-view').hidden = true;
+          $('reader-view').hidden = false;
+          $('reader-view').replaceChildren(
+            node('div', 'panel empty-box', '未自动检测到论文项目。展开上方「项目切换与导出设置」输入含 paper_manifest.md 的论文目录路径。')
+          );
+          updateEnabled();
+          requestAnimationFrame(reportSize);
+          return;
+        }
+
+        const sum = preview.summary;
+        $('project-title').textContent = preview.project_name + ' · 定稿合并';
+        $('summary-badge').hidden = false;
+        $('summary-badge').textContent = `已定稿 ${sum.committed_sections}/${sum.total_sections} 节 · ${sum.committed_chars.toLocaleString()} 字`;
+        $('style-badge').hidden = false;
+        $('style-badge').textContent = preview.has_style_profile ? '风格卡：已配置' : '风格卡：未配置';
+        $('workdir-path').textContent = '当前论文目录：' + preview.workdir;
+        const mergeMode = activeMergeMode();
+        const defaultName = mergeMode === 'full' ? 'full_merged.md' : 'committed_merged.md';
+        $('export-filename').placeholder = `导出文件名（默认 ${defaultName}，保存在 exports/ 下）`;
+        $('export-btn').textContent = mergeMode === 'full' ? '导出全稿 .md' : '导出定稿 .md';
+
+        // TOC
+        const tocPanel = $('toc-panel');
+        const tocList = $('toc-list');
+        tocPanel.hidden = false;
+        $('toc-summary').textContent = `章节目录（已定稿 ${sum.committed_sections} 节 / 共 ${sum.total_sections} 节）`;
+        tocList.replaceChildren();
+        for (const sec of preview.sections) {
+          const btn = node('button', 'toc-chip' + (sec.is_committed ? ' committed' : ''));
+          const dotCls = sec.is_committed ? 'dot committed' : sec.state === 'partition_only' ? 'dot' : 'dot warn';
+          btn.append(node('span', dotCls), node('span', 'label', `${sec.section_id} ${sec.title !== sec.section_id ? '· ' + sec.title : ''}`));
+          btn.title = `${sec.section_id}（${sec.state_label}，${sec.char_count} 字）`;
+          btn.addEventListener('click', () => {
+            if (state.view === 'raw') {
+              state.view = sec.is_committed ? 'committed' : 'full';
+              renderAll();
+            } else if (state.view === 'committed' && !sec.is_committed && !state.showPlaceholders) {
+              state.showPlaceholders = true;
+              $('show-placeholders').checked = true;
+              renderAll();
+            }
+            const target = document.getElementById('sec-' + sec.section_id);
+            if (target) {
+              if (target.tagName === 'DETAILS') target.open = true;
+              target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+          });
+          tocList.append(btn);
+        }
+
+        // Body view
+        const reader = $('reader-view');
+        const rawView = $('raw-view');
+        if (state.view === 'raw') {
+          reader.hidden = true;
+          rawView.hidden = false;
+          $('raw-mode-committed').setAttribute('aria-pressed', state.rawScope === 'committed');
+          $('raw-mode-full').setAttribute('aria-pressed', state.rawScope === 'full');
+          const text = activeMarkdown();
+          $('raw-title').textContent = state.rawScope === 'full' ? '全稿合体 Markdown 源码' : '仅已定稿合并 Markdown 源码';
+          const chars = state.rawScope === 'full' ? sum.full_chars : sum.committed_chars;
+          $('raw-stats').textContent = `${chars.toLocaleString()} 字`;
+          $('raw-text').value = text || (state.rawScope === 'committed' ? '（当前还没有已定稿的章节）' : '（正文为空）');
+        } else {
+          rawView.hidden = true;
+          reader.hidden = false;
+          reader.replaceChildren();
+          if (state.view === 'committed') {
+            if (sum.committed_sections === 0) {
+              reader.append(node('div', 'panel empty-box', '当前还没有已批准定稿的章节。可切换到「全稿合体」查看原稿各节，或完成首节定稿后点击「刷新」。'));
+            }
+            for (const sec of preview.sections) {
+              if (sec.is_committed) reader.append(renderSectionCard(sec));
+              else if (state.showPlaceholders) reader.append(renderPlaceholder(sec));
+            }
+          } else {
+            for (const sec of preview.sections) {
+              reader.append(renderSectionCard(sec));
+            }
+          }
+        }
+
+        applySearch();
+        updateEnabled();
+        requestAnimationFrame(reportSize);
+      }
+
+      function openPayload(payload) {
+        if (!payload || typeof payload !== 'object') return;
+        if (Array.isArray(payload.projects)) setProjects(payload.projects);
+        if (payload.preview) {
+          state.preview = payload.preview;
+          if (payload.preview.mode === 'full' && state.view !== 'raw') state.view = 'full';
+          else if (payload.preview.mode === 'committed' && state.view !== 'raw') state.view = 'committed';
+          if (payload.preview.mode === 'full' || payload.preview.mode === 'committed') {
+            state.rawScope = payload.preview.mode;
+          }
+          if (Array.isArray(payload.projects)) setProjects(payload.projects);
+        }
+        renderAll();
+      }
+
+      async function loadPreview(workdir, mode) {
+        const args = {};
+        if (workdir) args.workdir = workdir;
+        if (mode === 'committed' || mode === 'full') args.mode = mode;
+        const payload = await callTool('app_read_manuscript_preview', args);
+        openPayload(payload);
+      }
+
+      async function copyText(text) {
+        if (!text) throw new Error('当前合并正文为空，暂无可复制内容。');
+        let copied = false;
+        try {
+          await navigator.clipboard.writeText(text);
+          copied = true;
+        } catch {
+          const box = node('textarea');
+          box.value = text;
+          box.style.cssText = 'position:fixed;left:0;top:0;opacity:0;width:1px;height:1px;';
+          document.body.append(box);
+          box.select();
+          try { copied = document.execCommand('copy'); } finally { box.remove(); }
+        }
+        if (!copied) throw new Error('宿主未开放剪贴板，可切到「合并源码」手动复制。');
+        notice('已复制合并 Markdown 到剪贴板。');
+      }
+
+      async function exportToDisk() {
+        if (!state.preview) return;
+        const mode = activeMergeMode();
+        const args = { workdir: state.preview.workdir, mode };
+        const custom = $('export-filename').value.trim();
+        if (custom) args.filename = custom;
+        const result = await callTool('app_export_manuscript_preview', args);
+        notice(`已导出到 ${result.relative_path}（合并 ${result.section_count} 节，共 ${result.char_count.toLocaleString()} 字）。`);
+      }
+
+      async function downloadCopy() {
+        const text = activeMarkdown();
+        if (!text) throw new Error('当前合并正文为空，无法下载。');
+        const mode = activeMergeMode();
+        const name = $('export-filename').value.trim() || (mode === 'full' ? 'full_merged.md' : 'committed_merged.md');
+        if (state.caps.downloadFile) {
+          const response = await rpc('ui/download-file', {
+            contents: [{ type: 'resource', resource: { uri: 'file:///' + name, mimeType: 'text/markdown', text } }],
+          });
+          if (response?.isError) throw new Error('宿主未完成下载，请点击「导出合并 .md」写入项目 exports/ 目录。');
+          notice('已请求下载 ' + name + '。');
+          return;
+        }
+        const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+        const link = node('a');
+        link.download = name;
+        link.href = url;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+        notice('已生成下载副本 ' + name + '。');
+      }
+
+      // ---- Event bindings ----
+      $('tab-committed').addEventListener('click', () => { state.view = 'committed'; state.rawScope = 'committed'; renderAll(); });
+      $('tab-full').addEventListener('click', () => { state.view = 'full'; state.rawScope = 'full'; renderAll(); });
+      $('tab-raw').addEventListener('click', () => { state.view = 'raw'; renderAll(); });
+      $('raw-mode-committed').addEventListener('click', () => { state.rawScope = 'committed'; renderAll(); });
+      $('raw-mode-full').addEventListener('click', () => { state.rawScope = 'full'; renderAll(); });
+      $('show-placeholders').addEventListener('change', (e) => { state.showPlaceholders = e.target.checked; renderAll(); });
+      $('refresh-btn').addEventListener('click', () => void runAction(async () => {
+        notice('');
+        await loadPreview(state.preview?.workdir, state.view === 'full' ? 'full' : 'committed');
+        notice('已刷新为磁盘最新状态。');
+      }));
+      $('copy-btn').addEventListener('click', () => void runAction(() => copyText(activeMarkdown())));
+      $('export-btn').addEventListener('click', () => void runAction(exportToDisk));
+      $('download-copy-btn').addEventListener('click', () => void runAction(downloadCopy));
+      $('project-picker').addEventListener('change', updateEnabled);
+      $('custom-workdir').addEventListener('input', updateEnabled);
+      $('open-selected-project').addEventListener('click', () => void runAction(async () => {
+        notice('');
+        await loadPreview($('project-picker').value, 'committed');
+        $('project-panel').open = false;
+      }));
+      $('open-custom-workdir').addEventListener('click', () => void runAction(async () => {
+        notice('');
+        await loadPreview($('custom-workdir').value.trim(), 'committed');
+        $('project-panel').open = false;
+      }));
+      $('search-input').addEventListener('input', (e) => {
+        state.query = e.target.value;
+        applySearch();
+      });
+      $('search-input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && state.hits.length) {
+          e.preventDefault();
+          focusHit(state.hitIndex + (e.shiftKey ? -1 : 1), true);
+        }
+      });
+      $('search-prev').addEventListener('click', () => focusHit(state.hitIndex - 1, true));
+      $('search-next').addEventListener('click', () => focusHit(state.hitIndex + 1, true));
+
+      let requestedWorkdir = '';
+      let requestedMode = 'committed';
+      let pushed = false;
+
+      window.addEventListener('message', (event) => {
+        if (event.source !== window.parent || event.data?.jsonrpc !== '2.0') return;
+        const message = event.data;
+        if (message.id !== undefined && !message.method) {
+          const pending = requests.get(message.id);
+          if (!pending) return;
+          requests.delete(message.id);
+          clearTimeout(pending.timer);
+          if (message.error) pending.reject(new Error(message.error.message || '宿主调用失败。'));
+          else pending.resolve(message.result);
+          return;
+        }
+        if (message.method === 'ping' && message.id !== undefined) post({ id: message.id, result: {} });
+        if (message.method === 'ui/notifications/host-context-changed') applyHostContext(message.params);
+        if (message.method === 'ui/notifications/tool-input') {
+          const args = message.params?.arguments || {};
+          if (typeof args.workdir === 'string' && args.workdir.trim()) requestedWorkdir = args.workdir.trim();
+          if (args.mode === 'full' || args.mode === 'committed') requestedMode = args.mode;
+        }
+        if (message.method === 'ui/notifications/tool-result') {
+          const payload = payloadOf(message.params);
+          if (payload?.error) {
+            notice(payload.error, true);
+          } else if (payload?.preview || Array.isArray(payload?.projects)) {
+            pushed = true;
+            openPayload(payload);
+          }
+        }
+        if (message.method === 'ui/resource-teardown' && message.id !== undefined) {
+          post({ id: message.id, result: {} });
+        }
+      });
+
+      if (typeof ResizeObserver === 'function') new ResizeObserver(reportSize).observe(document.querySelector('main'));
+      window.addEventListener('resize', reportSize);
+
+      async function boot() {
+        updateEnabled();
+        try {
+          const response = await rpc('ui/initialize', {
+            protocolVersion: PROTOCOL_VERSION,
+            appInfo: { name: 'AgentBridge Manuscript Preview', version: '1.0.0' },
+            appCapabilities: {},
+          }, 12000);
+          state.caps = response?.hostCapabilities || {};
+          state.connected = true;
+          applyHostContext(response?.hostContext);
+          post({ method: 'ui/notifications/initialized', params: {} });
+          updateEnabled();
+          reportSize();
+          if (!pushed) {
+            await loadPreview(requestedWorkdir || undefined, requestedMode);
+          }
+        } catch (error) {
+          notice(error.message || String(error), true);
+        }
+      }
+
+      void boot();
+    })();
+  </script>
+</body>
+</html>

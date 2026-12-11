@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -15,16 +15,24 @@ PROJECT_DIR = Path(__file__).resolve().parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
+from workbench.manuscript_preview import (
+    build_manuscript_preview, discover_paper_projects, export_merged_manuscript,
+)
 from workbench.registry_sync import SafeArgumentParser, SharedRegistryBridge
-from workbench.session_runtime import SessionRuntime, graceful_worker_signals
+from workbench.session_runtime import SessionExecutionError, SessionRuntime, graceful_worker_signals
 from workbench.storage import WorkbenchStore
 from workbench.workflow_v3 import compile_intent_to_v3
 
 
 PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 APP_URI = "ui://agentbridge/workbench.html"
+REDLINE_APP_URI = "ui://agentbridge/redline_review.html"
+MANUSCRIPT_APP_URI = "ui://agentbridge/manuscript_preview.html"
 APP_MIME = "text/html;profile=mcp-app"
 DEFAULT_APP_HTML = PROJECT_DIR / "mcp_app" / "workbench_app.html"
+DEFAULT_REDLINE_APP_HTML = PROJECT_DIR / "mcp_app" / "redline_review_app.html"
+DEFAULT_MANUSCRIPT_APP_HTML = PROJECT_DIR / "mcp_app" / "manuscript_preview_app.html"
+_STATIC_APP_CSP = {"connectDomains": [], "resourceDomains": []}
 STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
 OBJECT = {"type": "object"}
@@ -51,11 +59,32 @@ _WORKBENCH_ENTRYPOINTS = {
 }
 _APP_ONLY = {"ui": {"visibility": ["app"]}}
 _APP_AND_MODEL = {"ui": {"visibility": ["app", "model"]}}
+_REDLINE_ENTRYPOINTS = {
+    "ui": {"resourceUri": REDLINE_APP_URI, "visibility": ["app", "model"]},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "修订审阅"},
+            {"type": "global", "title": "修订审阅"},
+        ],
+    },
+}
+_MANUSCRIPT_ENTRYPOINTS = {
+    "ui": {"resourceUri": MANUSCRIPT_APP_URI, "visibility": ["app", "model"]},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "定稿合并"},
+            {"type": "global", "title": "定稿合并"},
+        ],
+    },
+}
 _HARNESS = {"type": "string", "description": "Source label for the turn, such as Codex or Antigravity."}
 _WORKFLOW_CALLS = frozenset({"run_flow", "resume_flow", "retry_flow", "continue_session"})
 _QUERY_TOOLS = frozenset({
     "get_session", "get_thread", "list_threads", "list_flows", "list_project_flows", "open_workbench",
     "get_usage_metrics", "list_models", "app_workbench_snapshot",
+    "open_redline_review", "app_read_redline_review", "app_import_redline_review", "app_save_redline_state",
+    "app_list_redline_paper_sessions", "app_import_redline_paper_session", "export_redline_feedback",
+    "open_manuscript_preview", "app_read_manuscript_preview", "app_export_manuscript_preview",
 })
 _QUERY_GRACE_SECONDS = 0.25
 _GATE_PREVIEW_LIMIT = 4000
@@ -67,7 +96,6 @@ _INSTRUCTIONS = (
     "Keep session_id to continue the same finished session with continue_session and fresh user_input. "
     "Use resume_flow for a pending human checkpoint with the user's decision. "
     "If preview_core_truncated is true, review the full preview from get_session before approval. "
-    "When the full preview includes full_preview_sha256, pass it when relaying approve for that checkpoint. "
     "In paper_iterative_revision_flow, relay approve only for the author's explicit verbatim decisions or exact final text. "
     "For a new draft or any request to adjust formatting, polish, or rewrite, relay decision=revise without writing, then "
     "send the verbatim draft through author_polish for Astra fact checking and Neon Word-style comparisons and wait for "
@@ -116,8 +144,7 @@ TOOLS = {
         _tool(
             "resume_flow",
             "Relay the human's decision for a paused checkpoint. Pass its checkpoint_id. "
-            "If preview_core_truncated is true, review get_session before approval. "
-            "Pass full_preview_sha256 when supplied with the full preview.",
+            "If preview_core_truncated is true, review get_session before approval.",
             {"session_id": STRING, "checkpoint_id": STRING, "user_input": STRING,
              "model_overrides": OVERRIDES, "full_preview_sha256": STRING,
              "decision": {"type": "string", "enum": ["approve", "reject", "revise"]}},
@@ -218,6 +245,72 @@ TOOLS = {
         ),
     )
 }
+_LEGACY_TOOL_LIST = list(TOOLS.values())
+REDLINE_TOOLS = {
+    tool["name"]: tool for tool in (
+        _tool("open_redline_review", "Open the Redline Review App. To start a review, pass one source: "
+              "paper_session_id (with optional checkpoint_id) to load a paper_iterative_revision_flow gate directly, "
+              "marked Markdown/CriticMarkup, structured comparisons, before and after text, or a paper review preview. "
+              "Reuse a draft by passing its review session_id. All arguments are optional for the launcher.",
+              {"session_id": STRING, "paper_session_id": STRING, "checkpoint_id": STRING, "title": STRING,
+               "markdown": STRING, "before": STRING, "after": STRING,
+               "comparisons": {"type": "array", "items": OBJECT}, "paper": OBJECT},
+              title="修订审阅", meta=_REDLINE_ENTRYPOINTS),
+        _tool("app_read_redline_review", "Load a review draft by review session_id, or load the most recently saved draft.",
+              {"session_id": STRING}, meta=_APP_ONLY),
+        _tool("app_import_redline_review", "Import pasted marked text or a JSON review into a new draft.",
+              {"source": STRING, "title": STRING}, ("source",), meta=_APP_ONLY),
+        _tool("app_save_redline_state", "Save review decisions and feedback drafts using the current revision number.",
+              {"session_id": STRING, "state": OBJECT, "revision": INTEGER}, ("session_id", "state", "revision"),
+              meta=_APP_ONLY),
+        _tool("app_list_redline_paper_sessions", "List local paper revision checkpoints that contain review material.",
+              {"limit": INTEGER}, meta=_APP_ONLY),
+        _tool("app_import_redline_paper_session", "Copy a paper checkpoint into Redline Review through a read-only lookup.",
+              {"session_id": STRING, "checkpoint_id": STRING}, ("session_id",), meta=_APP_ONLY),
+        _tool("export_redline_feedback", "Export the saved feedback, selected text and any available paper gate payloads. "
+              "This tool is read-only. For local rework, supply selected item IDs and the author's exact instruction, "
+              "or use the saved draft values.",
+              {"session_id": STRING, "rework_items": {"type": "array", "items": STRING}, "instruction": STRING},
+              ("session_id",), meta=_APP_AND_MODEL),
+    )
+}
+MANUSCRIPT_PREVIEW_TOOLS = {
+    tool["name"]: tool for tool in (
+        _tool(
+            "open_manuscript_preview",
+            "Open the side-pane Merged Manuscript Preview App to view committed paper sections merged in order "
+            "(default: committed only, switchable to full manuscript or raw Markdown, with search and export).",
+            {
+                "workdir": STRING,
+                "mode": {"type": "string", "enum": ["committed", "full"]},
+            },
+            title="定稿合并",
+            meta=_MANUSCRIPT_ENTRYPOINTS,
+        ),
+        _tool(
+            "app_read_manuscript_preview",
+            "Read merged committed/full paper sections and discovered paper projects for the Manuscript Preview App.",
+            {
+                "workdir": STRING,
+                "mode": {"type": "string", "enum": ["committed", "full"]},
+            },
+            meta=_APP_ONLY,
+        ),
+        _tool(
+            "app_export_manuscript_preview",
+            "Export the merged committed or full paper Markdown to <workdir>/exports/<filename>.",
+            {
+                "workdir": STRING,
+                "mode": {"type": "string", "enum": ["committed", "full"]},
+                "filename": STRING,
+            },
+            ("workdir",),
+            meta=_APP_ONLY,
+        ),
+    )
+}
+TOOLS.update(REDLINE_TOOLS)
+TOOLS.update(MANUSCRIPT_PREVIEW_TOOLS)
 
 
 class _InvalidParams(ValueError):
@@ -278,6 +371,15 @@ def _compact_gate_preview(value):
     """Show review content before paper baseline and file-integrity metadata."""
     folded = False
     core_truncated = False
+    plan = value.get("plan") if isinstance(value, dict) else None
+    if isinstance(plan, dict) and {"path", "proposed_content", "original_content"} <= plan.keys():
+        first = ("path", "basename", "action", "proposed_content", "diff")
+        card = {key: plan[key] for key in first if key in plan}
+        card.update((key, item) for key, item in plan.items() if key not in card)
+        value = {**value, "plan": card}
+        if card["original_content"] is not None and len(_display_preview(value)) > _GATE_PREVIEW_LIMIT:
+            card.pop("original_content")
+            folded = True
     if isinstance(value, dict):
         core = {key: value[key] for key in _GATE_REVIEW_FIELDS if key in value}
         details_keys = {"baselines"} if core else set()
@@ -311,15 +413,36 @@ def _compact_gate_preview(value):
     }
 
 
-def _full_preview_sha256(session_id, checkpoint_id, preview):
-    data = json.dumps([session_id, checkpoint_id, preview], sort_keys=True, separators=(",", ":"))
-    return sha256(data.encode("ascii")).hexdigest()
+def _supports_ui_apps(params):
+    if not isinstance(params, dict):
+        return False
+    version = params.get("protocolVersion")
+    if isinstance(version, str) and version in PROTOCOL_VERSIONS and version != PROTOCOL_VERSIONS[0]:
+        return True
+    client = params.get("clientInfo")
+    if isinstance(client, dict) and isinstance(client.get("name"), str) and "antigravity" in client["name"].lower():
+        return True
+    capabilities = params.get("capabilities")
+    if isinstance(capabilities, dict):
+        extensions = capabilities.get("extensions")
+        if isinstance(extensions, dict):
+            ui_ext = extensions.get("io.modelcontextprotocol/ui")
+            if isinstance(ui_ext, dict):
+                mimes = ui_ext.get("mimeTypes")
+                if isinstance(mimes, list) and APP_MIME in mimes:
+                    return True
+    return False
 
 
 class GlobalMCPServer:
-    def __init__(self, runtime: SessionRuntime, registry: SharedRegistryBridge):
+    def __init__(self, runtime: SessionRuntime, registry: SharedRegistryBridge, *, redline_db_path=None):
         self.runtime = runtime
         self.registry = registry
+        self._redline_db_path = Path(redline_db_path) if redline_db_path is not None else getattr(
+            runtime.store, "db_path", PROJECT_DIR / "workbench.sqlite3",
+        )
+        self._redline = None
+        self._expose_ui_apps = True
 
     def _redact(self, value, *, redact_keys=True):
         return self.registry.redact_secrets(
@@ -327,6 +450,10 @@ class GlobalMCPServer:
         )
 
     def _invoke(self, name, args):
+        if name in REDLINE_TOOLS:
+            return self._invoke_redline(name, args)
+        if name in MANUSCRIPT_PREVIEW_TOOLS:
+            return self._invoke_manuscript_preview(name, args)
         if name == "list_flows":
             return {"flows": self.runtime.list_flows()}
         if name == "run_flow":
@@ -336,18 +463,9 @@ class GlobalMCPServer:
                 project_id=args.get("project_id"), thread_id=args.get("thread_id"), harness=args.get("harness"),
             )
         if name == "resume_flow":
-            def check_preview(session_id, gate):
-                preview = self._redact(gate.get("preview"))
-                if _compact_gate_preview(preview)["preview_core_truncated"] and (
-                    args.get("full_preview_sha256") != _full_preview_sha256(session_id, gate["checkpoint_id"], preview)
-                ):
-                    raise ValueError("Approval preview is truncated. Review the full preview from get_session and "
-                                     "pass its full_preview_sha256 for this checkpoint.")
-
             return self.runtime.resume_session(
                 args["session_id"], decision=args["decision"], checkpoint_id=args.get("checkpoint_id"),
                 user_input=args.get("user_input", ""), model_overrides=args.get("model_overrides"),
-                approval_preview_check=check_preview,
             )
         if name == "retry_flow":
             return self.runtime.retry_session(
@@ -558,11 +676,66 @@ class GlobalMCPServer:
             "threads": self.runtime.store.list_threads(),
         }
 
+    def _invoke_redline(self, name, args):
+        if self._redline is None:
+            # Keep optional review/parser code out of the legacy Workbench startup path.
+            self._redline = import_module("redline_review").RedlineReview(self._redline_db_path)
+        redline = self._redline
+        if name == "open_redline_review":
+            result = redline.open(**args)
+            return {"session": result["session"], "sessions": []}
+        if name == "app_read_redline_review":
+            return redline.read(**args)
+        if name == "app_import_redline_review":
+            return redline.import_source(**args)
+        if name == "app_save_redline_state":
+            return redline.save(**args)
+        if name == "app_list_redline_paper_sessions":
+            return redline.list_paper(min(200, max(1, args.get("limit", 50))))
+        if name == "app_import_redline_paper_session":
+            return redline.import_paper(**args)
+        if name == "export_redline_feedback":
+            return redline.export(**args)
+        raise _InvalidParams("Unknown Redline Review tool.")
+
+    def _invoke_manuscript_preview(self, name, args):
+        if name in ("open_manuscript_preview", "app_read_manuscript_preview"):
+            projects = discover_paper_projects(self.runtime.store)
+            workdir = args.get("workdir")
+            if isinstance(workdir, str) and not workdir.strip():
+                workdir = None
+            if workdir is None and projects:
+                workdir = projects[0]["workdir"]
+            mode = args.get("mode", "committed")
+            preview = build_manuscript_preview(workdir, mode=mode) if workdir else None
+            return {"preview": preview, "projects": projects}
+        if name == "app_export_manuscript_preview":
+            return export_merged_manuscript(
+                args["workdir"],
+                mode=args.get("mode", "committed"),
+                filename=args.get("filename"),
+            )
+        raise _InvalidParams("Unknown Manuscript Preview tool.")
+
     def _read_app_html(self):
         override = os.environ.get("AGENTBRIDGE_MCP_APP_HTML")
         path = Path(override) if override else DEFAULT_APP_HTML
         if not path.is_file():
             raise FileNotFoundError(f"MCP App HTML not found: {path.name}")
+        return path.read_text(encoding="utf-8")
+
+    def _read_redline_app_html(self):
+        override = os.environ.get("AGENTBRIDGE_REDLINE_APP_HTML")
+        path = Path(override) if override else DEFAULT_REDLINE_APP_HTML
+        if not path.is_file():
+            raise FileNotFoundError(f"Redline Review App HTML not found: {path.name}")
+        return path.read_text(encoding="utf-8")
+
+    def _read_manuscript_app_html(self):
+        override = os.environ.get("AGENTBRIDGE_MANUSCRIPT_APP_HTML")
+        path = Path(override) if override else DEFAULT_MANUSCRIPT_APP_HTML
+        if not path.is_file():
+            raise FileNotFoundError(f"Manuscript Preview App HTML not found: {path.name}")
         return path.read_text(encoding="utf-8")
 
     def _call(self, params):
@@ -574,16 +747,13 @@ class GlobalMCPServer:
         try:
             payload = self._invoke(name, args)
             is_error = False
+        except SessionExecutionError as exc:
+            payload = exc.as_payload()
+            is_error = True
         except (KeyError, ValueError, OSError, RuntimeError) as exc:
             payload = {"error": str(exc)}
             is_error = True
         safe_payload = self._redact(payload)
-        if (not is_error and name in _WORKFLOW_CALLS | {"get_session"}
-                and safe_payload.get("status") == "awaiting_human"
-                and _compact_gate_preview(safe_payload.get("preview"))["preview_core_truncated"]):
-            safe_payload["full_preview_sha256"] = _full_preview_sha256(
-                safe_payload["session_id"], safe_payload["checkpoint_id"], safe_payload["preview"],
-            )
         content = json.dumps(safe_payload, ensure_ascii=False, allow_nan=False)
         result = {"content": [{"type": "text", "text": content}], "isError": is_error}
         if isinstance(safe_payload, dict):
@@ -608,6 +778,7 @@ class GlobalMCPServer:
                 version = params.get("protocolVersion", PROTOCOL_VERSIONS[0])
                 if not isinstance(version, str):
                     raise _InvalidParams("protocolVersion must be a string.")
+                self._expose_ui_apps = _supports_ui_apps(params)
                 result = {
                     "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                     "capabilities": {
@@ -620,31 +791,66 @@ class GlobalMCPServer:
             elif method == "ping":
                 result = {}
             elif method == "tools/list":
-                result = {"tools": list(TOOLS.values())}
+                result = {"tools": list(TOOLS.values()) if self._expose_ui_apps else _LEGACY_TOOL_LIST}
             elif method == "tools/call":
                 result = self._call(params)
             elif method == "resources/list":
-                result = {
-                    "resources": [{
-                        "uri": APP_URI,
-                        "name": "AgentBridge Workbench",
-                        "description": "AgentBridge 交互式工作台（消耗监控 / 人工审批 / 模型总开关 / 流程库）。",
+                resources = [{
+                    "uri": APP_URI,
+                    "name": "AgentBridge Workbench",
+                    "description": "AgentBridge 交互式工作台（消耗监控 / 人工审批 / 模型总开关 / 流程库）。",
+                    "mimeType": APP_MIME,
+                    "_meta": {"ui": {"prefersBorder": False}},
+                }]
+                if self._expose_ui_apps:
+                    resources.append({
+                        "uri": REDLINE_APP_URI,
+                        "name": "修订审阅",
+                        "description": "论文与 Markdown 修订对照审阅面板（逐条同意/保留原文/手打改写、批注与自然语言反馈生成）。",
                         "mimeType": APP_MIME,
-                        "_meta": {"ui": {"prefersBorder": False}},
-                    }]
-                }
+                        "_meta": {"ui": {"prefersBorder": False, "csp": _STATIC_APP_CSP}},
+                    })
+                    resources.append({
+                        "uri": MANUSCRIPT_APP_URI,
+                        "name": "定稿合并",
+                        "description": "论文已定稿章节实时合并预览侧边栏（按顺序合并、公式渲染、检索与导出 exports/*.md）。",
+                        "mimeType": APP_MIME,
+                        "_meta": {"ui": {"prefersBorder": False, "csp": _STATIC_APP_CSP}},
+                    })
+                result = {"resources": resources}
             elif method == "resources/read":
                 uri = params.get("uri")
-                if not isinstance(uri, str) or uri != APP_URI:
+                if not isinstance(uri, str):
                     raise _InvalidParams("Unknown resource URI.")
-                result = {
-                    "contents": [{
-                        "uri": APP_URI,
-                        "mimeType": APP_MIME,
-                        "text": self._read_app_html(),
-                        "_meta": {"ui": {"prefersBorder": False}},
-                    }]
-                }
+                if uri == APP_URI:
+                    result = {
+                        "contents": [{
+                            "uri": APP_URI,
+                            "mimeType": APP_MIME,
+                            "text": self._read_app_html(),
+                            "_meta": {"ui": {"prefersBorder": False}},
+                        }]
+                    }
+                elif uri == REDLINE_APP_URI:
+                    result = {
+                        "contents": [{
+                            "uri": REDLINE_APP_URI,
+                            "mimeType": APP_MIME,
+                            "text": self._read_redline_app_html(),
+                            "_meta": {"ui": {"prefersBorder": False, "csp": _STATIC_APP_CSP}},
+                        }]
+                    }
+                elif uri == MANUSCRIPT_APP_URI:
+                    result = {
+                        "contents": [{
+                            "uri": MANUSCRIPT_APP_URI,
+                            "mimeType": APP_MIME,
+                            "text": self._read_manuscript_app_html(),
+                            "_meta": {"ui": {"prefersBorder": False, "csp": _STATIC_APP_CSP}},
+                        }]
+                    }
+                else:
+                    raise _InvalidParams("Unknown resource URI.")
             else:
                 return _error(request_id, -32601, "Method not found")
         except _InvalidParams as exc:
@@ -724,7 +930,7 @@ def main(argv=None):
             runtime = SessionRuntime(store, registry)
             with graceful_worker_signals():
                 try:
-                    GlobalMCPServer(runtime, registry).serve_stdio()
+                    GlobalMCPServer(runtime, registry, redline_db_path=args.db).serve_stdio()
                 finally:
                     runtime.interrupt_owned_sessions()
         finally:

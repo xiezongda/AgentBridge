@@ -34,6 +34,7 @@ export const api = {
   template: (id) => request(item('/api/templates', id)),
   createTemplate: (template) => write('/api/templates', 'POST', template),
   updateTemplate: (id, template) => write(item('/api/templates', id), 'PUT', template),
+  renameTemplate: (id, name) => write(item('/api/templates', id), 'PATCH', { name }),
   deleteTemplate: (id) => write(item('/api/templates', id), 'DELETE'),
   conversations: () => list('/api/conversations', 'conversations'),
   conversation: (id, signal) => request(item('/api/conversations', id), { signal }),

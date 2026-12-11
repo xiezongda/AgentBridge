@@ -8,7 +8,7 @@ from subprocess import TimeoutExpired
 from time import monotonic
 from uuid import uuid4
 
-from .adapters import AdapterRegistry, agy_prompt_fits
+from .adapters import AdapterRegistry, _CodexStalledError, agy_prompt_fits
 from .graph import build_node_prompt, thread_model_nodes, validate_workflow
 from .models import WORKSPACE_DEFAULTS, model_timeout_s, normalize_workflow, redact_model_card
 from .telemetry import normalize_usage, sanitize_error_text
@@ -27,9 +27,11 @@ def _milliseconds(start):
 
 
 def _error_message(exc):
-    if isinstance(exc, TimeoutExpired):
+    if isinstance(exc, TimeoutExpired) and (
+        not isinstance(exc, _CodexStalledError) or exc.reason == "deadline"
+    ):
         return f"Model timed out after {exc.timeout:g} seconds."
-    return str(exc) or type(exc).__name__
+    return sanitize_error_text(str(exc) or type(exc).__name__)
 
 
 def _workspace_overrides(settings):

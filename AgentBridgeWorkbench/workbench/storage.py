@@ -21,7 +21,13 @@ from .models import (
 )
 from .registry_sync import SharedRegistryBridge
 from .telemetry import metric_elapsed_ms
-from .workflow_v3 import CURATED_V3_TEMPLATES, ZOTERO_V3_TEMPLATE, validate_workflow_v3
+from .workflow_v3 import (
+    CURATED_V3_TEMPLATES,
+    ENGINEERING_ASTRA_FIRST_TEMPLATE,
+    RESEARCH_DUAL_AUDIT_TEMPLATE,
+    ZOTERO_V3_TEMPLATE,
+    validate_workflow_v3,
+)
 
 _PRIVATE_BUNDLE_FIELDS = frozenset({"workdir", "extra_dirs", "executable", "api_key", "api_key_env"})
 _V3_SESSION_TABLE_VERSION = 1
@@ -337,6 +343,29 @@ class WorkbenchStore:
                         if _is_v3_workflow(record.get("workflow"))
                     ),
                 )
+            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('engineering_astra_first_catalog_seeded')").rowcount:
+                record = ENGINEERING_ASTRA_FIRST_TEMPLATE
+                if self._conn.execute(
+                    "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
+                    (record["id"], _encode(record)),
+                ).rowcount:
+                    self._sync_template_groups(record, None)
+            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('research_dual_audit_catalog_seeded')").rowcount:
+                record = RESEARCH_DUAL_AUDIT_TEMPLATE
+                if self._conn.execute(
+                    "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
+                    (record["id"], _encode(record)),
+                ).rowcount:
+                    self._sync_template_groups(record, None)
+            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('paper_style_profile_catalog_seeded')").rowcount:
+                path = Path(__file__).resolve().parents[1] / "templates" / "paper_style_profile_flow.json"
+                record = json.loads(path.read_text(encoding="utf-8"))
+                record["workflow"] = validate_workflow_v3(record["workflow"])
+                if self._conn.execute(
+                    "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
+                    (record["id"], _encode(record)),
+                ).rowcount:
+                    self._sync_template_groups(record, None)
 
     def close(self):
         with self._lock:
@@ -506,11 +535,22 @@ class WorkbenchStore:
             current = self.get_template(template_id)
             if current is None:
                 raise KeyError(template_id)
-            record = _normalize_stored_template({**current, **data, "id": template_id})
+            workflow = current["workflow"]
+            was_v3 = _is_v3_workflow(workflow)
+            if was_v3 and data.keys() == {"name"} and group_ids is None:
+                name = require_text(data["name"], "name")
+                if name != current["name"] and any(
+                    item["name"] == name and _is_v3_workflow(item["workflow"])
+                    for item in self.list_templates(include_v3=True)
+                ):
+                    raise ConflictError(f"Workflow name already exists: {name}")
+                record = {**current, "name": name, "workflow": {**workflow, "name": name}}
+            else:
+                record = _normalize_stored_template({**current, **data, "id": template_id})
             self._conn.execute(
                 "UPDATE templates SET record = ? WHERE id = ?", (_encode(record), template_id),
             )
-            self._sync_template_groups(record, group_ids, was_v3=_is_v3_workflow(current["workflow"]))
+            self._sync_template_groups(record, group_ids, was_v3=was_v3)
         return record
 
     def delete_template(self, template_id):

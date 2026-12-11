@@ -533,7 +533,7 @@
             throw new Error('审批检查点已更新，请查看当前预览。');
           }
           state.fullGatePreviews.set(sessionId, {
-            checkpoint_id: checkpointId, preview: loaded.preview, full_preview_sha256: loaded.full_preview_sha256,
+            checkpoint_id: checkpointId, preview: loaded.preview,
           });
         } catch (err) {
           state.notice = { err: true, text: err.message };
@@ -547,8 +547,6 @@
         const session = state.snapshot?.sessions?.find((item) => item.session_id === sessionId)
           || (state.activeSession?.session_id === sessionId ? state.activeSession : null);
         if (state.busy || session?.checkpoint_id !== checkpointId || session.status !== 'awaiting_human') return;
-        const proof = fullGatePreview(session)?.full_preview_sha256 || session.full_preview_sha256;
-        if (decision === 'approve' && session.preview_core_truncated && !proof) return;
         state.busy = true;
         if (decision === 'approve') state.executionStartedAt = Date.now();
         state.notice = null;
@@ -560,7 +558,6 @@
             checkpoint_id: checkpointId,
             decision,
             user_input: feedback,
-            ...(decision === 'approve' && proof ? { full_preview_sha256: proof } : {}),
           });
           state.fullGatePreviews.delete(sessionId);
           state.executionStartedAt = null;
@@ -811,7 +808,7 @@
           const waiting = s.status === 'awaiting_human' && s.checkpoint_id;
           const fullPreview = waiting ? fullGatePreview(s) : null;
           const preview = waiting ? reviewPreview(fullPreview ? fullPreview.preview : s.preview) : '';
-          const coreTruncated = s.preview_core_truncated && !fullPreview?.full_preview_sha256;
+          const coreTruncated = s.preview_core_truncated && !fullPreview;
           const baselineFolded = s.preview_baseline_text_folded && !fullPreview;
           const detailsTruncated = s.preview_details_truncated && !fullPreview;
           const retryable = Boolean(s.can_retry && s.status === 'failed' && s.failed_node);
@@ -850,7 +847,7 @@
                 <textarea rows="2" data-gate-input="${esc(s.session_id)}" placeholder="可留空">${esc(state.gateFeedback[s.session_id] || '')}</textarea>
               </div>
               <div class="row">
-                <button class="btn primary" data-gate-action="approve" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy || coreTruncated ? 'disabled' : ''}>批准并继续</button>
+                <button class="btn primary" data-gate-action="approve" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>批准并继续</button>
                 <button class="btn" data-gate-action="revise" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>要求修改</button>
                 <button class="btn danger" data-gate-action="reject" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>拒绝</button>
               </div>

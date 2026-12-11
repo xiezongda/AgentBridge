@@ -20,7 +20,7 @@ if str(PROJECT_DIR) not in sys.path:
 from workbench.adapters import AdapterRegistry
 from workbench.executor import WorkflowExecutor
 from workbench.registry_sync import SafeArgumentParser, SharedRegistryBridge, mcp_config_snippet
-from workbench.session_runtime import SessionRuntime, graceful_worker_signals
+from workbench.session_runtime import SessionExecutionError, SessionRuntime, graceful_worker_signals
 from workbench.storage import WorkbenchStore
 from workbench.worker import WorkerInterrupted
 
@@ -218,8 +218,8 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
                 raise ValueError("--thread attaches a new session. An existing session keeps its thread.")
             if args.harness is not None and (args.v3_resume or args.v3_retry):
                 raise ValueError("--harness labels a new turn")
-            if args.v3_continue and args.workdir is not None:
-                raise ValueError("A continued session uses its existing workdir")
+            if args.workdir is not None and (args.v3_resume or args.v3_retry or args.v3_continue):
+                raise ValueError("An existing session uses its bound workdir")
             runtime = SessionRuntime(store, registry, adapter_registry=adapter_registry)
             overrides = _parse_model_overrides(args.model_override)
             harness = args.harness if args.harness is not None else "CLI"
@@ -324,6 +324,9 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
             if turn.get("error_message"):
                 print(f"[status={turn.get('status')}] {turn['error_message']}", file=sys.stderr)
         return 0 if turn.get("status") in {"completed", "partial"} else 1
+    except SessionExecutionError as exc:
+        print_json(exc.as_payload())
+        return 1
     except Exception as exc:
         print(redact(f"run_flow error: {exc}"), file=sys.stderr)
         return 2

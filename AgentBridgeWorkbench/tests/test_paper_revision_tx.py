@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -69,17 +70,17 @@ class PaperRevisionTransactionTests(unittest.TestCase):
         }
 
     def approve(self, proposal, author_input="", *, decision="approve", checkpoint_id="checkpoint1"):
-        unsigned = {
+        record = {
             "schema": "readonly_record_v1", "gate_id": "gate_confirm_write",
             "checkpoint_id": checkpoint_id, "workdir": str(self.root), "preview": proposal,
             "user_choice": {"decision": decision, "user_input": author_input},
         }
-        op_id = digest(canonical(unsigned))
-        contents = canonical({**unsigned, "op_id": op_id})
+        contents = canonical(record)
+        op_id = digest(contents)
         path = self.approvals / f"{op_id}.json"
         path.write_bytes(contents)
         path.chmod(stat.S_IREAD)
-        return self.approvals, op_id, digest(contents)
+        return self.approvals, op_id
 
     def partition_proposal(self, split):
         return self.proposal("partition", sections=[
@@ -594,11 +595,10 @@ class PaperRevisionTransactionTests(unittest.TestCase):
                         tx.apply(*approval)
                     lock.assert_not_called()
                     write.assert_not_called()
-                approval_dir, op_id, record_sha256 = approval
+                approval_dir, op_id = approval
                 result = subprocess.run(
                     [sys.executable, "-B", str(REPO / "scripts/paper_revision_tx.py"), "apply",
-                     "--approval-dir", str(approval_dir), "--op-id", op_id,
-                     "--record-sha256", record_sha256],
+                     "--approval-dir", str(approval_dir), "--op-id", op_id],
                     capture_output=True, encoding="utf-8", check=False,
                 )
                 self.assertEqual(result.returncode, 1)
@@ -685,12 +685,16 @@ class PaperRevisionTransactionTests(unittest.TestCase):
         author = {"decisions": [{"id": "c1", "decision": "ACCEPT"}]}
         with self.assertRaisesRegex(tx.TransactionError, "approved decision"):
             tx.apply(*self.approve(proposal, author, decision="reject"))
-        approval_dir, op_id, record_sha256 = self.approve(proposal, author)
-        with self.assertRaisesRegex(tx.TransactionError, "hash"):
-            tx.apply(approval_dir, op_id, "0" * 64)
-        (approval_dir / f"{op_id}.json").chmod(stat.S_IREAD | stat.S_IWRITE)
+        approval_dir, op_id = self.approve(proposal, author)
+        record_path = approval_dir / f"{op_id}.json"
+        original_bytes = record_path.read_bytes()
+        record_path.chmod(stat.S_IREAD | stat.S_IWRITE)
         with self.assertRaisesRegex(tx.TransactionError, "read-only"):
-            tx.apply(approval_dir, op_id, record_sha256)
+            tx.apply(approval_dir, op_id)
+        record_path.write_bytes(original_bytes + b" ")
+        record_path.chmod(stat.S_IREAD)
+        with self.assertRaisesRegex(tx.TransactionError, "hash"):
+            tx.apply(approval_dir, op_id)
         self.assertEqual(self.snapshot(), snapshot)
 
     def test_repeated_apply_returns_original_receipt_after_a_later_revision(self):
@@ -828,25 +832,24 @@ class PaperRevisionTransactionTests(unittest.TestCase):
 
     def test_cli_applies_and_verifies_from_a_different_working_directory(self):
         proposal = self.one_change()
-        _, op_id, record_sha256 = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        _, op_id = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
         for command, status in (("apply", "written"), ("verify", "verified")):
             with self.subTest(command=command):
                 result = subprocess.run(
                     [sys.executable, "-B", str(REPO / "scripts/paper_revision_tx.py"), command,
-                     "--approval-dir", str(self.approvals), "--op-id", op_id,
-                     "--record-sha256", record_sha256],
+                     "--approval-dir", str(self.approvals), "--op-id", op_id],
                     cwd=self.root.parent, capture_output=True, encoding="utf-8", check=True,
                 )
                 self.assertEqual(json.loads(result.stdout)["status"], status)
 
     def test_cli_reports_blocked_on_stdout_without_writing(self):
         proposal = self.one_change()
-        _, op_id, record_sha256 = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        _, op_id = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
         self.put(self.part, b"drift")
         snapshot = self.snapshot()
         result = subprocess.run(
             [sys.executable, "-B", str(REPO / "scripts/paper_revision_tx.py"), "apply",
-             "--approval-dir", str(self.approvals), "--op-id", op_id, "--record-sha256", record_sha256],
+             "--approval-dir", str(self.approvals), "--op-id", op_id],
             capture_output=True, encoding="utf-8", check=False,
         )
         self.assertEqual(result.returncode, 1)
@@ -854,6 +857,331 @@ class PaperRevisionTransactionTests(unittest.TestCase):
             "status": "blocked", "ok": False, "error": f"Baseline drift: {self.part}",
         })
         self.assertEqual(self.snapshot(), snapshot)
+
+    def test_optional_evidence_and_text_only_baselines_work_without_extra_hashes(self):
+        proposal = self.one_change()
+        proposal.pop("evidence")
+        proposal["baselines"][self.part] = {"text": (self.root / self.part).read_bytes().decode("utf-8")}
+        ready = tx.preflight(self.root, proposal)
+        self.assertTrue(ready["ok"])
+        self.assertEqual(list(ready["protected"]), [self.source])
+        approved = self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+        receipt = tx.apply(*approved)
+        self.assertEqual(receipt["status"], "written")
+        self.assertNotIn("record_sha256", receipt)
+        self.assertTrue(tx.verify(*approved)["ok"])
+
+    def make_inspection_partition(self, chapters):
+        self.put(self.source, b"".join(chapters.values()))
+        sections = []
+        offset = 0
+        for section_id, contents in chapters.items():
+            sections.append({"section_id": section_id, "start_byte": offset,
+                             "end_byte": offset + len(contents)})
+            offset += len(contents)
+        return tx.apply(*self.approve(self.proposal("partition", sections=sections)))
+
+    def inspection_revision(self, section_id, sequence, before, after, *, modern=False):
+        proposal = self.proposal("revise", section_id=section_id, sequence=sequence,
+                                 changes=[{"id": "c1", "before": before, "after": after}])
+        part = f"parts/{section_id}.md"
+        proposal["baselines"][part] = self.baseline(part)
+        if modern:
+            proposal["source_mode"] = "revise"
+        return self.approve(proposal, {"decisions": [{"id": "c1", "decision": "ACCEPT"}]})
+
+    def test_section_inspection_uses_partition_order_latest_commits_and_exact_paragraph(self):
+        order = ["zeta", "intro", "results", "discussion", "method", "s02", "s01", "appendix",
+                 "abstract", "references", "cover", "data", "end"]
+        chapters = {item: f"# {item}\n\nPartition text.\n\n".encode("utf-8") for item in order}
+        chapters["intro"] = b"# Real introduction\r\n\r\nBefore\r\n\r\n<!-- trailing comment -->\r\n\r\n"
+        partition = self.make_inspection_partition(chapters)
+        archive_text = "  " + "逐字保留，包括空白、换行和标点。" * 96 + "\r\n  And its second line.  \r\n"
+
+        first = self.inspection_revision("intro", 9, "Before", "First")
+        legacy = tx._plan(tx._load_approval(*first), legacy_revision=True)
+        self.put(tx.PENDING, canonical(legacy.receipt))
+        tx.apply(*first)
+        second = tx.apply(*self.inspection_revision("intro", 3, "First\r\n", archive_text, modern=True))
+        self.put("revisions/intro/99_revise_" + "f" * 64 + ".md", b"Untracked final-looking file")
+        self.put("parts/aaa-untracked.md", b"# Untracked")
+        manifest = (self.root / tx.MANIFEST).read_bytes()
+        listed_order = "、".join(f"`{section}`" for section in order).encode()
+        reverse_order = "、".join(f"`{section}`" for section in reversed(order)).encode()
+        self.put(tx.MANIFEST, manifest.replace(listed_order, reverse_order) + b"\nAuthor notes\n")
+        self.assertNotEqual(digest((self.root / tx.MANIFEST).read_bytes()), second["files"][tx.MANIFEST])
+        before = self.snapshot()
+        with (
+            patch.object(tx, "_project_lock", side_effect=AssertionError("unexpected lock")),
+            patch.object(tx, "_atomic_write", side_effect=AssertionError("unexpected write")),
+            patch.object(tx, "_digest", wraps=tx._digest) as checked_digest,
+            patch.object(tx, "verify", side_effect=AssertionError("unexpected replay")),
+            patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")),
+        ):
+            result = tx.inspect_sections(self.root, "results")
+            self.assertIsNone(tx.inspect_sections(self.root, "zeta")["predecessor"])
+        latest_contents = (self.root / self.part).read_bytes()
+        checked_bytes = [entry.args[0] for entry in checked_digest.call_args_list]
+        self.assertIn(b"".join(chapters.values()), checked_bytes)
+        self.assertIn(latest_contents, checked_bytes)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(result["order_source"], "partition_receipt")
+        self.assertEqual(result["source_path"], self.source)
+        self.assertEqual([row["section_id"] for row in result["sections"]], order)
+        self.assertEqual(result["sections"][0]["op_id"], partition["op_id"])
+        predecessor = result["predecessor"]
+        self.assertEqual(predecessor["section_id"], "intro")
+        self.assertEqual(predecessor["title"], "Real introduction")
+        self.assertEqual(predecessor["state"], "committed_clean")
+        self.assertEqual(predecessor["op_id"], second["op_id"])
+        self.assertEqual(predecessor["archive_digest"], second["files"][predecessor["archive_path"]])
+        self.assertEqual(predecessor["author_signoff"], "await_author_section_signoff")
+        self.assertEqual(predecessor["paragraph"], {"text": archive_text, "path": predecessor["archive_path"],
+                                                      "start_line": 3, "end_line": 4})
+
+    def test_section_inspection_scopes_pending_and_reports_drift_and_source_conflict(self):
+        chapters = {item: f"# {item}\n\nExisting paragraph.\n\n".encode() for item in ("first", "intro", "results")}
+        partition = self.make_inspection_partition(chapters)
+        approved = self.inspection_revision("intro", 1, "Existing", "Committed")
+        committed = tx.apply(*approved)
+        pending = tx._plan(tx._load_approval(*self.inspection_revision("results", 1, "Existing", "Pending")))
+        self.put(tx.PENDING, canonical(pending.receipt))
+        self.put("parts/results.md", pending.writes["parts/results.md"])
+
+        result = tx.inspect_sections(self.root, "results")
+        self.assertEqual([row["state"] for row in result["sections"]],
+                         ["partition_only", "committed_clean", "pending_tx"])
+        self.assertEqual(result["sections"][2]["pending_op_id"], pending.receipt["op_id"])
+        self.assertEqual(result["sections"][2]["op_id"], partition["op_id"])
+        self.assertEqual(result["predecessor"]["op_id"], committed["op_id"])
+        self.assertIsNone(result["predecessor"]["author_signoff"])
+        self.assertEqual(result["predecessor"]["paragraph"]["text"], "Committed paragraph.\n")
+
+        pending_intro = tx._plan(tx._load_approval(*self.inspection_revision("intro", 2, "Committed", "Next")))
+        self.put(tx.PENDING, canonical(pending_intro.receipt))
+        result = tx.inspect_sections(self.root, "results")
+        self.assertEqual(result["predecessor"]["state"], "pending_tx")
+        self.assertEqual(result["predecessor"]["section_id"], "intro")
+        self.assertIsNone(result["predecessor"]["paragraph"])
+
+        (self.root / tx.PENDING).unlink()
+        self.put(self.part, b"# Manually shifted\n\nManual paragraph.\n")
+        result = tx.inspect_sections(self.root, "results")
+        self.assertEqual(result["predecessor"]["state"], "manual_drift")
+        self.assertEqual(result["predecessor"]["op_id"], committed["op_id"])
+        self.assertIsNone(result["predecessor"]["paragraph"])
+
+        self.put(self.source, b"External source rewrite\n")
+        result = tx.inspect_sections(self.root, "results")
+        self.assertTrue(all(row["state"] == "source_conflict" for row in result["sections"]))
+        self.assertEqual(result["predecessor"]["section_id"], "intro")
+        self.assertIsNone(result["predecessor"]["paragraph"])
+
+    def test_section_inspection_uses_only_an_explicit_legacy_manifest_order(self):
+        chapters = {item: f"# {item}\n\nOriginal paragraph.\n\n".encode() for item in ("z-last", "a-first")}
+        partition = self.make_inspection_partition(chapters)
+        (self.root / partition["receipt_path"]).unlink()
+        manifest = (self.root / tx.MANIFEST).read_bytes()
+        result = tx.inspect_sections(self.root, "a-first")
+        self.assertEqual(result["order_source"], tx.MANIFEST)
+        self.assertEqual([row["section_id"] for row in result["sections"]], list(chapters))
+        self.assertEqual(result["predecessor"]["paragraph"]["text"], "Original paragraph.\n")
+        self.assertEqual(result["predecessor"]["state"], "partition_only")
+        self.assertIsNone(result["predecessor"]["archive_digest"])
+
+        with self.assertRaisesRegex(tx.TransactionError, "Unknown section in partition order"):
+            tx.inspect_sections(self.root, "missing")
+        self.put(tx.MANIFEST, manifest + b"\n" + manifest.replace(partition["op_id"].encode(), b"0" * 64))
+        with self.assertRaisesRegex(tx.TransactionError, "Ambiguous partition order"):
+            tx.inspect_sections(self.root, "a-first")
+        self.put(tx.MANIFEST, b"# Manuscript notes\n\n- parts/z-last.md\n- parts/a-first.md\n")
+        with self.assertRaisesRegex(tx.TransactionError, "Missing ordered section list"):
+            tx.inspect_sections(self.root, "a-first")
+
+    def test_section_inspection_keeps_project_and_utf8_guards(self):
+        chapters = {"intro": b"# Intro\n\nPrior paragraph.\n", "results": b"# Results\n"}
+        self.make_inspection_partition(chapters)
+        with self.assertRaisesRegex(tx.TransactionError, "simple identifier"):
+            tx.inspect_sections(self.root, "../outside")
+        with self.assertRaisesRegex(tx.TransactionError, "absolute workdir"):
+            tx.inspect_sections(Path("relative"), "intro")
+        unrelated = self.root.parent / "different manuscript"
+        unrelated.mkdir()
+        with self.assertRaisesRegex(tx.TransactionError, "Missing ordered section list"):
+            tx.inspect_sections(unrelated, "results")
+        self.put(self.part, b"\xff")
+        with self.assertRaisesRegex(tx.TransactionError, "parts/intro.md requires UTF-8"):
+            tx.inspect_sections(self.root, "results")
+
+    def test_section_inspection_rejects_link_to_another_directory(self):
+        outside = self.root.parent / "other project"
+        state = outside / ".transactions" / "pending.json"
+        state.parent.mkdir(parents=True)
+        state.write_bytes(b"outside manuscript state")
+        link = self.root / "revisions"
+        if sys.platform == "win32":
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "New-Item -ItemType Junction -Path $env:PAPER_TEST_LINK -Target $env:PAPER_TEST_TARGET "
+                 "-ErrorAction Stop | Out-Null"],
+                env={**os.environ, "PAPER_TEST_LINK": str(link), "PAPER_TEST_TARGET": str(outside)},
+                check=True, capture_output=True,
+            )
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(tx.TransactionError, "Path uses a link or escapes the project"):
+            tx.inspect_sections(self.root, "intro")
+        self.assertEqual(state.read_bytes(), b"outside manuscript state")
+
+    def test_section_inspection_checks_existing_digests_against_coordinated_drift(self):
+        chapters = {"intro": b"# Intro\n\nPrior paragraph.\n", "results": b"# Results\n"}
+        partition = self.make_inspection_partition(chapters)
+        revision = tx.apply(*self.inspection_revision("intro", 1, "Prior", "Revised"))
+        archive = next(path for path in revision["files"] if path.endswith(f"{revision['op_id']}.md"))
+        edited_part = b"# Intro\n\nManually edited after commit.\n"
+        self.put(archive, edited_part)
+        self.put(self.part, edited_part)
+        result = tx.inspect_sections(self.root, "results")
+        self.assertEqual(result["predecessor"]["state"], "manual_drift")
+        self.assertIsNone(result["predecessor"]["paragraph"])
+
+        source_edit = b"# Intro\n\nManually edited source.\n"
+        self.put(self.original, source_edit)
+        self.put(self.source, source_edit + chapters["results"])
+        result = tx.inspect_sections(self.root, "results")
+        self.assertTrue(all(row["state"] == "source_conflict" for row in result["sections"]))
+
+        (self.root / partition["receipt_path"]).unlink()
+        (self.root / self.original).unlink()
+        self.put(self.part, b"# Intro\n\nRevised paragraph.\n")
+        self.put(archive, b"# Intro\n\nRevised paragraph.\n")
+        self.assertEqual(tx.inspect_sections(self.root, "results")["predecessor"]["state"], "source_conflict")
+        self.put(self.source, b"".join(chapters.values()))
+        self.assertEqual(tx.inspect_sections(self.root, "results")["predecessor"]["state"], "committed_clean")
+
+    def test_section_inspection_flags_a_missing_current_part_even_when_archive_exists(self):
+        chapters = {"intro": b"# Intro\n\nPrior paragraph.\n", "results": b"# Results\n"}
+        self.make_inspection_partition(chapters)
+        (self.root / self.part).unlink()
+        result = tx.inspect_sections(self.root, "results")
+        self.assertTrue(result["predecessor"]["baseline_missing"])
+        self.assertEqual(result["predecessor"]["state"], "manual_drift")
+        self.assertIsNone(result["predecessor"]["paragraph"])
+        self.assertFalse(result["sections"][1]["baseline_missing"])
+
+    def test_section_inspection_skips_trailing_display_math_and_markdown_table(self):
+        intro = (b"# Intro\r\n\r\nRepeatable evidence.\r\n  Follow-up line.\r\n\r\n"
+                 b"$$\r\nE = a\r\n\r\nb = 0\r\n$$\r\n\r\n"
+                 b"\\[\r\n c = 1\r\n\\]\r\n\r\n"
+                 b"State | Count\r\n:--- | ---:\r\nReactive | 4\r\nStable | 8\r\n")
+        self.make_inspection_partition({"intro": intro, "results": b"# Results\r\n"})
+        preceding = tx.inspect_sections(self.root, "results")["predecessor"]
+        self.assertEqual(preceding["paragraph"], {"text": "Repeatable evidence.\r\n  Follow-up line.\r\n",
+                                                    "path": self.original, "start_line": 3, "end_line": 4})
+
+    def test_closing_paragraph_skips_setext_headings_and_standalone_indented_code(self):
+        prose = "Repeatable evidence.\n    A continued detail.\n"
+        paragraphs = ("Appendix\n=======\n", "Appendix\n---\n", "    code fragment\n\tmore code\n")
+        for trailing in paragraphs:
+            with self.subTest(trailing=trailing):
+                text = "Methods\n=======\n\n" + prose + "\n" + trailing
+                self.assertEqual(tx._closing_paragraph(text, self.original), {
+                    "text": prose, "path": self.original, "start_line": 4, "end_line": 5,
+                })
+        self.assertIsNone(tx._closing_paragraph("Methods\n=======\n\n    code only\n", self.original))
+
+    def test_section_inspection_uses_commit_ledger_order_and_rejects_ambiguous_order(self):
+        chapters = {"intro": b"# Intro\n\nPrior paragraph.\n", "results": b"# Results\n"}
+        self.make_inspection_partition(chapters)
+        first = tx.apply(*self.inspection_revision("intro", 9, "Prior", "First"))
+        second = tx.apply(*self.inspection_revision("intro", 1, "First", "Second"))
+        first_heading = f"## `{first['op_id']}`".encode()
+        second_heading = f"## `{second['op_id']}`".encode()
+        manifest = (self.root / tx.MANIFEST).read_bytes()
+        changelog = (self.root / tx.CHANGELOG).read_bytes()
+        partition_record, _, revisions = manifest.partition(first_heading)
+        first_record, _, second_record = revisions.partition(second_heading)
+
+        self.put(tx.MANIFEST, partition_record)
+        preceding = tx.inspect_sections(self.root, "results")["predecessor"]
+        self.assertEqual((preceding["op_id"], preceding["state"]), (second["op_id"], "committed_clean"))
+
+        self.put(tx.CHANGELOG, changelog.partition(first_heading)[0])
+        with self.assertRaisesRegex(tx.TransactionError, "Ambiguous latest committed revision for intro"):
+            tx.inspect_sections(self.root, "results")
+
+        self.put(tx.MANIFEST, partition_record + second_heading + second_record + b"\n" + first_heading + first_record)
+        self.put(tx.CHANGELOG, changelog)
+        with self.assertRaisesRegex(tx.TransactionError, "Manifest and changelog disagree on committed revision order"):
+            tx.inspect_sections(self.root, "results")
+
+    def test_section_context_observations_roundtrip_and_signal_manual_edits_and_pending_writes(self):
+        chapters = {"intro": b"# Intro\n\nPrior paragraph.\n", "results": b"# Results\n"}
+        partition = self.make_inspection_partition(chapters)
+        revision = tx.apply(*self.inspection_revision("intro", 1, "Prior", "Revised"))
+        receipt_path = revision["receipt_path"]
+        pending_op = self.inspection_revision("intro", 2, "Revised", "Next")
+        pending = tx._plan(tx._load_approval(*pending_op))
+        inspection = tx.inspect_sections(self.root, "results")
+        observed = inspection["file_observations"]
+        required_paths = {tx.MANIFEST, tx.CHANGELOG, tx.TRANSACTIONS, tx.PENDING, self.part, self.original,
+                          "parts/results.md", "revisions/results/00_partition_orig.md", self.source,
+                          receipt_path, partition["receipt_path"], inspection["predecessor"]["archive_path"]}
+        self.assertTrue(required_paths <= observed.keys())
+        self.assertIsNone(observed[tx.PENDING])
+        roundtrip = json.loads(canonical(inspection))
+        self.assertEqual(roundtrip, inspection)
+        before = self.snapshot()
+        with (
+            patch.object(tx, "_read", side_effect=AssertionError("unexpected file read")),
+            patch.object(tx, "_atomic_write", side_effect=AssertionError("unexpected write")),
+            patch.object(tx, "_project_lock", side_effect=AssertionError("unexpected lock")),
+        ):
+            self.assertFalse(tx.section_context_changed(self.root, roundtrip))
+        self.assertEqual(self.snapshot(), before)
+
+        self.put(self.part, b"Edited externally.\n")
+        self.assertTrue(tx.section_context_changed(self.root, roundtrip))
+        self.put(self.part, before[self.part])
+        after_restore = tx.inspect_sections(self.root, "results")
+        self.put(tx.PENDING, canonical(pending.receipt))
+        self.assertTrue(tx.section_context_changed(self.root, after_restore))
+
+    def test_missing_latest_receipt_html_figure_and_shifted_partition_boundary(self):
+        # 1. Deleting the latest receipt must NOT fall back to an earlier revision as committed_clean.
+        chapters = {
+            "intro": b"# Intro\n\nReal closing prose.\n\n<figure>\n<img src=\"fig1.png\"/>\n<figcaption>Cap</figcaption>\n</figure>\n",
+            "results": b"# Results\n\nBody.\n",
+        }
+        self.make_inspection_partition(chapters)
+        first_rev = tx.apply(*self.inspection_revision("intro", 1, "Real closing prose.", "First revision prose."))
+        second_rev = tx.apply(*self.inspection_revision("intro", 2, "First revision prose.", "Second revision prose."))
+        # HTML <figure> block after prose is skipped by _closing_paragraph.
+        inspected = tx.inspect_sections(self.root, "results")
+        self.assertEqual(inspected["predecessor"]["state"], "committed_clean")
+        self.assertEqual(inspected["predecessor"]["paragraph"]["text"], "Second revision prose.\n")
+
+        # Remove second receipt and even revert parts/intro.md to first revision -> must still be manual_drift.
+        (self.root / second_rev["receipt_path"]).unlink()
+        first_archive = next(p for p in first_rev["files"] if p.endswith(f"{first_rev['op_id']}.md"))
+        self.put(self.part, (self.root / first_archive).read_bytes())
+        missing = tx.inspect_sections(self.root, "results")
+        self.assertEqual(missing["predecessor"]["state"], "manual_drift")
+        self.assertIsNone(missing["predecessor"]["paragraph"])
+
+    def test_partition_only_shifted_boundary_is_flagged_as_manual_drift(self):
+        chapters = {"intro": b"# Intro\n\nEnd of intro.\n", "results": b"# Results\n\nStart of results.\n"}
+        self.make_inspection_partition(chapters)
+        shifted_intro = chapters["intro"] + b"# Results\n"
+        shifted_results = b"\nStart of results.\n"
+        # Concatenation still equals source, but partition archive digest changed!
+        self.put("revisions/intro/00_partition_orig.md", shifted_intro)
+        self.put("parts/intro.md", shifted_intro)
+        self.put("revisions/results/00_partition_orig.md", shifted_results)
+        self.put("parts/results.md", shifted_results)
+        inspected = tx.inspect_sections(self.root, "results")
+        self.assertEqual(inspected["predecessor"]["state"], "manual_drift")
+        self.assertIsNone(inspected["predecessor"]["paragraph"])
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,10 @@ HTTP_CARD = {
 CODEX_CARD = {"provider": "codex_cli", "model_id": "fixture", "executable": "codex"}
 AGY_CARD = {"provider": "agy_cli", "model_id": "fixture", "executable": "agy"}
 OPTIONS = {"effort": "high", "timeout_s": 90, "sandbox_mode": "read-only"}
+RECONNECT_GRACE_S = 90
+THINKING_IDLE_S = 900
+TOOL_IDLE_S = 960
+CODEX_TEST_TIMEOUT_S = 3600
 
 
 def response(body):
@@ -88,6 +93,95 @@ class _Process:
 
 
 class AdapterRecoveryTests(unittest.TestCase):
+    def test_timeout_environment_overrides_are_finite_positive_and_read_at_import(self):
+        names_and_defaults = {
+            "HTTP_READ_IDLE_S": 900,
+            "CODEX_RECONNECT_GRACE_S": 300,
+            "CODEX_THINKING_IDLE_S": 3600,
+            "CODEX_TOOL_IDLE_S": 3600,
+        }
+        child_code = """
+import json
+import os
+import sys
+sys.path.insert(0, '.')
+from workbench import adapters
+
+names = sys.argv[1:]
+before = [getattr(adapters, '_' + name) for name in names]
+for name in names:
+    os.environ['AGENTBRIDGE_' + name] = '1.75'
+after = [getattr(adapters, '_' + name) for name in names]
+print(json.dumps([before, after]))
+"""
+        for value in (None, " ", "inf", "-inf", "1e999", "nan", "0", "-3", "invalid", "2.5"):
+            with self.subTest(value=value):
+                env = os.environ.copy()
+                for name in names_and_defaults:
+                    key = "AGENTBRIDGE_" + name
+                    if value is None:
+                        env.pop(key, None)
+                    else:
+                        env[key] = value
+                child = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", child_code, *names_and_defaults],
+                    cwd=ROOT, env=env, check=True, capture_output=True, text=True, timeout=10,
+                )
+                expected = [2.5] * len(names_and_defaults) if value == "2.5" else list(names_and_defaults.values())
+                self.assertEqual(json.loads(child.stdout), [expected, expected])
+
+    def run_codex_timeline(self, timeline, *, reason=None, on_usage=None):
+        clock = 100
+        proc = _Process("", stall=True)
+        events = list(timeline)
+        if reason is None:
+            events.extend(("stdout", line) for line in codex_result().splitlines(keepends=True))
+        events.extend([("stdout", None), ("stderr", None)])
+        events = iter(events)
+
+        def get_line(timeout):
+            nonlocal clock
+            event = next(events)
+            if isinstance(event, int):
+                clock += event
+                raise Empty
+            if event == ("stderr", None):
+                proc.returncode = 0
+            return event
+
+        limits = {
+            "_CODEX_RECONNECT_GRACE_S": RECONNECT_GRACE_S,
+            "_CODEX_THINKING_IDLE_S": THINKING_IDLE_S,
+            "_CODEX_TOOL_IDLE_S": TOOL_IDLE_S,
+            "_PROCESS_CLEANUP_S": 1,
+        }
+        registry, recovery = AdapterRegistry(), Mock()
+        options = {
+            **OPTIONS, "timeout_s": CODEX_TEST_TIMEOUT_S, "max_attempts": 1,
+            "on_recovery": recovery, "on_usage": on_usage,
+        }
+        with (
+            patch.multiple("workbench.adapters", **limits),
+            patch.object(registry, "_start_cli_process", return_value=proc) as launch,
+            patch("workbench.adapters._kill_process_tree", return_value=True) as stop,
+            patch("workbench.adapters.threading.Thread"),
+            patch("workbench.adapters.time.monotonic", side_effect=lambda: clock),
+            patch("workbench.adapters.Queue") as queue,
+        ):
+            queue.return_value.get.side_effect = get_line
+            if reason is None:
+                result = registry.invoke(CODEX_CARD, "prompt", **options)
+                self.assertEqual(result["output_text"], "ok")
+                stop.assert_not_called()
+            else:
+                with self.assertRaises(subprocess.TimeoutExpired) as failure:
+                    registry.invoke(CODEX_CARD, "prompt", **options)
+                result = failure.exception
+                self.assertEqual(result.reason, reason)
+                stop.assert_called_once()
+            launch.assert_called_once()
+        return result, [entry.args[0] for entry in recovery.call_args_list]
+
     def test_agy_long_escaped_prompt_uses_one_utf8_stdin_message(self):
         prompt = ('研究 💡 "quoted" C:\\drafts\\\r\n\t' * 1_000) + "final paragraph"
         self.assertGreater(len(prompt), 20_000)
@@ -414,37 +508,24 @@ time.sleep(30)
                 self.assertEqual(failure.exception.usage, {"input_tokens": 3})
 
     def test_codex_terminal_stderr_clears_a_live_reconnect(self):
-        clock = 100
-        proc = _Process("", stall=True)
-        events = iter([
+        failure, recovery = self.run_codex_timeline([
             ("stderr", "Reconnecting... 1/5\n"),
             ("stderr", jsonl({"type": "error", "error": {"code": 403, "message": "Access denied"}})),
-            None,  # After the reconnect grace period.
-            None,  # After the node deadline.
-            ("stdout", None),
+            RECONNECT_GRACE_S + 1,
+            CODEX_TEST_TIMEOUT_S - RECONNECT_GRACE_S - 2,
+        ], reason="deadline")
+        self.assertIsNone(failure.idle_s)
+        self.assertEqual([event["event"] for event in recovery], [
+            "attempt_started", "reconnect_wait", "attempt_failed", "exhausted",
         ])
 
-        def get_line(timeout):
-            nonlocal clock
-            value = next(events)
-            if value is None:
-                clock += 50
-                raise Empty
-            return value
-
-        with (
-            patch("workbench.adapters.subprocess.Popen", return_value=proc) as popen,
-            patch("workbench.adapters._kill_process_tree", return_value=True) as stop,
-            patch("workbench.adapters.threading.Thread"),
-            patch("workbench.adapters.time.monotonic", side_effect=lambda: clock),
-            patch("workbench.adapters.Queue") as queue,
-        ):
-            queue.return_value.get.side_effect = get_line
-            with self.assertRaises(subprocess.TimeoutExpired) as failure:
-                AdapterRegistry().invoke(CODEX_CARD, "prompt", **OPTIONS)
-        self.assertEqual(failure.exception.reason, "deadline")
-        self.assertEqual(popen.call_count, 1)
-        self.assertEqual(stop.call_count, 1)
+    def test_codex_reconnect_waits_through_seconds_45_to_89(self):
+        reconnect = ("stderr", "Reconnecting... 1/5 (stream disconnected)\n")
+        for delay in (60, RECONNECT_GRACE_S - 1):
+            with self.subTest(delay=delay):
+                self.run_codex_timeline([reconnect, delay])
+        failure, _ = self.run_codex_timeline([reconnect, RECONNECT_GRACE_S], reason="reconnect_stalled")
+        self.assertEqual(failure.idle_s, RECONNECT_GRACE_S)
 
     def test_codex_only_restarts_after_confirmed_cleanup_and_never_replays_writes(self):
         codex_probed = {**CODEX_CARD, "base_url": "https://fixture.invalid/health"}
@@ -479,7 +560,10 @@ time.sleep(30)
                                         with self.assertRaises(subprocess.TimeoutExpired) as failed:
                                             AdapterRegistry().invoke(codex_probed, "prompt", **args)
                                         self.assertEqual(failed.exception.usage, {"input_tokens": 3})
+                                        self.assertEqual(failed.exception.reason, "reconnect_stalled")
+                                        self.assertIs(failed.exception.safe_restart, confirmed)
                 self.assertEqual(popen.call_count, 2 if restart else 1)
+                self.assertEqual(opener.open.call_count, 1 if restart else 0)
 
     def test_codex_writable_override_and_started_mcp_tool_prevent_replay(self):
         failed = jsonl({"type": "turn.failed", "error": {"message": "stream disconnected"}})
@@ -493,86 +577,46 @@ time.sleep(30)
                     AdapterRegistry(process_runner=runner).invoke(card, "prompt", **OPTIONS)
                 self.assertEqual(runner.call_count, 1)
 
-    def test_codex_allows_silent_reasoning_and_long_healthy_tools(self):
-        for start, quiet_for in (
-            ({"type": "turn.started"}, 290),
-            ({"type": "item.started", "item": {"type": "command_execution", "id": "tool"}}, 590),
+    def test_codex_thinking_and_tool_idle_thresholds(self):
+        for start, reason, idle_s in (
+            ({"type": "turn.started"}, "thinking_stalled", THINKING_IDLE_S),
+            ({"type": "item.started", "item": {"type": "command_execution", "id": "tool"}},
+             "tool_stalled", TOOL_IDLE_S),
         ):
-            with self.subTest(start=start):
-                clock = 100
-                proc = _Process("", stall=True)
-                popen = Mock(return_value=proc)
-                events = iter([
-                    ("stdout", jsonl(start)),
-                    None,
-                    *[("stdout", line) for line in codex_result().splitlines(keepends=True)],
-                    ("stdout", None),
-                    ("stderr", None),
-                ])
-
-                def get_line(timeout):
-                    nonlocal clock
-                    value = next(events)
-                    if value is None:
-                        clock += quiet_for
-                        raise Empty
-                    if value == ("stderr", None):
-                        proc.returncode = 0
-                    return value
-
-                with patch("workbench.adapters.subprocess.Popen", popen):
-                    with patch("workbench.adapters.threading.Thread"):
-                        with patch("workbench.adapters.time.monotonic", side_effect=lambda: clock):
-                            with patch("workbench.adapters.Queue") as queue:
-                                queue.return_value.get.side_effect = get_line
-                                result = AdapterRegistry().invoke(
-                                    CODEX_CARD, "prompt", **{**OPTIONS, "timeout_s": 900},
-                                )
-                self.assertEqual(result["output_text"], "ok")
-                self.assertEqual(popen.call_count, 1)
+            with self.subTest(reason=reason):
+                event = ("stdout", jsonl(start))
+                self.run_codex_timeline([event, idle_s - 1])
+                failure, _ = self.run_codex_timeline([event, idle_s], reason=reason)
+                self.assertEqual(failure.idle_s, idle_s)
 
     def test_codex_growing_usage_after_reconnect_counts_as_progress(self):
-        clock = 100
-        proc = _Process("", stall=True)
-        popen = Mock(return_value=proc)
-        events = iter([
+        gap = 35
+        usage = Mock()
+        _, recovery = self.run_codex_timeline([
             ("stderr", "Reconnecting... 1/5 (stream disconnected)\n"),
-            ("advance", 20),
+            gap,
             ("stdout", jsonl({"type": "turn.updated", "usage": {"output_tokens": 10}})),
-            ("advance", 20),
+            gap,
             ("stdout", jsonl({"type": "turn.updated", "usage": {"output_tokens": 20}})),
-            ("advance", 6),
+            RECONNECT_GRACE_S - 2 * gap + 1,
             ("stdout", jsonl({"type": "turn.updated", "usage": {"output_tokens": 30}})),
-            *[("stdout", line) for line in codex_result().splitlines(keepends=True)],
-            ("stdout", None),
-            ("stderr", None),
+        ], on_usage=usage)
+        self.assertEqual([entry.args[0]["output_tokens"] for entry in usage.call_args_list[:3]], [10, 20, 30])
+        self.assertEqual([event["event"] for event in recovery], [
+            "attempt_started", "reconnect_wait", "recovered",
         ])
 
-        def get_line(timeout):
-            nonlocal clock
-            value = next(events)
-            if value[0] == "advance":
-                clock += value[1]
-                raise Empty
-            if value == ("stderr", None):
-                proc.returncode = 0
-            return value
-
-        with (
-            patch("workbench.adapters.subprocess.Popen", popen),
-            patch("workbench.adapters.threading.Thread"),
-            patch("workbench.adapters.time.monotonic", side_effect=lambda: clock),
-            patch("workbench.adapters.Queue") as queue,
-        ):
-            queue.return_value.get.side_effect = get_line
-            result = AdapterRegistry().invoke(CODEX_CARD, "prompt", **{**OPTIONS, "timeout_s": 300})
-        self.assertEqual(result["output_text"], "ok")
-        self.assertEqual(popen.call_count, 1)
+    def test_codex_growing_usage_resets_thinking_idle_timer(self):
+        self.run_codex_timeline([
+            ("stdout", jsonl({"type": "turn.started"})),
+            THINKING_IDLE_S - 30,
+            ("stdout", jsonl({"type": "turn.updated", "usage": {"reasoning_tokens": 10}})),
+            31,
+        ])
 
     def test_codex_natural_error_exit_terminates_surviving_child_before_restart(self):
         if sys.platform != "win32":
             self.skipTest("Windows job cleanup check")
-        import os
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "child.pid"
@@ -602,9 +646,10 @@ time.sleep(30)
                 # Verify the first attempt's surviving child was already terminated before attempt 2 launches.
                 probe_proc = real_popen(
                     ["tasklist", "/FI", f"PID eq {child_pid}", "/NH"],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
-                probe_out, _ = probe_proc.communicate(timeout=5)
+                probe_out_bytes, _ = probe_proc.communicate(timeout=5)
+                probe_out = probe_out_bytes.decode("utf-8", errors="replace")
                 self.assertNotIn(str(child_pid), probe_out)
                 ok_script = f"import sys; sys.stdout.write({codex_result()!r})"
                 return real_popen([sys.executable, "-I", "-B", "-c", ok_script], **kwargs)
@@ -711,6 +756,68 @@ time.sleep(30)
                         result = AdapterRegistry().invoke(HTTP_CARD, "prompt", **OPTIONS, on_usage=on_usage)
                         self.assertEqual(result["usage"]["total_tokens"], 15)
                 self.assertEqual(on_usage.call_args.args[0]["total_tokens"], 15)
+
+    def test_codex_process_pipes_stalled_reports_cleanup_threshold_in_v2_and_v3(self):
+        from workbench.executor import _error_message as v2_error_message
+        from workbench.telemetry import sanitize_error_text
+
+        class _ExitedPipeProcess(_Process):
+            def poll(self):
+                return 0
+
+        proc = _ExitedPipeProcess("", stall=True)
+        clock = [0.0]
+
+        def advance_get(self_q, timeout=None):
+            if timeout:
+                clock[0] += timeout
+            raise Empty()
+
+        with (
+            patch("workbench.adapters.subprocess.Popen", return_value=proc),
+            patch("workbench.adapters._kill_process_tree", side_effect=lambda p, _d: (p.stop(), True)[1]),
+            patch("workbench.adapters.time.monotonic", side_effect=lambda: clock[0]),
+            patch("workbench.adapters.Queue.get", advance_get),
+            patch("workbench.adapters._PROCESS_CLEANUP_S", 1),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired) as failed:
+                AdapterRegistry().invoke(CODEX_CARD, "prompt", **{**OPTIONS, "timeout_s": 1500})
+        exc = failed.exception
+        self.assertEqual(exc.reason, "process_pipes_stalled")
+        self.assertEqual(exc.idle_s, 1)
+        self.assertIn("process_pipes_stalled after 1s idle", str(exc))
+        self.assertIn("process_pipes_stalled after 1s idle", v2_error_message(exc))
+        self.assertIn("process_pipes_stalled after 1s idle", sanitize_error_text(str(exc)))
+
+    def test_codex_websocket_fallback_notice_does_not_discard_completed_turn(self):
+        from workbench.adapters import _CodexTransientError, parse_codex_stdout
+
+        notice = "Falling back from WebSockets to HTTPS transport. workspace routing discovery failed"
+        completed_stream = "".join((
+            jsonl({"type": "thread.started", "thread_id": "t-ws"}),
+            jsonl({"type": "item.completed", "item": {"type": "error", "message": notice}}),
+            jsonl({"type": "error", "message": notice}),
+            jsonl({"type": "item.completed", "item": {"type": "agent_message", "text": "Review complete."}}),
+            jsonl({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}),
+        ))
+        parsed = parse_codex_stdout(completed_stream)
+        self.assertEqual(parsed["output_text"], "Review complete.")
+        self.assertEqual(parsed["usage"], {"input_tokens": 10, "output_tokens": 5})
+
+        incomplete_stream = "".join((
+            jsonl({"type": "thread.started", "thread_id": "t-ws"}),
+            jsonl({"type": "error", "message": notice}),
+        ))
+        with self.assertRaises(_CodexTransientError):
+            parse_codex_stdout(incomplete_stream)
+
+        terminal_stream = "".join((
+            jsonl({"type": "error", "error": {"code": 403, "message": "Access denied"}}),
+            jsonl({"type": "item.completed", "item": {"type": "agent_message", "text": "Should not pass"}}),
+            jsonl({"type": "turn.completed"}),
+        ))
+        with self.assertRaisesRegex(ValueError, "Access denied"):
+            parse_codex_stdout(terminal_stream)
 
 
 if __name__ == "__main__":

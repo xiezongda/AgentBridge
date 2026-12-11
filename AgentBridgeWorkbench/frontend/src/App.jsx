@@ -322,6 +322,12 @@ export default function App() {
     setV3Draft((current) => ({ ...current, workflow: typeof update === 'function' ? update(current.workflow) : update }))
   }
 
+  function syncRenamedV3Draft(previous, template) {
+    setV3Draft((current) => current?.templateId === template.id && current.workflow.name === previous.workflow?.name
+      ? { ...current, workflow: { ...current.workflow, name: template.name } }
+      : current)
+  }
+
   function editV3Groups(groupIds) {
     setV3Draft((current) => ({ ...current, groupIds, groupIdsChanged: true }))
   }
@@ -464,7 +470,7 @@ export default function App() {
             <GuidePanel onRegistry={openRegistry} onFlows={openV3Sessions} onNew={openNew} />
           </Suspense>
           : page === 'v3-sessions' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开流程库…</div>}>
-            <V3Sessions draft={v3Draft} entry={v3Entry} onOpen={openV3} onBack={() => setPage('chat')} />
+            <V3Sessions draft={v3Draft} entry={v3Entry} onOpen={openV3} onRenameDraft={syncRenamedV3Draft} onBack={() => setPage('chat')} />
           </Suspense>
           : page === 'v3-editor' && v3Draft ? <FlowEditor key="v3-editor" colorMode={theme.colorMode} flowId={v3Draft.templateId} workflow={v3Draft.workflow} setWorkflow={editV3Workflow} models={v3Models}
             onSave={saveV3Workflow} onSaveAs={saveAsNewV3Workflow} saving={saving} onBack={() => openV3Sessions()} onLibrary={openLibrary}

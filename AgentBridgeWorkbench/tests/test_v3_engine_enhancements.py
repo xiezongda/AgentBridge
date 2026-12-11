@@ -120,10 +120,11 @@ class V3EngineEnhancementTests(unittest.TestCase):
             path = Path(ref["path"])
             assert path.parent == registry.path.parent / ".agentbridge-approvals"
             raw = path.read_bytes()
-            assert sha256(raw).hexdigest() == ref["record_sha256"]
+            assert sha256(raw).hexdigest() == ref["op_id"]
+            assert "record_sha256" not in ref
             assert json.loads(raw)["preview"] == proposal
             assert json.loads(raw)["user_choice"] == {"decision": "approve", "user_input": author_input}
-            return {"status": "written", "op_id": ref["op_id"], "record_sha256": ref["record_sha256"]}
+            return {"status": "written", "op_id": ref["op_id"]}
 
         original = SessionRuntime(store, registry, model_runner=writer)
         pending = original.start_session(workflow, proposal, workdir=project)
@@ -141,7 +142,7 @@ class V3EngineEnhancementTests(unittest.TestCase):
         def writer(_node, _resolved, _prompt, context):
             approval = context["write_approval"]
             calls.append(approval)
-            return {"status": "written", "op_id": approval["op_id"], "record_sha256": approval["record_sha256"]}
+            return {"status": "written", "op_id": approval["op_id"]}
 
         workflow = _workflow(
             _node("gate", "human_gate", prompt="Apply?", require_checkpoint_id=True),
@@ -511,17 +512,17 @@ class V3EngineEnhancementTests(unittest.TestCase):
             ref = context["write_approval"]
             path = Path(ref["path"])
             record = json.loads(path.read_bytes())
-            assert sha256(path.read_bytes()).hexdigest() == ref["record_sha256"]
+            assert sha256(path.read_bytes()).hexdigest() == ref["op_id"]
+            assert "record_sha256" not in ref
             assert record["preview"] == {"replacement": "exact text"}
             assert record["user_choice"] == {"decision": "approve", "user_input": "choice A"}
             assert record["workdir"] == str(tmp_path.resolve())
-            assert record["op_id"] == ref["op_id"]
             assert path.stat().st_mode & 0o222 == 0
             writes.append(path)
             if receipt == "missing":
                 return {}
-            return {"status": "blocked" if receipt == "blocked" else "written", "op_id": ref["op_id"],
-                    "record_sha256": "different" if receipt == "mismatch" else ref["record_sha256"]}
+            return {"status": "blocked" if receipt == "blocked" else "written",
+                    "op_id": "different" if receipt == "mismatch" else ref["op_id"]}
 
         flow = _workflow(_node("gate", "human_gate", prompt="Approve?", require_checkpoint_id=True), _node(
             "writer", "model", card_id="sol", capability_preset="workspace_edit", requires_gates=["gate"],

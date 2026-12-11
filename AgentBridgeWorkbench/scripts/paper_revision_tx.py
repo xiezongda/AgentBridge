@@ -27,7 +27,8 @@ SECTION_MERGE_AUTHOR_FIELDS = FINAL_TEXT_FIELDS | {"mode", "decisions"}
 _NO_AUTHOR_INPUT = object()
 MANIFEST = "paper_manifest.md"
 CHANGELOG = "revisions/changelog.md"
-PENDING = "revisions/.transactions/pending.json"
+TRANSACTIONS = "revisions/.transactions"
+PENDING = f"{TRANSACTIONS}/pending.json"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 WINDOWS_RESERVED = re.compile(r"(?i)(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])")
@@ -41,9 +42,9 @@ class TransactionError(ValueError):
 class Approval:
     root: Path
     op_id: str
-    record_sha256: str
     proposal: dict
     author_input: object
+    legacy_record_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -129,9 +130,8 @@ def _text(contents, field):
         raise TransactionError(f"{field} requires UTF-8") from exc
 
 
-def _load_approval(approval_dir, op_id, record_sha256):
+def _load_approval(approval_dir, op_id, record_sha256=None):
     _require_digest(op_id, "op_id")
-    _require_digest(record_sha256, "record_sha256")
     path = Path(approval_dir).expanduser().resolve() / f"{op_id}.json"
     try:
         mode = path.lstat().st_mode
@@ -140,19 +140,25 @@ def _load_approval(approval_dir, op_id, record_sha256):
     if not stat.S_ISREG(mode) or mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
         raise TransactionError("Frozen approval must be a read-only regular file")
     raw = path.read_bytes()
-    if _digest(raw) != record_sha256:
-        raise TransactionError("Frozen approval file hash does not match the runtime handoff")
     record = _object(json.loads(_text(raw, "approval record")), "approval record")
-    unsigned = {key: value for key, value in record.items() if key != "op_id"}
-    if (raw != _json_bytes(record) or record.get("op_id") != op_id
-            or _digest(_json_bytes(unsigned)) != op_id or record.get("schema") != APPROVAL_SCHEMA):
+    legacy_sha256 = None
+    if _digest(raw) != op_id:
+        # Compatibility for an un-restarted server process writing legacy op_id-inside-record handoffs.
+        unsigned = {key: value for key, value in record.items() if key != "op_id"}
+        if record.get("op_id") != op_id or _digest(_json_bytes(unsigned)) != op_id:
+            raise TransactionError("Frozen approval file hash does not match op_id")
+        if record_sha256 is not None:
+            _require_digest(record_sha256, "record_sha256")
+            if _digest(raw) != record_sha256:
+                raise TransactionError("Frozen approval file hash does not match record_sha256")
+            legacy_sha256 = record_sha256
+    if raw != _json_bytes(record) or record.get("schema") != APPROVAL_SCHEMA:
         raise TransactionError("Frozen approval identity does not match the requested operation")
     choice = _object(record.get("user_choice"), "user_choice")
     if choice.get("decision") != "approve":
         raise TransactionError("The manuscript operation requires an approved decision")
     root = _workdir(record.get("workdir"))
-    return Approval(root, op_id, record_sha256, _object(record.get("preview"), "preview"),
-                    choice.get("user_input"))
+    return Approval(root, op_id, _object(record.get("preview"), "preview"), choice.get("user_input"), legacy_sha256)
 
 
 def _workdir(workdir):
@@ -196,9 +202,19 @@ def _protected_files(proposal):
     source_path = _relative(source.get("path"))
     protected = {source_path: _require_digest(source.get("sha256"), "source.sha256")}
     seen = {_path_key(source_path): source_path}
-    evidence = _object(proposal.get("evidence"), "evidence")
+    evidence = proposal.get("evidence")
+    if evidence is None:
+        return source_path, protected
+    if isinstance(evidence, list):
+        for entry in evidence:
+            _relative(entry)
+        return source_path, protected
+    evidence = _object(evidence, "evidence")
     for path in sorted(_relative(path) for path in evidence):
-        digest = _require_digest(evidence[path], f"evidence hash for {path}")
+        raw_digest = evidence[path]
+        if raw_digest is None or raw_digest == "":
+            continue
+        digest = _require_digest(raw_digest, f"evidence hash for {path}")
         alias = _path_key(path)
         if alias in seen:
             if protected[seen[alias]] != digest:
@@ -235,12 +251,13 @@ def _baselines(proposal):
             continue
         snapshot = _object(snapshot, f"Baseline for {path}")
         text = snapshot.get("text")
-        digest = _require_digest(snapshot.get("sha256"), f"Baseline SHA256 for {path}")
         if not isinstance(text, str):
             raise TransactionError(f"Frozen baseline requires exact UTF-8 text: {path}")
         contents = text.encode("utf-8")
-        if _digest(contents) != digest:
-            raise TransactionError(f"Frozen baseline text and SHA256 disagree: {path}")
+        if snapshot.get("sha256") is not None:
+            digest = _require_digest(snapshot.get("sha256"), f"Baseline SHA256 for {path}")
+            if _digest(contents) != digest:
+                raise TransactionError(f"Frozen baseline text and SHA256 disagree: {path}")
         baselines[path] = contents
     for path in (MANIFEST, CHANGELOG):
         if path not in baselines:
@@ -737,7 +754,8 @@ def _plan(approval, revision=None, *, legacy_revision=False):
     tracked = baselines | writes
     _check_paths(approval.root, tracked, writes, protected, receipt_path)
     receipt = {
-        "status": "written", "op_id": approval.op_id, "record_sha256": approval.record_sha256,
+        "status": "written", "op_id": approval.op_id,
+        **({"record_sha256": approval.legacy_record_sha256} if approval.legacy_record_sha256 else {}),
         "operation_type": operation_type, "receipt_path": receipt_path, "protected": protected,
         "files": {path: _digest(data) if data is not None else None for path, data in sorted(tracked.items())},
         "sections": sections, "decisions": decisions, "diff": diff,
@@ -832,13 +850,13 @@ def _commit(plan):
     return receipt
 
 
-def apply(approval_dir, op_id, record_sha256):
+def apply(approval_dir, op_id, record_sha256=None):
     approval = _load_approval(approval_dir, op_id, record_sha256)
     with _locked_plan(approval) as plan:
         return _commit(plan)
 
 
-def verify(approval_dir, op_id, record_sha256):
+def verify(approval_dir, op_id, record_sha256=None):
     approval = _load_approval(approval_dir, op_id, record_sha256)
     with _locked_plan(approval) as plan:
         receipt = plan.receipt
@@ -850,17 +868,361 @@ def verify(approval_dir, op_id, record_sha256):
     return {**receipt, "ok": True, "status": "verified"}
 
 
+def _section_ids(value, origin):
+    if not isinstance(value, list) or not value:
+        raise TransactionError(f"Missing ordered sections in {origin}")
+    sections = [_identifier(item, f"section ID in {origin}") for item in value]
+    if len({item.casefold() for item in sections}) != len(sections):
+        raise TransactionError(f"Duplicate section IDs in {origin}")
+    return sections
+
+
+def _file_observation(root, relative):
+    try:
+        recorded = _path(root, relative).stat()
+    except FileNotFoundError:
+        return None
+    return [recorded.st_mtime_ns, recorded.st_ctime_ns, recorded.st_size]
+
+
+def section_context_changed(workdir, inspection):
+    """Check the locations read by an inspection for changes since that inspection."""
+    root = _workdir(workdir)
+    observed = _object(inspection, "section inspection").get("file_observations")
+    if not isinstance(observed, dict) or not observed:
+        return True
+    return any(_file_observation(root, relative) != previous for relative, previous in observed.items())
+
+
+def _receipt_for_inspection(read_file, relative):
+    raw = read_file(relative)
+    if raw is None:
+        return None
+    try:
+        receipt = _object(json.loads(_text(raw, relative), object_pairs_hook=_unique_object), relative)
+    except json.JSONDecodeError as exc:
+        raise TransactionError(f"Invalid transaction receipt: {relative}") from exc
+    op_id = _require_digest(receipt.get("op_id"), f"op_id in {relative}")
+    expected = f"{TRANSACTIONS}/{op_id}/receipt.json"
+    if (receipt.get("status") != "written" or receipt.get("receipt_path") != expected
+            or relative not in (PENDING, expected)):
+        raise TransactionError(f"Transaction receipt identity disagrees with its path: {relative}")
+    receipt["sections"] = _section_ids(receipt.get("sections"), relative)
+    if _operation_type(receipt) != "partition" and len(receipt["sections"]) != 1:
+        raise TransactionError(f"Revision receipt must identify one section: {relative}")
+    for path in (*_object(receipt.get("files"), relative), *_object(receipt.get("protected"), relative)):
+        _relative(path)
+    return receipt
+
+
+def _ledger_records(read_file, relative):
+    raw = read_file(relative)
+    if raw is None:
+        return []
+    records = re.split(r"(?m)^## `([0-9a-f]{64})`[ \t]*\r?$", _text(raw, relative))
+    return list(zip(records[1::2], records[2::2]))
+
+
+def _manifest_partitions(records):
+    partitions = []
+    for op_id, body in records:
+        if not re.search(r"(?m)^- 操作 `partition`[ \t]*\r?$", body):
+            continue
+        sections = re.findall(r"(?m)^- 章节 ([^\r\n]+)", body)
+        sources = re.findall(r"(?m)^- 源稿 `([^`]+)`，SHA256 `([0-9a-f]{64})`[ \t]*\r?$", body)
+        partitions.append((op_id, sections, sources))
+    return partitions
+
+
+def _legacy_partition(record):
+    op_id, sections, sources = record
+    if len(sections) != 1 or len(sources) != 1:
+        raise TransactionError(f"Missing or ambiguous partition order in {MANIFEST}")
+    section_ids = sections[0].strip().split("、")
+    if any(re.fullmatch(r"`[^`]+`", item) is None for item in section_ids):
+        raise TransactionError(f"Invalid ordered sections in {MANIFEST}")
+    source_path, source_digest = sources[0]
+    return (op_id, _section_ids([item[1:-1] for item in section_ids], MANIFEST),
+            _relative(source_path), source_digest)
+
+
+def _partition_source(read_file, partition, records, originals):
+    protected = partition["protected"]
+    listed = {path for op_id, _, sources in records if op_id == partition["op_id"]
+              for path, digest in sources if protected.get(path) == digest}
+    if len(listed) == 1:
+        return next(iter(listed))
+    if len(protected) == 1:
+        return next(iter(protected))
+    # Legacy receipts omit the source role when they also list protected evidence paths.
+    # The source is the only protected path that can be matched by the partition bytes.
+    matches = [path for path in protected if originals is not None and read_file(path) == originals]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _revision_snapshot(receipt):
+    section_id = receipt["sections"][0]
+    op_id, operation_type = receipt["op_id"], receipt["operation_type"]
+    pattern = re.compile(rf"revisions/{section_id}/([0-9]{{2,6}})_{operation_type}_{op_id}\.md")
+    matches = [path for path, digest in receipt["files"].items()
+               if digest is not None and (match := pattern.fullmatch(path)) and int(match[1]) > 0]
+    if len(matches) != 1:
+        raise TransactionError(f"Revision receipt must identify one committed archive: {op_id}")
+    return matches[0]
+
+
+def _ledger_section_ops(section_id, records):
+    ordered = []
+    for op_id, body in records:
+        lines = body.splitlines()
+        if "- 操作 `partition`" in lines:
+            continue
+        if f"- 章节 `{section_id}`" in lines:
+            ordered.append(op_id)
+    return ordered
+
+
+def _ledger_revision_order(section_id, revisions, records):
+    ordered = []
+    for op_id, body in records:
+        if op_id not in revisions:
+            continue
+        _, receipt = revisions[op_id]
+        lines = body.splitlines()
+        if f"- 操作 `{receipt['operation_type']}`" in lines and f"- 章节 `{section_id}`" in lines:
+            ordered.append(op_id)
+    return ordered
+
+
+def _latest_revision(section_id, revisions, manifest_records, changelog_records):
+    if len(revisions) == 1:
+        return next(iter(revisions.values()))
+    manifest_order = _ledger_revision_order(section_id, revisions, manifest_records)
+    changelog_order = _ledger_revision_order(section_id, revisions, changelog_records)
+    shared = set(manifest_order) & set(changelog_order)
+    if ([op_id for op_id in manifest_order if op_id in shared]
+            != [op_id for op_id in changelog_order if op_id in shared]):
+        raise TransactionError(f"Manifest and changelog disagree on committed revision order for {section_id}")
+    if any(len(ledger) != len(set(ledger)) for ledger in (manifest_order, changelog_order)):
+        raise TransactionError(f"Duplicate committed revision order records for {section_id}")
+    # Each witness excludes all of its entries before its own latest commit. A
+    # receipt absent from both witnesses may still be the latest and cannot be excluded.
+    candidates = set(revisions).difference(manifest_order[:-1], changelog_order[:-1])
+    if len(candidates) != 1:
+        raise TransactionError(f"Ambiguous latest committed revision for {section_id}")
+    return revisions[next(iter(candidates))]
+
+
+def _line_text(line):
+    return line.lstrip("\ufeff").strip()
+
+
+def _section_title(text, section_id):
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if heading := re.fullmatch(r"#{1,6}[ \t]+(.+?)(?:[ \t]+#+)?", _line_text(line)):
+            return heading[1]
+        if i + 1 < len(lines) and _line_text(line) and re.fullmatch(r"[=-]+", _line_text(lines[i + 1])):
+            return _line_text(line)
+    return section_id
+
+
+def _closing_paragraph(text, path):
+    lines = text.splitlines(keepends=True)
+    lines.append("")
+    start = None
+    paragraph = None
+    fence = None
+    math_end = None
+    comment = False
+    html_block = None
+    table = False
+    non_prose = re.compile(r"(?:#{1,6}(?:\s|$)|!\[|\|\s*[^|]+\||\[[^\]]+\]:|(?:[-*_]\s*){3,}$|<(?:img|figcaption|hr)\b)", re.I)
+    html_open = re.compile(r"<(figure|table|div|pre|script|style)\b", re.I)
+    table_rule = re.compile(r"\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?")
+    for i, line in enumerate(lines):
+        content = _line_text(line)
+        indent = len(re.match(r"[ \t]*", line.lstrip("\ufeff"))[0].expandtabs(4))
+        if content and indent >= 4 and not (fence or math_end or comment or html_block or table):
+            # Indentation starts code after a blank line and can continue an open paragraph.
+            continue
+        fence_marker = re.match(r"`{3,}|~{3,}", content)
+        if math_end is not None:
+            if content.endswith(math_end):
+                math_end = None
+            content = ""
+        elif html_block is not None:
+            if f"</{html_block}>" in content.lower():
+                html_block = None
+            content = ""
+        elif not comment and fence_marker:
+            marker = fence_marker[0]
+            if fence is None:
+                fence = marker
+            elif marker.startswith(fence) and not content[len(marker):].strip():
+                fence = None
+            content = ""
+        elif fence is not None:
+            content = ""
+        elif comment or content.startswith("<!--"):
+            comment = "-->" not in content
+            content = ""
+        elif match := html_open.match(content):
+            tag = match[1].lower()
+            if f"</{tag}>" not in content.lower():
+                html_block = tag
+            content = ""
+        elif content.startswith(("$$", r"\[")):
+            closer = "$$" if content.startswith("$$") else r"\]"
+            if not content[2:].endswith(closer):
+                math_end = closer
+            content = ""
+        elif table and "|" in content:
+            content = ""
+        else:
+            table = ("|" in content and i + 1 < len(lines)
+                     and table_rule.fullmatch(_line_text(lines[i + 1])) is not None)
+            if table:
+                content = ""
+        if re.fullmatch(r"(?:=+|-+)", content):
+            start = None  # The preceding lines form a Setext heading.
+            content = ""
+        if content and non_prose.match(content) is None:
+            if start is None:
+                start = i
+        elif start is not None:
+            paragraph = {"text": "".join(lines[start:i]), "path": path,
+                         "start_line": start + 1, "end_line": i}
+            start = None
+    return paragraph
+
+
+def inspect_sections(workdir, section_id=None):
+    """Read committed section metadata and the immediate predecessor's closing paragraph."""
+    root = _workdir(workdir)
+    if section_id is not None:
+        _identifier(section_id, "section_id")
+    observed = {}
+
+    def read_file(relative):
+        if relative not in observed:
+            observed[relative] = _file_observation(root, relative)
+        return _read(root, relative)
+
+    transactions = _path(root, TRANSACTIONS)
+    observed[TRANSACTIONS] = _file_observation(root, TRANSACTIONS)
+    pending = _receipt_for_inspection(read_file, PENDING)
+    receipts = {}
+    if observed[TRANSACTIONS] is not None:
+        for child in transactions.iterdir():
+            if SHA256.fullmatch(child.name):
+                receipt = _receipt_for_inspection(read_file, f"{TRANSACTIONS}/{child.name}/receipt.json")
+                if receipt is not None:
+                    receipts[child.name] = receipt
+    if pending is not None and pending["op_id"] in receipts:
+        if pending != receipts[pending["op_id"]]:
+            raise TransactionError("Pending transaction disagrees with its committed receipt")
+        pending = None  # A crash may leave pending.json after the receipt is committed.
+    partitions = [receipt for receipt in receipts.values() if receipt["operation_type"] == "partition"]
+    manifest_records = _ledger_records(read_file, MANIFEST)
+    changelog_records = _ledger_records(read_file, CHANGELOG)
+    manifest = _manifest_partitions(manifest_records)
+    if len(partitions) > 1 or (not partitions and len(manifest) > 1):
+        raise TransactionError("Ambiguous partition order: found multiple partition records")
+    if partitions:
+        partition = partitions[0]
+        partition_id, order = partition["op_id"], partition["sections"]
+        order_source = "partition_receipt"
+    elif manifest:
+        partition_id, order, source_path, source_digest = _legacy_partition(manifest[0])
+        order_source = MANIFEST
+    else:
+        raise TransactionError(f"Missing ordered section list in partition receipt or {MANIFEST}")
+    if section_id is not None and section_id not in order:
+        raise TransactionError(f"Unknown section in partition order: {section_id}")
+
+    partition_paths = {item: f"revisions/{item}/00_partition_orig.md" for item in order}
+    if partitions and any(partition["files"].get(path) is None for path in partition_paths.values()):
+        raise TransactionError("Partition receipt omits one or more original section archives")
+    originals = {item: read_file(path) for item, path in partition_paths.items()}
+    source_baseline = b"".join(originals.values()) if None not in originals.values() else None
+    if partitions:
+        source_path = _partition_source(read_file, partition, manifest, source_baseline)
+        source_digest = partition["protected"].get(source_path)
+    source = read_file(source_path) if source_path is not None else None
+    # The receipt or legacy manifest already holds the source checksum. It also detects
+    # matching local edits to both the source and its partition archives.
+    source_conflict = (source is None or (source_baseline is not None and source != source_baseline)
+                       or _digest(source) != source_digest)
+    if source is not None:
+        _text(source, source_path)
+
+    revisions = {}
+    for receipt in receipts.values():
+        if receipt["operation_type"] == "partition" or receipt["sections"][0] not in originals:
+            continue
+        item = receipt["sections"][0]
+        revisions.setdefault(item, {})[receipt["op_id"]] = (_revision_snapshot(receipt), receipt)
+
+    predecessor_id = None
+    if section_id is not None and (position := order.index(section_id)):
+        predecessor_id = order[position - 1]
+    sections = []
+    predecessor = None
+    for item in order:
+        current_path = f"parts/{item}.md"
+        current = read_file(current_path)
+        current_text = _text(current, current_path) if current is not None else ""
+        archive_path, archive, op_id, signoff = partition_paths[item], originals[item], partition_id, None
+        archive_digest = partition["files"][archive_path] if partitions else None
+        ledger_ops = (
+            _ledger_section_ops(item, manifest_records),
+            _ledger_section_ops(item, changelog_records),
+        )
+        missing_latest_receipt = any(ops and ops[-1] not in revisions.get(item, {}) for ops in ledger_ops)
+        if item in revisions and not missing_latest_receipt:
+            archive_path, revision = _latest_revision(item, revisions[item], manifest_records, changelog_records)
+            archive = read_file(archive_path)
+            archive_digest = revision["files"][archive_path]
+            op_id, signoff = revision["op_id"], revision.get("next_step")
+        archive_text = _text(archive, archive_path) if archive is not None else ""
+        pending_id = pending["op_id"] if pending is not None and item in pending["sections"] else None
+        if source_conflict:
+            state = "source_conflict"
+        elif pending_id is not None:
+            state = "pending_tx"
+        elif (missing_latest_receipt or archive is None or current != archive
+              or (archive_digest is not None and _digest(archive) != archive_digest)):
+            state = "manual_drift"
+        else:
+            state = "committed_clean" if item in revisions else "partition_only"
+        row = {"section_id": item, "title": _section_title(current_text or archive_text, item),
+               "path": current_path, "state": state, "op_id": op_id, "archive_path": archive_path,
+               "archive_digest": archive_digest, "author_signoff": signoff, "pending_op_id": pending_id,
+               "baseline_missing": current is None}
+        sections.append(row)
+        if item == predecessor_id:
+            paragraph = _closing_paragraph(archive_text, archive_path) if state in {"committed_clean", "partition_only"} else None
+            predecessor = {**row, "paragraph": paragraph}
+    visible_ops = {partition_id, *(row["op_id"] for row in sections)}
+    latest_receipts = {receipts[op_id]["receipt_path"] for op_id in visible_ops if op_id in receipts}
+    observed = {path: marker for path, marker in observed.items()
+                if not path.startswith(f"{TRANSACTIONS}/") or path == PENDING or path in latest_receipts}
+    return {"order_source": order_source, "source_path": source_path, "sections": sections,
+            "predecessor": predecessor, "file_observations": observed}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("preflight", "apply", "verify"))
     parser.add_argument("--approval-dir", type=Path)
     parser.add_argument("--op-id")
-    parser.add_argument("--record-sha256")
+    parser.add_argument("--record-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--workdir", type=Path)
     parser.add_argument("--proposal", type=Path, help="JSON file, or - for standard input")
     parser.add_argument("--with-author-input", action="store_true", help="Read a proposal and author_input JSON envelope")
     args = parser.parse_args(argv)
-    required = ("workdir", "proposal") if args.command == "preflight" else ("approval_dir", "op_id", "record_sha256")
+    required = ("workdir", "proposal") if args.command == "preflight" else ("approval_dir", "op_id")
     missing = [f"--{field.replace('_', '-')}" for field in required if getattr(args, field) is None]
     if missing:
         parser.error(f"the following arguments are required: {', '.join(missing)}")

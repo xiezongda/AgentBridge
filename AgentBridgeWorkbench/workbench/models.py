@@ -33,8 +33,8 @@ WORKSPACE_DEFAULTS = {
 DEFAULT_SCHEDULE = {
     "max_concurrency": 2,
     "max_calls_per_turn": 12,
-    "default_node_timeout_s": 900,
-    "turn_timeout_s": 1800,
+    "default_node_timeout_s": 3600,
+    "turn_timeout_s": 14400,
     "max_context_chars": 24000,
     "failure_policy": "stop_on_error",
     "default_max_retries": 0,

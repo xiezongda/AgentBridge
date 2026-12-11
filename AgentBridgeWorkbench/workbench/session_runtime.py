@@ -19,7 +19,7 @@ from .tool_plugins import ToolPluginRegistry
 from .worker import current_worker, graceful_worker_signals, worker_liveness
 from .workflow_v3 import (
     DECISIONS, ZOTERO_V3_TEMPLATE, WorkflowNodeExecutionError, WorkflowV3Executor, _approval_workdirs, _json_data,
-    _overrides, _prompt_json, validate_workflow_v3,
+    _overrides, _prompt_json, bind_engineering_workdir, validate_workflow_v3,
 )
 
 
@@ -181,6 +181,24 @@ class _LegacyRunStore:
 
     def record_node_metric(self, metric):
         return self.store.record_node_metric(metric, session_revision=self.revision)
+
+
+class SessionExecutionError(RuntimeError):
+    """A persisted V3 execution failure with a receipt for workflow clients."""
+
+    def __init__(self, message, *, session_id, failed_node_id, can_retry):
+        super().__init__(message)
+        self.session_id = session_id
+        self.failed_node_id = failed_node_id
+        self.can_retry = can_retry
+
+    def as_payload(self):
+        return {
+            "error": str(self),
+            "session_id": self.session_id,
+            "failed_node_id": self.failed_node_id,
+            "can_retry": self.can_retry,
+        }
 
 
 class SessionRuntime:
@@ -389,15 +407,26 @@ class SessionRuntime:
                 raise ValueError(f"Unknown model card: {', '.join(sorted(missing))}")
         return values
 
+    @staticmethod
+    def _retry_budget_error(workflow, checkpoint):
+        remaining_time = checkpoint.get("remaining_turn_budget_s")
+        if remaining_time is not None and remaining_time <= 0:
+            return "Turn time budget exhausted (turn_timeout_s)."
+        max_calls = workflow.get("schedule", {}).get("max_calls_per_turn")
+        if (max_calls is not None and checkpoint["failed_node"].get("type") == "model"
+                and checkpoint.get("calls_used", 0) >= max_calls):
+            return "Model call budget exhausted (max_calls_per_turn)."
+        return None
+
     def _public(self, record):
         checkpoint = record["checkpoint"] or {}
         gate = checkpoint.get("awaiting_gate", {}) if record["status"] == "awaiting_human" else {}
         failed_node = checkpoint.get("failed_node") if record["status"] == "failed" else None
         metadata = record["metadata"]
+        workflow = record["workflow_snapshot"]
         can_retry = bool(
-            record["status"] == "failed"
-            and failed_node
-            and record["workflow_snapshot"].get("format_version") == 3
+            failed_node and workflow.get("format_version") == 3
+            and not self._retry_budget_error(workflow, checkpoint)
         )
         usage_summary = summarize_trace_usage(record.get("trace"))
         if (record["status"] in {"running", "cancelled", "interrupted"} or not usage_summary["nodes"]):
@@ -412,7 +441,7 @@ class SessionRuntime:
                     }
         return self._safe({
             **{key: value for key, value in record.items() if key not in {"revision", "metadata"}},
-            "format_version": record["workflow_snapshot"].get("format_version", 2),
+            "format_version": workflow.get("format_version", 2),
             "awaiting_gate": gate or None, "gate_id": gate.get("node_id"),
             "prompt_summary": gate.get("prompt_summary"), "preview": gate.get("preview"),
             "failed_node": failed_node, "can_retry": can_retry,
@@ -647,10 +676,21 @@ class SessionRuntime:
                     trace=exc.trace, active_bindings=exc.active_bindings,
                 )
             else:
+                record["metadata"].pop("failed_node_id", None)
+                if record["checkpoint"]:
+                    record["checkpoint"].pop("failed_node", None)
                 record.update(status="failed", checkpoint_id=None)
             saved, _ = self._stop_session(record, status="failed", reason=message, stopped_at=datetime.now(UTC))
             if saved["status"] in {"cancelled", "interrupted"}:
                 return self._public(saved)
+            workflow = saved["workflow_snapshot"]
+            if workflow.get("format_version") == 3:
+                checkpoint = saved["checkpoint"] or {}
+                failed_node = checkpoint.get("failed_node") or {}
+                raise SessionExecutionError(
+                    message, session_id=saved["session_id"], failed_node_id=failed_node.get("node_id"),
+                    can_retry=bool(failed_node and not self._retry_budget_error(workflow, checkpoint)),
+                ) from None
             raise RuntimeError(message) from None
         finally:
             self._active_run.reset(token)
@@ -719,6 +759,7 @@ class SessionRuntime:
             raise ValueError("Workflow must be an object")
         if workflow.get("format_version") == 3:
             workflow = validate_workflow_v3(workflow)
+            workdir = bind_engineering_workdir(workflow, workdir)
         else:
             if workflow.get("format_version", 2) not in (1, 2):
                 raise ValueError("Unsupported workflow format version")
@@ -733,7 +774,11 @@ class SessionRuntime:
         if workdir is not None:
             if not isinstance(workdir, (str, Path)) or not str(workdir).strip():
                 raise ValueError("workdir must be a nonempty path")
-            workdir = self._safe(str(Path(workdir).resolve()))
+            explicit_workdir = workflow.get("format_version") == 3 and workflow.get("require_explicit_workdir")
+            resolved_workdir = workdir if explicit_workdir else str(Path(workdir).resolve())
+            workdir = self._safe(resolved_workdir)
+            if explicit_workdir and workdir != resolved_workdir:
+                raise ValueError("workdir must not contain stored credentials.")
         self._recover_sessions()
         record = self._claim({
             "session_id": uuid4().hex, "workflow_snapshot": workflow, "flow_id": flow_id,
@@ -779,7 +824,11 @@ class SessionRuntime:
                     self.executor.tool_runner is None
                     and self.store.get_tool_settings().get("zotero_mode") == "live"
                 )
-                if _approval_workdirs(workflow, checkpoint, require_live_workdir=live_tools):
+                if _approval_workdirs(
+                    workflow, checkpoint,
+                    require_live_workdir=live_tools,
+                    require_workspace_model_workdir=(self.executor.model_runner is None),
+                ):
                     approval_options["approval_dir"] = self.registry.path.resolve().parent / ".agentbridge-approvals"
             pending_id = record["checkpoint_id"]
             record["metadata"].setdefault("gate_decisions", []).append({
@@ -832,6 +881,11 @@ class SessionRuntime:
             raise ValueError("A non-empty user input is required to continue a session.")
         overrides = self._model_overrides(record["workflow_snapshot"], model_overrides)
         metadata = record["metadata"]
+        workflow = record["workflow_snapshot"]
+        if workflow.get("format_version") == 3 and workflow.get("require_explicit_workdir"):
+            bound = metadata.get("workdir")
+            if bind_engineering_workdir(workflow, bound) != bound:
+                raise ConflictError("The session workdir no longer resolves to the bound directory.")
         metadata.pop("continuation_feedback", None)
         if record["status"] == "revision_requested":
             feedback = self._revision_feedback(record)
@@ -869,6 +923,12 @@ class SessionRuntime:
             self.executor.validate_checkpoint(workflow, checkpoint, allow_failed=True)
         except ValueError as exc:
             raise ConflictError(str(exc)) from None
+        if reason := self._retry_budget_error(workflow, checkpoint):
+            raise ConflictError(reason)
+        if workflow.get("require_explicit_workdir"):
+            bound = checkpoint.get("workdir")
+            if bound != record["metadata"].get("workdir") or bind_engineering_workdir(workflow, bound) != bound:
+                raise ConflictError("The retry workdir no longer resolves to the bound directory.")
         overrides = self._model_overrides(workflow, model_overrides)
         note = self._safe(user_input or "")
         record["metadata"].pop("error_message", None)

@@ -1,0 +1,217 @@
+{
+  "id": "research_project_dual_audit_flow",
+  "format_version": 3,
+  "name": "科研课题研究与计算流（Astra–Neon 双向交叉审）",
+  "category": "research",
+  "description": "先由 Astra Ultra 提出可检验假设与物理约束，再由 Neon 独立反审 Astra 并整合可执行方案，经 Astra 二轮对质收敛后锁定；实施与独立验证后由 Astra 主审结论、Neon 交叉复核回执与审计一致性，双审通过方可审批交付。",
+  "workflow": {
+    "format_version": 3,
+    "name": "科研课题研究与计算流（Astra–Neon 双向交叉审）",
+    "category": "research",
+    "goal": "先由 Astra Ultra 提出可检验假设与物理约束，再由 Neon 独立反审 Astra 并整合可执行方案，经 Astra 二轮对质收敛后锁定；实施与独立验证后由 Astra 主审结论、Neon 交叉复核回执与审计一致性，双审通过方可审批交付。",
+    "require_explicit_workdir": true,
+    "schedule": {
+      "turn_timeout_s": 14400,
+      "max_context_chars": 120000,
+      "fail_on_compaction": true
+    },
+    "nodes": [
+      {
+        "id": "input",
+        "type": "user_input",
+        "label": "提出科研任务",
+        "config": {},
+        "position": {"x": 0, "y": 100}
+      },
+      {
+        "id": "astra_hypothesis_design",
+        "type": "model",
+        "label": "Astra 假设审查与初始方案",
+        "config": {
+          "role": "scientist",
+          "capability_preset": "read_only",
+          "card_id": "astra",
+          "effort_override": "ultra",
+          "system_prompt": "只读深入检查研究背景、既有代码、数据和物理文献边界；提出可检验的科学假设、可观测量、对照组、主要误差来源、否决条件与初始计算/实验方案，明确区分已有实测观测与待验证机制，供下游 Neon 独立反审与落地整合。"
+        },
+        "position": {"x": 240, "y": 100}
+      },
+      {
+        "id": "neon_counter_audit_and_plan",
+        "type": "model",
+        "label": "Neon 独立反审 Astra 并整合方案",
+        "config": {
+          "role": "coordinator",
+          "capability_preset": "read_only",
+          "card_id": "neon",
+          "effort_override": "high",
+          "inputs": {
+            "request": "input",
+            "astra_hypothesis": "astra_hypothesis_design"
+          },
+          "system_prompt": "禁止直接顺从上游方案。只读独立核查 Astra 提出的全部事实、源码行号、公式、单位、几何/编号边界、潜在盲区与算力/时间预算；必须单列「对 Astra 的反审清单」（逐条标明赞同项、质疑/修正项及依据），并整合出最小可复现计算方案、精确输入输出与独立验收步骤。"
+        },
+        "position": {"x": 500, "y": 100}
+      },
+      {
+        "id": "astra_reconcile_plan",
+        "type": "model",
+        "label": "Astra 对质收敛最终方案",
+        "config": {
+          "role": "scientist",
+          "capability_preset": "read_only",
+          "card_id": "astra",
+          "effort_override": "ultra",
+          "inputs": {
+            "request": "input",
+            "astra_initial": "astra_hypothesis_design",
+            "neon_counter_audit": "neon_counter_audit_and_plan"
+          },
+          "system_prompt": "逐条回应 Neon 反审清单中的质疑与修正项：接受有证据支撑的修正，反驳并举证你不认同的改动；输出收敛后的最终科学方案、锁定验收标准，以及任何仍需人类拍板的实质权衡。"
+        },
+        "position": {"x": 760, "y": 100}
+      },
+      {
+        "id": "gate_lock_hypothesis",
+        "type": "human_gate",
+        "label": "锁定假设、反审记录与验收标准",
+        "config": {
+          "prompt": "审阅 Astra 初始方案、Neon 独立反审意见与 Astra 对质收敛结果，确认假设、对照、单位、工作目录与验收标准，批准后开始实施。",
+          "inputs": {
+            "astra_initial": "astra_hypothesis_design",
+            "neon_counter_audit": "neon_counter_audit_and_plan",
+            "reconciled_plan": "astra_reconcile_plan"
+          }
+        },
+        "position": {"x": 1020, "y": 100}
+      },
+      {
+        "id": "implement_simulation",
+        "type": "model",
+        "label": "实施最小可复现计算",
+        "config": {
+          "role": "executor",
+          "capability_preset": "workspace_edit",
+          "requires_gates": ["gate_lock_hypothesis"],
+          "card_id": "sol",
+          "effort_override": "ultra",
+          "inputs": {
+            "request": "input",
+            "locked_plan": "gate_lock_hypothesis"
+          },
+          "system_prompt": "严格在批准的工作范围与收敛方案内实施最小可复现计算或代码修改，报告实际输入、运行状态、产物路径与已知偏差。保持独立验收文件、封存测试集和只读基线完整。"
+        },
+        "position": {"x": 1280, "y": 100}
+      },
+      {
+        "id": "run_independent_verifier",
+        "type": "tool",
+        "label": "运行独立验证",
+        "config": {
+          "tool_name": "run_verifier",
+          "capability_preset": "local_tool_access"
+        },
+        "position": {"x": 1540, "y": 100}
+      },
+      {
+        "id": "astra_claim_audit",
+        "type": "model",
+        "label": "Astra 主审科学结论",
+        "config": {
+          "role": "scientist",
+          "capability_preset": "read_only",
+          "card_id": "astra",
+          "effort_override": "ultra",
+          "inputs": {
+            "request": "input",
+            "locked_plan": "gate_lock_hypothesis",
+            "implementation": "implement_simulation",
+            "verification": "run_independent_verifier"
+          },
+          "system_prompt": "对照锁定方案、实际实施结果与独立验证回执，严格区分模拟观测、候选机制与已验证机制，检查是否存在证据缺口、统计/数值伪影或过度推断。输出 JSON 对象 {\"ok\":布尔值,\"verdict\":\"SUPPORTED|REVISE|BLOCKED\",\"feedback\":\"证据、边界与修订意见\"}。仅当达到全部锁定验收标准且验证真实通过时才将 ok 设为 true。"
+        },
+        "position": {"x": 1800, "y": 100}
+      },
+      {
+        "id": "neon_cross_check_audit",
+        "type": "model",
+        "label": "Neon 交叉复核审计与回执",
+        "config": {
+          "role": "coordinator",
+          "capability_preset": "read_only",
+          "card_id": "neon",
+          "effort_override": "high",
+          "inputs": {
+            "request": "input",
+            "locked_plan": "gate_lock_hypothesis",
+            "implementation": "implement_simulation",
+            "verification": "run_independent_verifier",
+            "astra_audit": "astra_claim_audit"
+          },
+          "system_prompt": "禁止直接复述 Astra 结论。独立对照原始验证回执与实施产物反向复核 Astra 审计意见：核查 Astra 是否漏看边界、误读日志/数值、放水或误杀。输出严格 JSON 对象 {\"ok\":布尔值,\"astra_ok\":布尔值,\"neon_ok\":布尔值,\"agrees_with_astra\":布尔值,\"feedback\":\"交叉核验要点、分歧与修订建议\"}。仅当独立验证真实通过且 astra_ok 与 neon_ok 均为 true 时，才可将 ok 设为 true。"
+        },
+        "position": {"x": 2060, "y": 100}
+      },
+      {
+        "id": "route_scientific_verdict",
+        "type": "router",
+        "label": "按双审结果分流",
+        "config": {
+          "field": "ok",
+          "field_type": "boolean",
+          "routes": {
+            "true": "gate_confirm_release"
+          },
+          "default": "scientific_revision_needed",
+          "requires_verifier": "run_independent_verifier"
+        },
+        "position": {"x": 2320, "y": 100}
+      },
+      {
+        "id": "gate_confirm_release",
+        "type": "human_gate",
+        "label": "双审一致后确认交付",
+        "config": {
+          "prompt": "核对独立验证回执、Astra 主审意见与 Neon 交叉复核结论的适用范围，确认后交付。",
+          "inputs": {
+            "astra_audit": "astra_claim_audit",
+            "neon_cross_check": "neon_cross_check_audit",
+            "verification": "run_independent_verifier"
+          }
+        },
+        "position": {"x": 2580, "y": 100}
+      },
+      {
+        "id": "final_output",
+        "type": "final_output",
+        "label": "交付结果",
+        "config": {
+          "requires_verifier": "run_independent_verifier"
+        },
+        "position": {"x": 2840, "y": 100}
+      },
+      {
+        "id": "scientific_revision_needed",
+        "type": "final_output",
+        "label": "按双审分歧或修订意见返工",
+        "config": {},
+        "position": {"x": 2580, "y": 300}
+      }
+    ],
+    "edges": [
+      {"id": "edge_1", "source": "input", "target": "astra_hypothesis_design"},
+      {"id": "edge_2", "source": "input", "target": "neon_counter_audit_and_plan"},
+      {"id": "edge_3", "source": "astra_hypothesis_design", "target": "neon_counter_audit_and_plan"},
+      {"id": "edge_4", "source": "neon_counter_audit_and_plan", "target": "astra_reconcile_plan"},
+      {"id": "edge_5", "source": "astra_reconcile_plan", "target": "gate_lock_hypothesis"},
+      {"id": "edge_6", "source": "gate_lock_hypothesis", "target": "implement_simulation"},
+      {"id": "edge_7", "source": "implement_simulation", "target": "run_independent_verifier"},
+      {"id": "edge_8", "source": "run_independent_verifier", "target": "astra_claim_audit"},
+      {"id": "edge_9", "source": "astra_claim_audit", "target": "neon_cross_check_audit"},
+      {"id": "edge_10", "source": "neon_cross_check_audit", "target": "route_scientific_verdict"},
+      {"id": "edge_11", "source": "route_scientific_verdict", "target": "gate_confirm_release"},
+      {"id": "edge_12", "source": "gate_confirm_release", "target": "final_output"},
+      {"id": "edge_13", "source": "route_scientific_verdict", "target": "scientific_revision_needed"}
+    ]
+  }
+}

@@ -1,11 +1,13 @@
 """Declarative v3 workflow validation, capability compilation and execution."""
 
+from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Mapping
 from contextvars import copy_context
 from copy import deepcopy
 from datetime import UTC, datetime
 from hashlib import sha256
+from importlib.util import module_from_spec, spec_from_file_location
 from inspect import Parameter, signature
 import json
 from math import isfinite
@@ -15,19 +17,21 @@ import re
 import stat
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, gettempdir
 from threading import Lock
 import time
 from uuid import uuid4
 
-from .adapters import AdapterRegistry, agy_prompt_fits
+from .adapters import AdapterRegistry, agy_prompt_fits, _agy_prompt_note, AGY_TEXT_ONLY_RETRY_NOTE
 from .graph import REFERENCE_SCOPE, build_node_prompt, thread_model_nodes, validate_v3_options, validate_workflow
 from .models import (
     DEFAULT_SCHEDULE, SCHEDULE_MINIMUMS, WORKSPACE_DEFAULTS, is_integer_at_least, model_timeout_s,
     normalize_workflow,
 )
 from .telemetry import normalize_usage, sanitize_error_text
-from .tool_plugins import is_safe_run_id, validate_zotero_apply
+from .tool_plugins import (
+    PAPER_STYLE_WRITE, ToolPluginRegistry, is_safe_run_id, validate_verification_commands, validate_zotero_apply,
+)
 
 
 CAPABILITY_PRESETS = {
@@ -54,7 +58,10 @@ _MISSING = object()
 _ROLE_ID = re.compile(r"[a-z][a-z0-9_]*")
 _FENCE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$")
 _APPROVAL_SCHEMA = "readonly_record_v1"
+_JOURNAL_STYLE = "journal_style_context"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_PAPER_TRANSACTION_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "paper_revision_tx.py"
+_PAPER_TRANSACTION_IMPORT_LOCK = Lock()
 _PERMISSION_FIELDS = {
     "agy_mode": ("agy_cli", "agy_mode"),
     "enable_plugins_and_skills": ("agy_cli", "enable_plugins_and_skills"),
@@ -73,7 +80,7 @@ _CONFIG_FIELDS = frozenset({
     "history_turns", "input_order", "timeout_s_override", "max_retries_override", "reuse_agy_session",
     "project_id", "profile", "tool_name",
     "payload", "requires_gates", "prompt", "prompt_summary", "field", "field_type", "routes",
-    "default", "requires_verifier", "inputs", "text", "data", "capability_preset", "expert_overrides", "workspace",
+    "default", "requires_verifier", "verification_commands", "inputs", "text", "data", "capability_preset", "expert_overrides", "workspace",
     "workdir", "parse_wrapped_json", "include_thread_context", "validate_resolved_card", "allowed_providers",
     "require_checkpoint_id", "approval_handoff", "write_result_validation",
     "paper_intake", "paper_preflight", "paper_local_rework", "paper_approval_only",
@@ -276,6 +283,10 @@ def _validate_node(node, workflow):
         _text(config.get("tool_name"), f"Tool {node_id} tool_name")
         if not isinstance(config.get("payload", {}), dict):
             raise ValueError(f"Tool {node_id}: payload must be an object")
+        if "verification_commands" in config:
+            if config["tool_name"] != "run_verifier":
+                raise ValueError(f"Tool {node_id}: verification_commands requires run_verifier")
+            validate_verification_commands(config["verification_commands"])
     elif kind == "human_gate":
         config["prompt"] = _text(config.get("prompt", config.get("prompt_summary", node.get("label"))), f"Gate {node_id} prompt")
         if "paper_local_rework" in config:
@@ -298,6 +309,67 @@ def _validate_node(node, workflow):
             raise ValueError(f"Router {node_id}: invalid paper_preflight")
 
 
+def _validate_prior_sections(workflow, nodes):
+    field = "prior_sections_context"
+    settings = workflow[field]
+    keys = {"max_chars", "adjacent_excerpt_chars", "producers", "consumers"}
+    if not isinstance(settings, dict) or settings.keys() != keys:
+        raise ValueError(f"{field} requires max_chars, adjacent_excerpt_chars, producers and consumers")
+    for key in ("max_chars", "adjacent_excerpt_chars"):
+        if not is_integer_at_least(settings[key], 1):
+            raise ValueError(f"{field}.{key} must be a positive integer")
+    if settings["adjacent_excerpt_chars"] > settings["max_chars"]:
+        raise ValueError(f"{field}.adjacent_excerpt_chars must not exceed max_chars")
+    if "legacy_v2" in workflow or not workflow.get("schedule", {}).get("fail_on_compaction"):
+        raise ValueError(f"{field} requires V3 fail_on_compaction")
+    intake = nodes.get("sol_intake", {})
+    if intake.get("type") != "model" or not intake["config"].get("paper_intake"):
+        raise ValueError(f"{field} requires the sol_intake paper_intake model")
+    for key in ("producers", "consumers"):
+        ids = settings[key]
+        if (not isinstance(ids, list) or not all(isinstance(item, str) for item in ids)
+                or len(set(ids)) != len(ids)):
+            raise ValueError(f"{field}.{key} must be a list of distinct model node IDs")
+        for node_id in ids:
+            node = nodes.get(node_id, {})
+            config = node.get("config", {})
+            capabilities = _capabilities(workflow, config)
+            if (node.get("type") != "model" or config.get("paper_approval_only")
+                    or config.get("approval_handoff") or config.get("paper_intake")
+                    or capabilities["codex_cli"]["sandbox_mode"] != "read-only"
+                    or capabilities["agy_cli"]["agy_mode"] != "plan"
+                    or (key == "producers" and not config.get("parse_wrapped_json"))):
+                raise ValueError(f"{field}.{key} cannot use node {node_id!r}")
+    if not set(settings["producers"]).issubset(settings["consumers"]):
+        raise ValueError(f"{field}.producers must also be consumers")
+
+
+def _validate_journal_style(workflow, nodes):
+    settings = workflow[_JOURNAL_STYLE]
+    if not isinstance(settings, dict) or settings.keys() != {"max_chars", "consumers"}:
+        raise ValueError(f"{_JOURNAL_STYLE} requires max_chars and consumers")
+    if not is_integer_at_least(settings["max_chars"], 1):
+        raise ValueError(f"{_JOURNAL_STYLE}.max_chars must be a positive integer")
+    if "legacy_v2" in workflow or not workflow.get("schedule", {}).get("fail_on_compaction"):
+        raise ValueError(f"{_JOURNAL_STYLE} requires V3 fail_on_compaction")
+    intake = nodes.get("sol_intake", {})
+    if intake.get("type") != "model" or not intake["config"].get("paper_intake"):
+        raise ValueError(f"{_JOURNAL_STYLE} requires the sol_intake paper_intake model")
+    consumers = settings["consumers"]
+    if (not isinstance(consumers, list) or not consumers or not all(isinstance(item, str) for item in consumers)
+            or len(set(consumers)) != len(consumers)):
+        raise ValueError(f"{_JOURNAL_STYLE}.consumers must be a nonempty list of distinct model node IDs")
+    for node_id in consumers:
+        node = nodes.get(node_id, {})
+        config = node.get("config", {})
+        capabilities = _capabilities(workflow, config)
+        if (node.get("type") != "model" or config.get("paper_intake")
+                or config.get("paper_approval_only") or config.get("approval_handoff")
+                or capabilities["codex_cli"]["sandbox_mode"] != "read-only"
+                or capabilities["agy_cli"]["agy_mode"] != "plan"):
+            raise ValueError(f"{_JOURNAL_STYLE}.consumers cannot use node {node_id!r}")
+
+
 def validate_workflow_v3(workflow):
     """Return a validated copy with canonical node configuration and gate references."""
     if not isinstance(workflow, dict) or type(workflow.get("format_version")) is not int or workflow["format_version"] != 3:
@@ -305,6 +377,8 @@ def validate_workflow_v3(workflow):
     workflow = _json_data(workflow)
     workflow.setdefault("name", "Untitled workflow")
     _text(workflow["name"], "Workflow name")
+    if type(workflow.get("require_explicit_workdir", False)) is not bool:
+        raise ValueError("require_explicit_workdir must be a boolean")
     for key in ("flow_id", "project_id", "profile"):
         if key in workflow:
             _text(workflow[key], f"Workflow {key}")
@@ -347,6 +421,10 @@ def validate_workflow_v3(workflow):
                 raise ValueError(f"Duplicate edge id: {edge_id}")
             edge_ids.add(edge_id)
     nodes, incoming, outgoing, order = _graph(workflow)
+    if "prior_sections_context" in workflow:
+        _validate_prior_sections(workflow, nodes)
+    if _JOURNAL_STYLE in workflow:
+        _validate_journal_style(workflow, nodes)
     ancestors = {}
     for node_id in order:
         node = nodes[node_id]
@@ -364,11 +442,11 @@ def validate_workflow_v3(workflow):
             for target in targets:
                 if _text(target, f"Router {node_id} target") != target or target not in outgoing[node_id]:
                     raise ValueError(f"Router {node_id}: missing edge to {target}")
-            if "requires_verifier" in config:
-                verifier = _text(config["requires_verifier"], f"Router {node_id} verifier")
-                if (verifier not in ancestors[node_id] or nodes[verifier]["type"] != "tool"
-                        or nodes[verifier]["config"]["tool_name"] != "run_verifier"):
-                    raise ValueError(f"Router {node_id}: requires_verifier must name an ancestor verification tool")
+        if kind in ("router", "final_output") and "requires_verifier" in config:
+            verifier = _text(config["requires_verifier"], f"Node {node_id} verifier")
+            if (verifier not in ancestors[node_id] or nodes[verifier]["type"] != "tool"
+                    or nodes[verifier]["config"]["tool_name"] != "run_verifier"):
+                raise ValueError(f"Node {node_id}: requires_verifier must name an ancestor verification tool")
         if rework := config.get("paper_local_rework"):
             router, target = rework["router"], rework["target"]
             if (kind != "human_gate" or router not in sources or nodes[router]["type"] != "router"
@@ -390,6 +468,12 @@ def validate_workflow_v3(workflow):
             raise ValueError(f"Node {node_id}: requires_gates must name ancestor human gates")
         if kind == "tool" and not gates and _capabilities(workflow, config)["tool_policy"]["workspace_write"]:
             raise ValueError(f"Tool {node_id}: workspace write requires an ancestor human gate")
+        if kind == "tool" and config["tool_name"] == PAPER_STYLE_WRITE:
+            if (not workflow.get("require_explicit_workdir") or len(gates) != 1
+                    or not nodes[gates[0]]["config"].get("require_checkpoint_id")
+                    or config.get("approval_handoff") != _APPROVAL_SCHEMA
+                    or config.get("write_result_validation") != "receipt_v1"):
+                raise ValueError(f"Tool {node_id}: paper_style_write requires a bound workdir and frozen checkpoint approval")
         if config.get("approval_handoff") == _APPROVAL_SCHEMA:
             settings = _capabilities(workflow, config)
             can_write = (settings["tool_policy"]["workspace_write"] if kind == "tool"
@@ -727,6 +811,23 @@ def _verification_passed(receipt):
     return receipt.get("passed", receipt.get("ok", receipt.get("status") == "passed")) is True
 
 
+def _verification_outcome(receipt, expected_commands):
+    if isinstance(receipt, dict) and receipt.get("offline_demo") is True:
+        return "demo_only"
+    if (not _verification_passed(receipt) or receipt.get("offline_demo") is not False
+            or receipt.get("executed") is not True):
+        return "failed"
+    commands = receipt.get("commands")
+    if not isinstance(commands, list) or len(commands) != len(expected_commands):
+        return "failed"
+    passed = all(
+        isinstance(command, dict) and command.get("name") == name and command.get("executed") is True
+        and command.get("passed") is True and type(command.get("returncode")) is int and command["returncode"] == 0
+        for name, command in zip(expected_commands, commands)
+    )
+    return "passed" if passed else "failed"
+
+
 def _node_workdir(workflow, config, state):
     return (state["workdir"] or config.get("workdir") or (config.get("workspace") or {}).get("workdir")
             or (workflow.get("workspace") or {}).get("workdir") or workflow.get("workdir"))
@@ -741,6 +842,21 @@ def _resolve_existing_dir(workdir):
         except (OSError, RuntimeError, ValueError):
             pass
     return None
+
+
+def bind_engineering_workdir(workflow, workdir):
+    if not workflow.get("require_explicit_workdir"):
+        return workdir
+    if isinstance(workdir, (str, Path)) and Path(workdir).is_absolute():
+        if directory := _resolve_existing_dir(workdir):
+            return str(directory)
+    raise ValueError("This workflow requires an explicit absolute workdir pointing to an existing directory.")
+
+
+def _check_bound_workdir(workflow, state):
+    workdir = state.get("workdir")
+    if bind_engineering_workdir(workflow, workdir) != workdir:
+        raise ValueError("The workdir no longer resolves to the bound directory.")
 
 
 def _paper_inline_draft(value):
@@ -854,6 +970,576 @@ def _with_paper_review_notes(proposal, *reports):
             if note not in notes:
                 notes.append(note)
     return {**proposal, "review_notes": notes} if notes else proposal
+
+
+def _paper_tx():
+    # Load the same shipped script used by preflight, only for the opt-in paper workflow.
+    name = "workbench._paper_revision_tx"
+    with _PAPER_TRANSACTION_IMPORT_LOCK:
+        if name not in sys.modules:
+            spec = spec_from_file_location(name, _PAPER_TRANSACTION_SCRIPT)
+            module = module_from_spec(spec)
+            sys.modules[name] = module  # Dataclasses resolve annotations through the module registry.
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                sys.modules.pop(name, None)
+                raise
+        return sys.modules[name]
+
+
+def _paper_context_snapshot(settings, workdir, section_id):
+    snapshot = _paper_tx().inspect_sections(workdir, section_id)
+    sections = snapshot["sections"]
+    target = next(index for index, row in enumerate(sections) if row["section_id"] == section_id)
+    if sections[target].get("baseline_missing"):
+        raise ValueError(f"Missing current section baseline: {sections[target]['path']}")
+    for index, row in enumerate(sections):
+        row["position"] = "prior" if index < target else "later" if index > target else "current"
+    adjacent = snapshot.pop("predecessor")
+    if adjacent is not None:
+        adjacent["position"] = "prior"
+        paragraph = adjacent.get("paragraph")
+        if paragraph and len(paragraph["text"]) > settings["adjacent_excerpt_chars"]:
+            adjacent["paragraph"] = {key: value for key, value in paragraph.items() if key != "text"}
+    return {**snapshot, "adjacent": adjacent, "items": [], "conflicts": []}
+
+
+def _paper_bound_root(state):
+    # Use the explicit run binding, never a node default or the process directory.
+    return _paper_tx()._workdir(state["workdir"])
+
+
+def _paper_bound_text(root, path):
+    transaction = _paper_tx()
+    raw = transaction._read(root, path)
+    return None if raw is None else transaction._text(raw, path)
+
+
+def _journal_style_snapshot(state, intake):
+    from .paper_style_profile import applicable_rules, load_profile
+
+    try:
+        root = _paper_bound_root(state)
+        profile = load_profile(root)
+        if profile["status"] == "missing":
+            return None
+        section_id = _paper_tx()._identifier(intake.get("section_id"), "section_id")
+        request, _ = _paper_inline_draft(state["user_input"])
+        explicit = request.get("section_types", intake.get("section_types"))
+        text = None
+        try:
+            text = _paper_bound_text(root, f"parts/{section_id}.md")
+        except (OSError, RuntimeError, ValueError) as exc:
+            profile["diagnostics"].append({"code": "section_read_error", "message": str(exc)})
+        selected = applicable_rules(profile, section_id, explicit=explicit, text=text)
+        if selected.get("fallback") == "unrecognized_section" and isinstance(intake.get("author_draft_verbatim"), str):
+            selected = applicable_rules(profile, section_id, explicit=explicit, text=intake["author_draft_verbatim"])
+        return {key: selected[key] for key in (
+            "status", "global_rules", "section_rules", "section_types", "fallback", "diagnostics",
+        ) if key in selected}
+    except (OSError, RuntimeError, ValueError) as exc:
+        return {"status": "invalid", "diagnostics": [{"code": "profile_read_error", "message": str(exc)}]}
+
+
+def _strip_journal_style(value):
+    if isinstance(value, dict):
+        return {key: _strip_journal_style(item) for key, item in value.items() if key != _JOURNAL_STYLE}
+    if isinstance(value, list):
+        return [_strip_journal_style(item) for item in value]
+    return value
+
+
+def _journal_style_rule_needles(style):
+    if not isinstance(style, Mapping):
+        return []
+    units = list(style.get("global_rules") or ())
+    for rules in (style.get("section_rules") or {}).values():
+        if isinstance(rules, list):
+            units.extend(rules)
+    needles = []
+    for unit in units:
+        if not isinstance(unit, str):
+            continue
+        raw = _paper_lines(unit).strip()
+        body = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", raw).strip()
+        for candidate in (raw, body):
+            if len(candidate) >= 6 and candidate not in needles:
+                needles.append(candidate)
+    return needles
+
+
+def _check_no_journal_style_leak(state, payload, root):
+    style = state.get("journal_style_snapshot")
+    needles = _journal_style_rule_needles(style)
+    if not needles or not isinstance(payload, Mapping):
+        return
+    intake = state.get("outputs", {}).get("sol_intake", {})
+    sources = []
+    if isinstance(intake, Mapping) and isinstance(intake.get("author_draft_verbatim"), str):
+        sources.append(_paper_lines(intake["author_draft_verbatim"]))
+    section_id = payload.get("section_id") or (intake.get("section_id") if isinstance(intake, Mapping) else None)
+    if isinstance(section_id, str) and section_id:
+        baseline = _paper_bound_text(root, f"parts/{section_id}.md")
+        if isinstance(baseline, str):
+            sources.append(_paper_lines(baseline))
+    active_needles = [needle for needle in needles if not any(needle in src for src in sources)]
+    if not active_needles:
+        return
+    fields = []
+    for key in ("reference_section", "final_text"):
+        if isinstance(payload.get(key), str):
+            fields.append((key, _paper_lines(payload[key])))
+    for list_key in ("comparisons", "changes"):
+        rows = payload.get(list_key)
+        if isinstance(rows, list):
+            for index, row in enumerate(rows):
+                if isinstance(row, Mapping) and isinstance(row.get("after"), str):
+                    fields.append((f"{list_key}[{index}].after", _paper_lines(row["after"])))
+    for field_name, text in fields:
+        for needle in active_needles:
+            if needle in text:
+                raise ValueError(
+                    f"Proposal field {field_name} echoes an injected journal_style_context rule verbatim; "
+                    "remove style instructions from manuscript prose before author review."
+                )
+
+
+def _paper_lines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _paper_block_breaks(lines):
+    """Locate blank separators outside Markdown fences and display equations."""
+    breaks = [0]
+    closer = None
+    for number, line in enumerate(lines, 1):
+        text = line.strip()
+        if closer is not None:
+            if (text.endswith(closer) if closer in ("$$", r"\]")
+                    else text.startswith(closer) and not text.strip(closer[0])):
+                closer = None
+        elif match := _FENCE.fullmatch(text):
+            closer = match[1]
+        elif text.startswith(("$$", r"\[")):
+            marker = "$$" if text.startswith("$$") else r"\]"
+            if not text[2:].endswith(marker):
+                closer = marker
+        elif not text:
+            breaks.append(number)
+    return [*breaks, len(lines) + 1]
+
+
+def _paper_quote_location(text, quote):
+    if not text or not quote:
+        return None
+    start = text.find(quote)
+    if start < 0 or text.find(quote, start + 1) >= 0:
+        return None
+    first = text.count("\n", 0, start) + 1
+    return first, first + quote.count("\n")
+
+
+def _paper_proposed_text(proposal, root):
+    transaction = _paper_tx()
+    mode, _, _ = transaction._section_mode(proposal, None)
+    if mode == "section_merge":
+        if "final_text" in proposal:
+            return proposal["final_text"]
+        return _paper_bound_text(root, proposal["final_text_path"])
+    baselines = transaction._baselines(proposal)
+    _, _, path, baseline = transaction._section_baseline(proposal, baselines)
+    text = transaction._text(baseline, path)
+    changes, spans, _ = transaction._patch_proposal(text, proposal)
+    rows = [{"id": item, "decision": "ACCEPT"} for item in changes]
+    proposed, _ = transaction._revised_text(text, changes, spans, rows)
+    return transaction._text(proposed, path)
+
+
+def _paper_pinned_text(transaction, root, row):
+    current = transaction._read(root, row["path"])
+    archived = transaction._read(root, row["archive_path"])
+    if current is None or current != archived:
+        return None
+    if (digest := row.get("archive_digest")) and transaction._digest(archived) != digest:
+        return None
+    return transaction._text(archived, row["archive_path"])
+
+
+def _capture_paper_context_delta(state, node_id, result, *, producer, sent_context=None):
+    # The side channel is consumed once here. It is never propagated via graph outputs.
+    result = dict(result)
+    result.pop("prior_sections_context", None)
+    delta = result.pop("prior_sections_delta", None)
+    snapshot = state["paper_context"]
+    if not producer or not isinstance(delta, list) or not delta:
+        return result
+    sent = {row["section_id"]: row for row in (sent_context or snapshot)["sections"]}
+    sources = {row["section_id"]: row for row in snapshot["sections"]
+               if row["state"] == "committed_clean" and row["position"] != "current"
+               and row == sent.get(row["section_id"])}
+    root = _paper_bound_root(state)
+    transaction = _paper_tx()
+    intake = state["outputs"]["sol_intake"]
+    draft = intake.get("author_draft_verbatim")
+    if any(isinstance(entry, dict) and isinstance(entry.get("conflict"), dict)
+           and entry["conflict"].get("source") == "draft" for entry in delta):
+        try:
+            if node_id in ("sol_prepare_revision", "sol_prepare_local_rework") and result.get("status") == "ready":
+                draft = _paper_proposed_text(result, root)
+            elif draft is None and intake["mode"] in ("author_polish", "revise"):
+                draft = _paper_bound_text(root, f"parts/{intake['section_id']}.md")
+        except (KeyError, OSError, ValueError):
+            # The existing proposal preflight reports invalid write proposals.
+            draft = None
+    loaded = {}
+    brief = _MISSING
+    items, conflicts = [], []
+    for entry in delta:
+        if not isinstance(entry, dict) or not isinstance(entry.get("section_id"), str):
+            continue
+        section_id = entry["section_id"]
+        source = sources.get(section_id)
+        start, end, quote = (entry.get(key) for key in ("start_line", "end_line", "quote"))
+        if not source or not (type(start) is int and type(end) is int and 1 <= start <= end
+                              and isinstance(quote, str) and quote.strip()):
+            continue
+        if section_id not in loaded:
+            text = _paper_pinned_text(transaction, root, source)
+            lines = _paper_lines(text).split("\n") if text is not None else []
+            loaded[section_id] = lines, _paper_block_breaks(lines)
+        lines, breaks = loaded[section_id]
+        if end > len(lines) or _paper_lines(quote) != "\n".join(lines[start - 1:end]):
+            continue
+        # A selected line can depend on the rest of its prose block or table header.
+        start = breaks[bisect_left(breaks, start) - 1] + 1
+        end = breaks[bisect_right(breaks, end)] - 1
+        item = {"section_id": section_id, "path": source["path"], "start_line": start, "end_line": end,
+                "op_id": source["op_id"], "quote": "\n".join(lines[start - 1:end])}
+        if item not in items:
+            items.append(item)
+        conflict = entry.get("conflict")
+        if not isinstance(conflict, dict):
+            continue
+        kind, other, summary = (conflict.get(key) for key in ("source", "quote", "summary"))
+        if not all(isinstance(value, str) and value.strip() for value in (kind, other, summary)):
+            continue
+        if kind == "paper_brief.md":
+            if brief is _MISSING:
+                brief = _paper_bound_text(root, kind)
+            counterpart = brief
+        elif kind == "draft":
+            counterpart = draft
+        else:
+            continue
+        other = _paper_lines(other)
+        location = _paper_quote_location(_paper_lines(counterpart), other) if isinstance(counterpart, str) else None
+        if location and other.strip() != _paper_lines(quote).strip():
+            conflicts.append({"locked": item, "other": {"source": kind, "quote": other,
+                                                         "start_line": location[0], "end_line": location[1]},
+                              "summary": summary.strip()})
+    snapshot["items"] = items + [item for item in snapshot["items"] if item not in items]
+    for conflict in reversed(conflicts):
+        identity = (conflict["locked"], conflict["other"])
+        snapshot["conflicts"] = [conflict] + [
+            item for item in snapshot["conflicts"] if (item["locked"], item["other"]) != identity
+        ]
+    return result
+
+
+def _refresh_paper_context(workflow, state):
+    previous = state["paper_context"]
+    settings = workflow["prior_sections_context"]
+    target = state["outputs"]["sol_intake"]["section_id"]
+    fresh = _paper_context_snapshot(settings, state["workdir"], target)
+    old = {row["section_id"]: row for row in previous["sections"] if row["position"] != "current"}
+    current = {row["section_id"]: row for row in fresh["sections"] if row["position"] != "current"}
+    changed = {key for key in old.keys() | current.keys() if old.get(key) != current.get(key)}
+    referenced = {row["section_id"] for row in previous["items"]}
+    referenced.update(row["locked"]["section_id"] for row in previous["conflicts"])
+    watched = {key for rows in (old, current) for key, row in rows.items() if row["position"] == "prior"} | referenced
+    if previous["adjacent"] != fresh["adjacent"]:
+        changed.update(row["section_id"] for row in (previous["adjacent"], fresh["adjacent"]) if row)
+    fresh["items"] = [row for row in previous["items"] if row["section_id"] not in changed]
+    fresh["conflicts"] = [row for row in previous["conflicts"] if row["locked"]["section_id"] not in changed]
+    state["paper_context"] = fresh
+    notes = []
+    for key in sorted(changed & watched):
+        before, after = old.get(key, {}), current.get(key, {})
+        path = (after or before)["path"]
+        old_state, new_state = before.get("state", "未列入"), after.get("state", "未列入")
+        detail = f"{old_state} → {new_state}" if old_state != new_state else "定位或版本已更新"
+        notes.append(f"跨节来源版本变化，请复核 {path}（{detail}）")
+    return notes
+
+
+def _recheck_paper_context(workflow, state):
+    snapshot = state["paper_context"]
+    transaction = _paper_tx()
+    root = _paper_bound_root(state)
+    if not transaction.section_context_changed(root, snapshot):
+        pinned = {item["section_id"] for item in snapshot["items"]}
+        adjacent = snapshot["adjacent"]
+        if adjacent and (adjacent.get("paragraph") or {}).get("text"):
+            pinned.add(adjacent["section_id"])
+        if all(_paper_pinned_text(transaction, root, row) is not None
+               for row in snapshot["sections"] if row["section_id"] in pinned):
+            return
+    if notes := _refresh_paper_context(workflow, state):
+        state.setdefault("paper_drift_notes", []).extend(notes)
+
+
+def _paper_current_conflicts(snapshot, root, draft):
+    if not snapshot["conflicts"]:
+        return []
+    brief = _MISSING
+    verified = []
+    for row in snapshot["conflicts"]:
+        right = row["other"]
+        other_source = right["source"]
+        if other_source == "draft":
+            other_text = draft
+        else:
+            if brief is _MISSING:
+                brief = _paper_bound_text(root, other_source)
+            other_text = brief
+        location = _paper_quote_location(_paper_lines(other_text), right["quote"]) if isinstance(other_text, str) else None
+        if location:
+            verified.append({**row, "other": {**right, "start_line": location[0], "end_line": location[1]}})
+    return verified
+
+
+def _paper_consumer_context(state, node_id):
+    snapshot = state["paper_context"]
+    root = _paper_bound_root(state)
+    outputs = state["outputs"]
+    draft = None
+    if any(row["other"]["source"] == "draft" for row in snapshot["conflicts"]):
+        intake = outputs["sol_intake"]
+        if "paper_rework" in state:
+            draft = _paper_proposed_text(outputs[state["paper_rework"]["router"]], root)
+        elif node_id == "sol_prepare_revision":
+            neon = outputs.get("neon_author_polish", outputs.get("neon_revise_draft", {}))
+            if isinstance(neon, dict):
+                draft = neon.get("reference_section") if isinstance(neon.get("reference_section"), str) else None
+        if draft is None and intake["mode"] in ("author_polish", "revise"):
+            draft = intake.get("author_draft_verbatim")
+            if draft is None:
+                draft = _paper_bound_text(root, f"parts/{intake['section_id']}.md")
+    view = {**snapshot, "conflicts": _paper_current_conflicts(snapshot, root, draft)}
+    if drift := state.get("paper_drift_notes"):
+        view["drift"] = list(dict.fromkeys(drift))
+    return view
+
+
+def _paper_context_preview(state, payload):
+    existing = payload.get("review_notes")
+    if not isinstance(existing, list):
+        existing = [] if existing is None else [existing]
+    snapshot = state["paper_context"]
+    seen_summaries = snapshot.setdefault("seen_conflict_summaries", [])
+    for row in snapshot["conflicts"]:
+        summary = row.get("summary")
+        if isinstance(summary, str) and summary.strip() and summary.strip() not in seen_summaries:
+            seen_summaries.append(summary.strip())
+    root = _paper_bound_root(state)
+    draft = (_paper_proposed_text(payload, root)
+             if any(row["other"]["source"] == "draft" for row in snapshot["conflicts"]) else None)
+    snapshot["conflicts"] = _paper_current_conflicts(snapshot, root, draft)
+    notes = [
+        note for note in existing
+        if not isinstance(note, str)
+        or (not note.startswith("跨节冲突 · ") and not any(summary in note for summary in seen_summaries))
+    ]
+    conflict_notes = []
+    for row in snapshot["conflicts"]:
+        left, right = row["locked"], row["other"]
+        label = f"本节拟稿 parts/{payload['section_id']}.md" if right["source"] == "draft" else right["source"]
+        conflict_notes.append(f"跨节冲突 · {left['path']}:L{left['start_line']}–{left['end_line']} ↔ "
+                              f"{label}:L{right['start_line']}–{right['end_line']}。{row['summary']}")
+    return _with_paper_review_notes(
+        {**payload, **({"review_notes": notes} if "review_notes" in payload else {})},
+        {"review_notes": [*state.get("paper_drift_notes", ()), *conflict_notes]},
+    )
+
+
+def _fit_paper_context(snapshot, settings, fits, *, evidence_first=False, baseline_only=False):
+    """Add whole entries in index, predecessor, then evidence order."""
+    budget = {key: settings[key] for key in ("max_chars", "adjacent_excerpt_chars")}
+    index = [{key: row[key] for key in ("section_id", "title", "path", "position", "state", "op_id", "author_signoff")}
+             for row in snapshot["sections"]]
+    adjacent = snapshot["adjacent"]
+    paragraph = adjacent.get("paragraph") if adjacent else None
+    pointer = None
+    if adjacent:
+        pointer = {key: adjacent[key] for key in ("section_id", "path", "state", "op_id", "author_signoff")}
+        pointer["paragraph"] = {key: value for key, value in paragraph.items() if key != "text"} if paragraph else None
+    value = {"budget": budget, "order_source": snapshot["order_source"], "sections": [], "adjacent": pointer,
+             "items": [], "conflicts": []}
+    if drift := snapshot.get("drift"):
+        value["drift"] = drift
+    covered = []
+
+    def report():
+        counts = {
+            "sections": len(index) - len(value["sections"]),
+            "adjacent_excerpt": int(paragraph is not None and "text" not in value["adjacent"]["paragraph"]),
+            "items": sum(item not in covered and item not in value["items"] for item in snapshot["items"]),
+            "conflicts": len(snapshot["conflicts"]) - len(value["conflicts"]),
+        }
+        omitted = {key: count for key, count in counts.items() if count}
+        if omitted:
+            omitted["locations"] = "parts/<section_id>.md; paper_brief.md" if counts["conflicts"] else "parts/<section_id>.md"
+            return {**value, "omitted": omitted}
+        return dict(value)
+
+    overhead = len(',"prior_sections_context":')
+
+    def within_budget():
+        candidate = report()
+        return len(_prompt_json(candidate)) + overhead <= budget["max_chars"] and fits(candidate)
+
+    def add_index():
+        for row in index:
+            value["sections"].append(row)
+            if not within_budget():
+                value["sections"].pop()
+
+    if not evidence_first and not baseline_only:
+        add_index()
+        if paragraph and "text" in paragraph:
+            pointer["paragraph"]["text"] = paragraph["text"]
+            if not within_budget():
+                pointer["paragraph"].pop("text")
+    for conflict in snapshot["conflicts"]:
+        value["conflicts"].append(conflict)
+        covered.append(conflict["locked"])
+        if not within_budget():
+            value["conflicts"].pop()
+            covered.pop()
+        elif baseline_only:
+            break
+    for item in snapshot["items"]:
+        if baseline_only and (value["conflicts"] or value["items"]):
+            break
+        if item in covered:
+            continue
+        value["items"].append(item)
+        if not within_budget():
+            value["items"].pop()
+    if evidence_first and not baseline_only:
+        if paragraph and "text" in paragraph:
+            pointer["paragraph"]["text"] = paragraph["text"]
+            if not within_budget():
+                pointer["paragraph"].pop("text")
+        add_index()
+    result = report()
+    if omitted := result.get("omitted"):
+        paths = [row["path"] for row in index if row not in value["sections"]]
+        if omitted.get("adjacent_excerpt"):
+            paths.append(paragraph["path"])
+        paths.extend(row["path"] for row in snapshot["items"] if row not in covered and row not in value["items"])
+        for row in snapshot["conflicts"]:
+            if row not in value["conflicts"]:
+                paths.append(row["locked"]["path"])
+                if row["other"]["source"] == "paper_brief.md":
+                    paths.append("paper_brief.md")
+        precise = {**result, "omitted": {**omitted, "locations": list(dict.fromkeys(paths))}}
+        if len(_prompt_json(precise)) + overhead <= budget["max_chars"] and fits(precise):
+            return precise
+    return result
+
+
+def _context_size(key, value):
+    return len(_prompt_json(value)) + len(_prompt_json(key)) + 2  # Comma and colon.
+
+
+def _fit_journal_style(snapshot, max_chars, fits):
+    global_rules = snapshot["global_rules"]
+    section_types = snapshot["section_types"]
+    blocks = snapshot["section_rules"]
+    value = {
+        "matched_section_types": section_types,
+        "fallback": snapshot.get("fallback"),
+        "global_rules": [], "section_rules": {},
+    }
+    groups = [(value["section_rules"].setdefault(key, []), blocks.get(key, [])) for key in section_types]
+    total = len(global_rules) + sum(len(blocks.get(key, [])) for key in section_types)
+
+    def report():
+        sections = {key: rules for key, rules in value["section_rules"].items() if rules}
+        used = len(value["global_rules"]) + sum(map(len, sections.values()))
+        return {**value, "section_rules": sections, "omitted_rules": total - used}
+
+    def add(target, rule):
+        target.append(rule)
+        candidate = report()
+        if _context_size(_JOURNAL_STYLE, candidate) > max_chars or not fits(candidate):
+            target.pop()
+
+    # Complete global rules have priority. Cycle through the section lists so a
+    # combined section gets guidance from each applicable block when space permits.
+    for rule in global_rules:
+        add(value["global_rules"], rule)
+    for index in range(max((len(rules) for _, rules in groups), default=0)):
+        for target, rules in groups:
+            if index < len(rules):
+                add(target, rules[index])
+    result = report()
+    if result["global_rules"] or result["section_rules"]:
+        return result
+    return None
+
+
+def _fit_manuscript_contexts(model_input, context, paper_settings, style_settings, render, fits,
+                             max_chars, measure, meta, node_id):
+    prior_key = "prior_sections_context"
+    prior = context.get(prior_key)
+    style = context.get(_JOURNAL_STYLE)
+    style_value = None
+    if style:
+        style_limit = style_settings["max_chars"]
+        baseline = {}
+        if prior:
+            baseline[prior_key] = _fit_paper_context(
+                prior, paper_settings, lambda value: fits(render({**model_input, prior_key: value})),
+                baseline_only=True,
+            )
+        style_value = _fit_journal_style(
+            style, style_limit, lambda value: fits(render({**model_input, **baseline, _JOURNAL_STYLE: value})),
+        )
+    if prior:
+        reserved = {_JOURNAL_STYLE: style_value} if style_value else {}
+        value = _fit_paper_context(
+            prior, paper_settings, lambda value: fits(render({**model_input, prior_key: value, **reserved})),
+            evidence_first=bool(style_value),
+        )
+        size = _context_size(prior_key, value)
+        if size > paper_settings["max_chars"]:
+            raise ValueError(f"{node_id}: {prior_key} metadata uses {size} characters; "
+                             f"limit {paper_settings['max_chars']}")
+        # In an unusually tight two-context request, leave the full draft
+        # intact even if the prior-context index itself has no room.
+        if not style or fits(render({**model_input, prior_key: value, **reserved})):
+            model_input[prior_key] = value
+    if style:
+        effective_max = min(style_limit, max(0, max_chars - measure(render(model_input))))
+        value = style_value or _fit_journal_style(
+            style, effective_max, lambda value: fits(render({**model_input, _JOURNAL_STYLE: value})),
+        )
+        if value is not None:
+            model_input[_JOURNAL_STYLE] = value
+        if meta is not None:
+            meta[_JOURNAL_STYLE] = {
+                "effective_max_chars": effective_max,
+                "used_chars": _context_size(_JOURNAL_STYLE, value) if value is not None else 0,
+                "matched_section_types": style["section_types"],
+                "fallback": style.get("fallback") if value is not None else "prompt_budget",
+                "omitted_rules": value["omitted_rules"] if value is not None else (
+                    len(style["global_rules"]) + sum(len(style["section_rules"].get(key, ()))
+                                                     for key in style["section_types"])
+                ),
+            }
 
 
 def _paper_author_polish_preview(proposal, intake, facts, polish):
@@ -1158,13 +1844,18 @@ def _check_paper_rework(original, revised, candidate, request, facts):
         raise ValueError("The new whole-section preview must contain exactly the selected local edits")
 
 
-def _paper_transaction(command, args, *, data=None):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "paper_revision_tx.py"
+def _paper_transaction(command, args, *, data=None, deadline=None):
+    script = _PAPER_TRANSACTION_SCRIPT
+    timeout = 30
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError(f"Paper transaction {command} deadline exceeded before execution.")
     try:
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(script), command, *args],
             input=None if data is None else _prompt_json(data).encode("utf-8"),
-            capture_output=True, timeout=30, check=False,
+            capture_output=True, timeout=timeout, check=False,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Paper transaction {command} timed out") from exc
@@ -1178,14 +1869,14 @@ def _paper_transaction(command, args, *, data=None):
     return receipt
 
 
-def _paper_preflight(workdir, proposal, *, author_input=_MISSING):
+def _paper_preflight(workdir, proposal, *, author_input=_MISSING, deadline=None):
     if workdir is None:
         raise ValueError("Paper preflight requires an existing paper workdir")
     args = ["--workdir", str(workdir), "--proposal", "-"]
     if author_input is not _MISSING:
         args.append("--with-author-input")
         proposal = {"proposal": proposal, "author_input": author_input}
-    return _paper_transaction("preflight", args, data=proposal)
+    return _paper_transaction("preflight", args, data=proposal, deadline=deadline)
 
 
 def _gate_downstream_nodes(workflow, checkpoint, gate_id):
@@ -1214,9 +1905,10 @@ def _gate_downstream_nodes(workflow, checkpoint, gate_id):
     return [nodes[node_id] for node_id in order if node_id in downstream]
 
 
-def _approval_workdirs(workflow, checkpoint, *, require_live_workdir=False):
+def _approval_workdirs(workflow, checkpoint, *, require_live_workdir=False, require_workspace_model_workdir=False):
     """Resolve all writer directories before claiming a gate or creating approval files."""
     gate_id = checkpoint["awaiting_gate"]["node_id"]
+    _check_bound_workdir(workflow, checkpoint)
     workdirs = {}
     for node in workflow["nodes"]:
         config = node["config"]
@@ -1227,13 +1919,15 @@ def _approval_workdirs(workflow, checkpoint, *, require_live_workdir=False):
             workdirs[node["id"]] = path
             continue
         raise ValueError(f"Write approval for node {node['id']} requires an existing project directory (workdir).")
-    if require_live_workdir:
+    if require_live_workdir or require_workspace_model_workdir:
         for node in _gate_downstream_nodes(workflow, checkpoint, gate_id):
             config = node["config"]
             preset = config.get("capability_preset", workflow.get("capability_preset", "read_only"))
             needs_workdir = (
-                (node["type"] == "model" and preset == "workspace_edit" and gate_id in config.get("requires_gates", []))
-                or (node["type"] == "tool" and config.get("tool_name") == "run_verifier")
+                ((require_live_workdir or require_workspace_model_workdir)
+                 and node["type"] == "model" and preset == "workspace_edit"
+                 and gate_id in config.get("requires_gates", []))
+                or (require_live_workdir and node["type"] == "tool" and config.get("tool_name") == "run_verifier")
             )
             if needs_workdir and _resolve_existing_dir(_node_workdir(workflow, config, checkpoint)) is None:
                 raise ValueError(f"Write approval for node {node['id']} requires an existing project directory (workdir).")
@@ -1292,31 +1986,36 @@ def _freeze_approval(gate, decision, workdir, approval_dir):
         "preview": gate["preview"],
         "user_choice": decision,
     }
-    op_id = sha256(_canonical_record(record)).hexdigest()
-    content = _canonical_record({**record, "op_id": op_id})
-    record_sha256 = sha256(content).hexdigest()
+    content = _canonical_record(record)
+    op_id = sha256(content).hexdigest()
     path = root / f"{op_id}.json"
-    _publish_frozen_record(path, content, record_sha256)
+    _publish_frozen_record(path, content, op_id)
     return {
         "schema": _APPROVAL_SCHEMA, "path": str(path), "op_id": op_id,
-        "record_sha256": record_sha256, "gate_id": gate["node_id"], "checkpoint_id": gate["checkpoint_id"],
+        "gate_id": gate["node_id"], "checkpoint_id": gate["checkpoint_id"],
     }
+
+
+def _read_write_approval_record(approval):
+    if not isinstance(approval, dict) or approval.get("schema") != _APPROVAL_SCHEMA:
+        raise ValueError("Missing frozen write approval")
+    op_id, path = approval.get("op_id"), approval.get("path")
+    if (not isinstance(op_id, str) or not _SHA256.fullmatch(op_id)
+            or not isinstance(path, str) or not Path(path).is_absolute() or Path(path).name != f"{op_id}.json"):
+        raise ValueError("Invalid frozen write approval reference")
+    record = _strict_json(_verify_frozen_record(Path(path), op_id))
+    if (not isinstance(record, dict) or any(record.get(key) != approval.get(key)
+            for key in ("schema", "checkpoint_id", "gate_id"))
+            or record.get("user_choice", {}).get("decision") != "approve"):
+        raise ValueError("Frozen approval record does not match the pending write")
+    return record
 
 
 def _validate_write_approval(workflow, node_id, config, state):
     approval = state.get("write_approvals", {}).get(node_id)
-    if not isinstance(approval, dict) or approval.get("schema") != _APPROVAL_SCHEMA:
-        raise ValueError("Missing frozen write approval")
-    op_id, digest, path = (approval.get(key) for key in ("op_id", "record_sha256", "path"))
-    if (not all(isinstance(value, str) and _SHA256.fullmatch(value) for value in (op_id, digest))
-            or not isinstance(path, str) or not Path(path).is_absolute() or Path(path).name != f"{op_id}.json"
-            or approval.get("gate_id") != config["requires_gates"][0]):
-        raise ValueError("Invalid frozen write approval reference")
-    record = _strict_json(_verify_frozen_record(Path(path), digest))
-    if (not isinstance(record, dict) or any(record.get(key) != approval.get(key)
-            for key in ("op_id", "schema", "checkpoint_id", "gate_id"))
-            or record.get("user_choice", {}).get("decision") != "approve"):
-        raise ValueError("Frozen approval record does not match the pending write")
+    record = _read_write_approval_record(approval)
+    if record["gate_id"] != config["requires_gates"][0]:
+        raise ValueError("Invalid frozen write approval gate")
     workdir = _node_workdir(workflow, config, state)
     if workdir is None or record.get("workdir") != str(Path(workdir).resolve()):
         raise ValueError("Write workdir does not match the frozen approval")
@@ -1326,9 +2025,8 @@ def _validate_write_approval(workflow, node_id, config, state):
 def _require_write_receipt(result, approval):
     if not isinstance(result, dict) or result.get("status") != "written":
         raise ValueError("Writer did not return a successful receipt_v1")
-    for field in ("op_id", "record_sha256"):
-        if result.get(field) != approval[field]:
-            raise ValueError(f"Writer receipt {field} does not match the frozen approval")
+    if result.get("op_id") != approval["op_id"]:
+        raise ValueError("Writer receipt op_id does not match the frozen approval")
 
 
 def _build_zotero_template():
@@ -1486,6 +2184,17 @@ CURATED_V3_TEMPLATES = (
 )
 
 
+def _load_template_file(filename):
+    path = Path(__file__).resolve().parents[1] / "templates" / filename
+    template = json.loads(path.read_text(encoding="utf-8"))
+    template["workflow"] = validate_workflow_v3(template["workflow"])
+    return template
+
+
+ENGINEERING_ASTRA_FIRST_TEMPLATE = _load_template_file("engineering_build_astra_first_flow.json")
+RESEARCH_DUAL_AUDIT_TEMPLATE = _load_template_file("research_project_dual_audit_flow.json")
+
+
 class WorkflowNodeExecutionError(RuntimeError):
     """Raised when a V3 node fails while preserving completed-node checkpoint state."""
 
@@ -1505,7 +2214,11 @@ class _ModelInvocationError(RuntimeError):
 
 class _RoundLimits:
     def __init__(self, schedule, state=None):
-        self.deadline = time.monotonic() + schedule.get("turn_timeout_s", DEFAULT_SCHEDULE["turn_timeout_s"])
+        allowance = schedule.get("turn_timeout_s", DEFAULT_SCHEDULE["turn_timeout_s"])
+        saved = (state or {}).get("remaining_turn_budget_s")
+        if type(saved) in (int, float) and isfinite(saved):
+            allowance = min(allowance, max(0, saved))
+        self.deadline = time.monotonic() + allowance
         self._state = state
         max_calls = schedule.get("max_calls_per_turn")
         if max_calls is None:
@@ -1513,6 +2226,13 @@ class _RoundLimits:
         else:
             used = max(0, int((state or {}).get("calls_used", 0)))
             self.calls_remaining = max(0, max_calls - used)
+
+    def check_deadline(self, kind):
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError(f"{kind.capitalize()} deadline exceeded before execution.")
+
+    def save_remaining(self):
+        self._state["remaining_turn_budget_s"] = max(0, self.deadline - time.monotonic())
 
     def check_calls(self):
         if self.calls_remaining == 0:
@@ -1548,6 +2268,7 @@ class WorkflowV3Executor:
         flow_id=None, thread_context=None, continuation_context=None, continuation_feedback=None,
     ):
         workflow = validate_workflow_v3(workflow)
+        workdir = bind_engineering_workdir(workflow, workdir)
         state = {
             "version": 1, "workflow_digest": _workflow_digest(workflow),
             "user_input": self._safe(user_input), "workdir": self._safe(workdir),
@@ -1584,6 +2305,8 @@ class WorkflowV3Executor:
         workflow = validate_workflow_v3(workflow)
         self.validate_checkpoint(workflow, checkpoint, allow_failed=True)
         state = deepcopy(checkpoint)
+        round_limits = _RoundLimits(workflow.get("schedule", {}), state=state)
+        _check_bound_workdir(workflow, state)
         failed = state.pop("failed_node")
         node_id = failed.get("node_id")
         # Drop one-shot effort overrides from the failed attempt so omitting effort on retry
@@ -1606,21 +2329,29 @@ class WorkflowV3Executor:
         state["trace"].append({
             "node_id": node_id, "type": failed.get("type", "model"), "event": "retry",
         })
-        return self._execute(workflow, state)
+        return self._execute(workflow, state, round_limits=round_limits)
 
     @staticmethod
-    def validate_paper_gate(workflow, checkpoint, *, decision, user_input):
+    def validate_paper_gate(workflow, checkpoint, *, decision, user_input, deadline=None):
         gate = checkpoint["awaiting_gate"]
         config = next(node["config"] for node in workflow["nodes"] if node["id"] == gate["node_id"])
+        if (decision == "approve" and (user_input.strip() if isinstance(user_input, str) else user_input)
+                and any(node["type"] == "tool" and node["config"]["tool_name"] == PAPER_STYLE_WRITE
+                        and node["config"].get("requires_gates") == [gate["node_id"]] for node in workflow["nodes"])):
+            raise ValueError("Approve the frozen style card without edits, or use decision=revise for changes.")
         if not (branch := config.get("paper_local_rework")):
             return None
+        effective_deadline = (
+            deadline if deadline is not None
+            else _RoundLimits(workflow.get("schedule", {}), state=checkpoint).deadline
+        )
         request = _structured(user_input)
         if decision == "approve":
             if isinstance(request, dict) and "action" in request:
                 raise ValueError("Use decision=revise to request another edit or local rework")
             preview = gate["preview"]
             workdir = _resolve_existing_dir(_node_workdir(workflow, config, checkpoint))
-            _paper_preflight(workdir, preview, author_input=user_input)
+            _paper_preflight(workdir, preview, author_input=user_input, deadline=effective_deadline)
             return None
         if decision != "revise":
             return None
@@ -1641,7 +2372,7 @@ class WorkflowV3Executor:
                 or len(set(locked + selected)) != len(locked) + len(selected)):
             raise ValueError("Lock and rework lists must use distinct existing comparison IDs")
         workdir = _resolve_existing_dir(_node_workdir(workflow, config, checkpoint))
-        _paper_preflight(workdir, preview)
+        _paper_preflight(workdir, preview, deadline=effective_deadline)
         return {
             "router": router, "target": branch["target"], "instruction": instruction,
             "rework_items": selected, "locked_items": [item for item in items if item not in selected],
@@ -1654,6 +2385,7 @@ class WorkflowV3Executor:
         workflow = validate_workflow_v3(workflow)
         self.validate_checkpoint(workflow, checkpoint)
         state = deepcopy(checkpoint)
+        round_limits = _RoundLimits(workflow.get("schedule", {}), state=state)
         gate = state.pop("awaiting_gate")
         if checkpoint_id is not None and checkpoint_id != gate["checkpoint_id"]:
             raise ValueError("Stale checkpoint_id")
@@ -1661,7 +2393,21 @@ class WorkflowV3Executor:
         gate_node = next(node for node in workflow["nodes"] if node["id"] == node_id)
         if gate_node["config"].get("require_checkpoint_id") and checkpoint_id is None:
             raise ValueError("Pass the pending checkpoint_id to decide this human gate")
-        rework = self.validate_paper_gate(workflow, checkpoint, decision=decision, user_input=user_input)
+        if decision == "approve" and gate_node["config"].get("paper_local_rework") and "paper_context" in state:
+            notes = _refresh_paper_context(workflow, state)
+            if notes:
+                state.setdefault("paper_drift_notes", []).extend(notes)
+            refreshed = _paper_context_preview(state, gate["preview"])
+            if notes or refreshed != gate["preview"]:
+                refreshed_id = uuid4().hex
+                state["awaiting_gate"] = {**gate, "checkpoint_id": refreshed_id, "preview": refreshed}
+                state["trace"].append({"node_id": node_id, "type": "human_gate", "event": "awaiting_human",
+                                       "checkpoint_id": refreshed_id})
+                round_limits.save_remaining()
+                return self._result(state, "awaiting_human")
+        rework = self.validate_paper_gate(
+            workflow, checkpoint, decision=decision, user_input=user_input, deadline=round_limits.deadline,
+        )
         incoming = _overrides(model_overrides)
         base_overrides = {
             slot: (
@@ -1680,6 +2426,8 @@ class WorkflowV3Executor:
             "checkpoint_id": gate["checkpoint_id"],
         })
         if rework:
+            if "paper_context" in state:
+                state.setdefault("paper_drift_notes", []).extend(_refresh_paper_context(workflow, state))
             state["paper_rework"] = rework
             state["decisions"][node_id]["user_input"] = {
                 key: rework[key] for key in ("locked_items", "rework_items", "instruction")
@@ -1691,7 +2439,7 @@ class WorkflowV3Executor:
                 if candidate in branch:
                     branch.update(outgoing[candidate])
             state["skipped"] = [item for item in state["skipped"] if item not in branch]
-            return self._execute(workflow, state)
+            return self._execute(workflow, state, round_limits=round_limits)
         if decision != "approve":
             return self._result(state, "rejected" if decision == "reject" else "revision_requested")
         if node_id == "gate_confirm_write" and workflow != ZOTERO_V3_TEMPLATE["workflow"]:
@@ -1705,8 +2453,22 @@ class WorkflowV3Executor:
         ):
             preview = {**preview, "source_mode": preview.get("source_mode", preview["operation_type"])}
             gate = {**gate, "preview": preview}
+        style_writers = {node["id"] for node in workflow["nodes"]
+                         if node["type"] == "tool" and node["config"]["tool_name"] == PAPER_STYLE_WRITE}
+        style_approval_dir = approval_dir
+        if style_writers.intersection(workdirs):
+            # SessionRuntime supplies its external state directory. Low-level
+            # callers can resume without it and still keep records off-project.
+            default_dir = Path(gettempdir()) / "agentbridge-paper-style-approvals"
+            style_approval_dir = Path(approval_dir or default_dir).resolve()
+            for writer_id in style_writers.intersection(workdirs):
+                if style_approval_dir.is_relative_to(workdirs[writer_id]):
+                    style_approval_dir = default_dir.resolve()
+                if style_approval_dir.is_relative_to(workdirs[writer_id]):
+                    raise ValueError("Style approval records require a directory outside the paper project")
         approved_writers = {
-            writer_id: _freeze_approval(gate, state["decisions"][node_id], workdir, approval_dir)
+            writer_id: _freeze_approval(gate, state["decisions"][node_id], workdir,
+                                        style_approval_dir if writer_id in style_writers else approval_dir)
             for writer_id, workdir in workdirs.items()
         }
         gate_output = gate["preview"]
@@ -1715,7 +2477,7 @@ class WorkflowV3Executor:
             refs = next(iter(approved_writers.values())) if len(approved_writers) == 1 else approved_writers
             gate_output = {"write_approval": refs}
         state["outputs"][node_id] = gate_output
-        return self._execute(workflow, state)
+        return self._execute(workflow, state, round_limits=round_limits)
 
     @staticmethod
     def _result(state, status, output=None):
@@ -1727,8 +2489,9 @@ class WorkflowV3Executor:
             "trace": state["trace"], "active_bindings": state["active_bindings"], "checkpoint": state,
         }
 
-    def _execute(self, workflow, state):
-        round_limits = _RoundLimits(workflow.get("schedule", {}), state=state)
+    def _execute(self, workflow, state, *, round_limits=None):
+        if round_limits is None:
+            round_limits = _RoundLimits(workflow.get("schedule", {}), state=state)
         nodes, incoming, _, order = _graph(workflow)
         finals = [node_id for node_id in order if nodes[node_id]["type"] == "final_output"]
         active = set(finals)
@@ -1796,11 +2559,15 @@ class WorkflowV3Executor:
                 }
             if kind == "human_gate":
                 checkpoint_id = uuid4().hex
+                if workflow.get("require_explicit_workdir"):
+                    _check_bound_workdir(workflow, state)
+                    payload = {"workdir": state["workdir"], "plan": payload}
                 state["awaiting_gate"] = {
                     "node_id": node_id, "gate_id": node_id, "checkpoint_id": checkpoint_id,
                     "prompt_summary": self._safe(config["prompt"]), "preview": payload,
                 }
                 trace.append({"node_id": node_id, "type": kind, "event": "awaiting_human", "checkpoint_id": checkpoint_id})
+                round_limits.save_remaining()
                 return self._result(state, "awaiting_human")
             node_reference = None
             if kind == "model" and reference_key:
@@ -1829,11 +2596,13 @@ class WorkflowV3Executor:
                 trace.append(self._safe({
                     "node_id": node_id, "type": kind, "event": "failed", "error_message": error_text, **details,
                 }))
+                round_limits.save_remaining()
                 raise WorkflowNodeExecutionError(error_text, node_id=node_id, state=self._safe(deepcopy(state))) from None
             outputs[node_id] = self._safe(value)
             trace.append(self._safe({"node_id": node_id, "type": kind, "event": "completed", **details}))
         values = {node_id: outputs[node_id] for node_id in finals if node_id in outputs}
         output = next(iter(values.values())) if len(values) == 1 else values or None
+        round_limits.save_remaining()
         return self._result(state, "completed", output)
 
     def _invoke(self, workflow, node, payload, upstream, state, *, round_limits, reference_key=None):
@@ -1877,10 +2646,17 @@ class WorkflowV3Executor:
                     elif preflight == "partition" and payload.get("operation_type") != "partition":
                         raise ValueError("The partition route requires a partition proposal")
                     workdir = _resolve_existing_dir(_node_workdir(workflow, config, state))
-                    receipt = _paper_preflight(workdir, payload)
+                    receipt = _paper_preflight(workdir, payload, deadline=round_limits.deadline)
                     if "comparison_ids" in receipt:
                         rows = zip(payload["comparisons"], receipt["comparison_ids"], strict=True)
                         payload = {**payload, "comparisons": [{**row, "id": item} for row, item in rows]}
+                    if preflight in ("revision", "local_rework"):
+                        _check_no_journal_style_leak(state, payload, workdir)
+                    if "paper_context" in state and preflight in ("revision", "local_rework"):
+                        _recheck_paper_context(workflow, state)
+                        payload = self._safe(_paper_context_preview(state, payload))
+                except TimeoutError:
+                    raise
                 except (KeyError, OSError, RuntimeError, ValueError) as exc:
                     target = config.get("default")
                     payload = {"status": "preflight_failed", "review_notes": [str(exc)]}
@@ -1897,9 +2673,20 @@ class WorkflowV3Executor:
                     value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
                     for value in upstream.values() if value is not None and value != ""
                 ), {}
+            if verifier := config.get("requires_verifier"):
+                receipt = state["outputs"].get(verifier)
+                verifier_node = next(candidate for candidate in workflow["nodes"] if candidate["id"] == verifier)
+                commands = verifier_node["config"].get("verification_commands", ["unittest"])
+                verdict = _verification_outcome(receipt, commands)
+                return {
+                    "status": verdict, "verification_passed": verdict == "passed", "demo_only": verdict == "demo_only",
+                    "review": payload, "verification": receipt,
+                }, {}
             return payload, {}
+        round_limits.check_deadline(kind)
         if self.before_external_node is not None:
             self.before_external_node()
+        _check_bound_workdir(workflow, state)
         capabilities = _capabilities(workflow, config)
         preset = config.get("capability_preset", workflow.get("capability_preset", "read_only"))
         write_approval = None
@@ -1917,7 +2704,9 @@ class WorkflowV3Executor:
             meta = {"started_at": datetime.now(UTC).isoformat(timespec="milliseconds")}
             self._emit_metric(workflow, node, {}, meta, metric_id=metric_id, latency_ms=0, status="running")
             try:
-                result = self._invoke_tool(workflow, node, name, data, capabilities, state, demo=demo)
+                round_limits.check_deadline(kind)
+                result = self._invoke_tool(workflow, node, name, data, capabilities, state, demo=demo,
+                                           deadline=round_limits.deadline)
                 if config.get("write_result_validation") == "receipt_v1":
                     _validate_write_approval(workflow, node_id, config, state)
                     _require_write_receipt(result, write_approval)
@@ -1979,6 +2768,8 @@ class WorkflowV3Executor:
         if reference_key and not approval_only:
             context[reference_key] = deepcopy(state[reference_key])
             context["reference_scope"] = REFERENCE_SCOPE
+        paper_settings = workflow.get("prior_sections_context")
+        style_settings = workflow.get(_JOURNAL_STYLE)
         card = resolved["card"]
         metric_id = uuid4().hex
         meta = {"usage": normalize_usage(None), "prompt_chars": 0, "output_chars": 0, "started_at": started_at}
@@ -2014,6 +2805,26 @@ class WorkflowV3Executor:
                 state.setdefault("continuation_feedback_node", node_id)
 
         try:
+            style = state.get("journal_style_snapshot")
+            if style_settings and style and node_id in style_settings["consumers"]:
+                if style.get("global_rules") or style.get("section_rules"):
+                    context[_JOURNAL_STYLE] = style
+                else:
+                    meta[_JOURNAL_STYLE] = {
+                        "effective_max_chars": 0, "used_chars": 0, "matched_section_types": style.get("section_types", []),
+                        "fallback": "unusable_profile", "omitted_rules": 0,
+                    }
+            if paper_settings and "paper_context" in state and node_id in paper_settings["consumers"]:
+                _recheck_paper_context(workflow, state)
+                context["prior_sections_context"] = _paper_consumer_context(state, node_id)
+            if "prior_sections_context" in context or _JOURNAL_STYLE in context:
+                intake = state["outputs"]["sol_intake"]
+                if node_id == "neon_author_polish" and intake.get("author_draft_verbatim") is None:
+                    path = f"parts/{intake['section_id']}.md"
+                    text = _paper_bound_text(_paper_bound_root(state), path)
+                    if text is None:
+                        raise ValueError(f"Missing current author_polish draft: {path}")
+                    context["author_polish_draft"] = {"source": "disk_current", "path": path, "text": self._safe(text)}
             if config.get("validate_resolved_card"):
                 expected = config.get("card_id", resolved.get("role_card_id"))
                 if not expected or resolved["card_id"] != expected:
@@ -2030,7 +2841,15 @@ class WorkflowV3Executor:
                 max_chars = workflow.get("schedule", {}).get("max_context_chars", DEFAULT_SCHEDULE["max_context_chars"])
                 retry_note = None if approval_only else state.get("retry_notes", {}).get(node_id)
                 fits = lambda prompt: len(prompt) <= max_chars
-                self._render_model_prompt(workflow, node, context, retry_note, max_chars, card["provider"], fits, meta)
+                prompt = self._render_model_prompt(
+                    workflow, node, context, retry_note, max_chars, card["provider"], fits, meta,
+                )
+                if _JOURNAL_STYLE in context:
+                    system = config.get("system_prompt", "")
+                    rendered = _strict_json(prompt[len(system) + 2:] if system.strip() else prompt)
+                    context.pop(_JOURNAL_STYLE)
+                    if _JOURNAL_STYLE in rendered:
+                        context[_JOURNAL_STYLE] = rendered[_JOURNAL_STYLE]
                 if retry_note:
                     context["retry_note"] = retry_note
                 if time.monotonic() >= deadline:
@@ -2058,11 +2877,23 @@ class WorkflowV3Executor:
                 if approval_only:
                     verified = _paper_transaction("verify", [
                         "--approval-dir", str(Path(write_approval["path"]).parent),
-                        "--op-id", write_approval["op_id"], "--record-sha256", write_approval["record_sha256"],
-                    ])
+                        "--op-id", write_approval["op_id"],
+                    ], deadline=round_limits.deadline)
                     result = {key: value for key, value in verified.items() if key != "ok"}
                     result.update(status="written", verification=verified)
             safe_result = self._safe(result, card)
+            if style_settings:
+                safe_result = _strip_journal_style(safe_result)
+            if isinstance(safe_result, dict) and paper_settings and not approval_only:
+                if "paper_context" in state:
+                    producer = node_id in paper_settings["producers"]
+                    if producer and safe_result.get("prior_sections_delta"):
+                        _recheck_paper_context(workflow, state)
+                    safe_result = _capture_paper_context_delta(
+                        state, node_id, safe_result, producer=producer, sent_context=context.get("prior_sections_context"),
+                    )
+                elif "prior_sections_context" in safe_result:
+                    safe_result = {key: value for key, value in safe_result.items() if key != "prior_sections_context"}
         except Exception as exc:
             failed_usage = getattr(exc, "usage", None)
             if isinstance(failed_usage, Mapping) and failed_usage:
@@ -2092,6 +2923,7 @@ class WorkflowV3Executor:
             "output_chars": meta["output_chars"],
             **({"prompt_compacted": meta["prompt_compacted"]} if "prompt_compacted" in meta else {}),
             **({"reference_entries_omitted": meta["reference_entries_omitted"]} if "reference_entries_omitted" in meta else {}),
+            **({_JOURNAL_STYLE: meta[_JOURNAL_STYLE]} if _JOURNAL_STYLE in meta else {}),
             "model_launched": launched[0],
         }
         if failed:
@@ -2102,6 +2934,27 @@ class WorkflowV3Executor:
             safe_result = _paper_intake_draft(
                 safe_result, state["user_input"], workdir, continuation_feedback=context.get("continuation_feedback"),
             )
+            if (paper_settings and isinstance(safe_result, dict)
+                    and safe_result.get("mode") in ("revise", "author_polish")):
+                try:
+                    section_id = _text(safe_result.get("section_id"), "Paper section_id")
+                    if safe_result["section_id"] != section_id:
+                        raise ValueError("Paper section_id must not have surrounding whitespace")
+                    snapshot = _paper_context_snapshot(paper_settings, state["workdir"], section_id)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    safe_result = {"mode": "missing_evidence", "missing_evidence": [str(exc)]}
+                else:
+                    state["paper_context"] = self._safe(snapshot, card)
+            if (style_settings and isinstance(safe_result, dict)
+                    and safe_result.get("mode") in ("revise", "author_polish")):
+                if snapshot := _journal_style_snapshot(state, safe_result):
+                    snapshot = self._safe(snapshot, card)
+                    state["journal_style_snapshot"] = snapshot
+                    if diagnostics := snapshot.get("diagnostics"):
+                        state["trace"].append({
+                            "node_id": node_id, "type": _JOURNAL_STYLE, "event": "diagnostics",
+                            "diagnostics": diagnostics,
+                        })
         return safe_result, details
 
     def _emit_metric(
@@ -2138,7 +2991,7 @@ class WorkflowV3Executor:
         except Exception:
             pass
 
-    def _invoke_tool(self, workflow, node, name, data, capabilities, state, *, demo):
+    def _invoke_tool(self, workflow, node, name, data, capabilities, state, *, demo, deadline):
         if demo:
             runner = self.tool_runner or _demo_tool
             return runner(deepcopy(node), name, deepcopy(data), capabilities)
@@ -2158,12 +3011,22 @@ class WorkflowV3Executor:
                 if not capabilities["tool_policy"]["workspace_write"]:
                     raise ValueError("zotero_apply requires workspace_edit capability")
                 data.update(approved_gates=approved_gates, approved_run_id=approved_run_id)
-            return self.tool_runner(deepcopy(node), name, deepcopy(data), capabilities)
+            if name == PAPER_STYLE_WRITE:
+                data["approved_gates"] = approved_gates
+            runner_node = deepcopy(node)
+            if workflow.get("require_explicit_workdir"):
+                runner_node["config"]["workdir"] = state["workdir"]
+            return self.tool_runner(runner_node, name, deepcopy(data), capabilities)
         if self.tool_plugins is None:
             return _unregistered_tool(node, name, data, capabilities)
+        options = {}
+        if isinstance(self.tool_plugins, ToolPluginRegistry):
+            options["deadline"] = deadline
+            if "verification_commands" in node["config"]:
+                options["verification_commands"] = node["config"]["verification_commands"]
         return self.tool_plugins.run(
             name, deepcopy(data), approved_gates=approved_gates, approved_run_id=approved_run_id,
-            workdir=_node_workdir(workflow, node["config"], state), capabilities=capabilities,
+            workdir=_node_workdir(workflow, node["config"], state), capabilities=capabilities, **options,
         )
 
     @staticmethod
@@ -2227,14 +3090,15 @@ class WorkflowV3Executor:
         return compact
 
     @classmethod
-    def _model_prompt(cls, config, context, retry_note, max_chars, fits, meta=None, strict=False):
+    def _model_prompt(cls, config, context, retry_note, max_chars, fits, meta=None, strict=False, *,
+                      paper_settings=None, style_settings=None, node_id=None, measure=len):
         system = config.get("system_prompt", "")
         prefix = f"{system}\n\n" if system.strip() else ""
         payload = context["payload"]
         required = {"input": cls._compact_payload(payload, 2)}
         if context["human_feedback"]:
             required["human_feedback"] = cls._compact_feedback(context["human_feedback"])
-        for key in ("continuation_feedback", "write_approval"):
+        for key in ("continuation_feedback", "write_approval", "author_polish_draft"):
             if key in context:
                 required[key] = context[key]
         if retry_note:
@@ -2264,6 +3128,21 @@ class WorkflowV3Executor:
         if history is not None:
             model_input["history"] = history
         prompt = render(model_input)
+        if paper_settings is not None or _JOURNAL_STYLE in context:
+            def require_fit(candidate):
+                if not fits(candidate):
+                    size = measure(candidate)
+                    if meta is not None:
+                        meta["prompt_chars"] = size
+                    reason = " (provider transport limit)" if size <= max_chars else ""
+                    raise ValueError(f"{node_id}: required prompt uses {size} characters; limit {max_chars}{reason}")
+
+            require_fit(prompt)
+            _fit_manuscript_contexts(model_input, context, paper_settings, style_settings, render, fits,
+                                     max_chars, measure, meta, node_id)
+            prompt = render(model_input)
+            require_fit(prompt)
+            return add_reference(model_input, prompt)
         if fits(prompt):
             return add_reference(model_input, prompt)
         if meta is not None:
@@ -2316,12 +3195,21 @@ class WorkflowV3Executor:
                 high = mid - 1
         return add_reference(best_data, best)
 
-    def _render_model_prompt(self, workflow, node, context, retry_note, max_chars, provider, fits, meta):
+    def _render_model_prompt(self, workflow, node, context, retry_note, max_chars, provider, fits, meta, *, measure=len):
         strict = workflow.get("schedule", {}).get("fail_on_compaction", False)
         if strict:
             meta["prompt_compacted"] = False
         if "legacy_v2" not in workflow:
-            prompt = self._model_prompt(node["config"], context, retry_note, max_chars, fits, meta, strict)
+            options = {}
+            if "prior_sections_context" in workflow:
+                options["paper_settings"] = workflow["prior_sections_context"]
+            if _JOURNAL_STYLE in context:
+                options["style_settings"] = workflow[_JOURNAL_STYLE]
+            if options:
+                options.update(node_id=node["id"], measure=measure)
+            prompt = self._model_prompt(
+                node["config"], context, retry_note, max_chars, fits, meta, strict, **options,
+            )
         else:
             try:
                 rendered = build_node_prompt(
@@ -2383,8 +3271,17 @@ class WorkflowV3Executor:
                 )
             )
 
+        def measure(prompt):
+            if provider != "agy_cli":
+                return len(prompt)
+            note = _agy_prompt_note(card)
+            prefix = "[input]\n" if (card.get("agy_mode") == "plan" and not card.get("enable_plugins_and_skills")
+                                      and prompt.lstrip().startswith("/")) else ""
+            return len(prompt) + len(prefix) + (len(note + AGY_TEXT_ONLY_RETRY_NOTE) if note else 0)
+
         retry_note = None if config.get("paper_approval_only") else state.get("retry_notes", {}).get(node["id"])
-        prompt = self._render_model_prompt(workflow, node, context, retry_note, max_chars, provider, fits, meta)
+        prompt = self._render_model_prompt(workflow, node, context, retry_note, max_chars, provider, fits, meta,
+                                           measure=measure)
         invoke = self.adapter_registry.invoke
         try:
             parameters = signature(invoke).parameters
@@ -2409,6 +3306,8 @@ class WorkflowV3Executor:
         started_once = [False]
 
         def reserve_and_mark():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Model deadline exceeded before execution.")
             round_limits.reserve_call()
             if on_launch is not None:
                 on_launch()

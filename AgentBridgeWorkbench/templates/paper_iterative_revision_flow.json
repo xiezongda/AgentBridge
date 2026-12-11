@@ -14,7 +14,51 @@
       "max_context_chars": 120000,
       "default_max_retries": 0,
       "omit_skipped_inputs": true,
-      "fail_on_compaction": true
+      "fail_on_compaction": true,
+      "turn_timeout_s": 14400
+    },
+    "prior_sections_context": {
+      "max_chars": 6000,
+      "adjacent_excerpt_chars": 800,
+      "producers": [
+        "sol_revision_plan",
+        "astra_review_r1",
+        "sol_search_once",
+        "sol_auto_fix_once",
+        "astra_review_r2",
+        "astra_fact_check",
+        "sol_prepare_revision",
+        "sol_prepare_local_rework"
+      ],
+      "consumers": [
+        "sol_revision_plan",
+        "astra_review_r1",
+        "sol_search_once",
+        "sol_auto_fix_once",
+        "astra_review_r2",
+        "neon_revise_draft",
+        "astra_fact_check",
+        "neon_author_polish",
+        "sol_prepare_revision",
+        "neon_local_rework",
+        "sol_prepare_local_rework"
+      ]
+    },
+    "journal_style_context": {
+      "max_chars": 2000,
+      "consumers": [
+        "sol_revision_plan",
+        "astra_review_r1",
+        "sol_search_once",
+        "sol_auto_fix_once",
+        "astra_review_r2",
+        "neon_revise_draft",
+        "astra_fact_check",
+        "neon_author_polish",
+        "sol_prepare_revision",
+        "neon_local_rework",
+        "sol_prepare_local_rework"
+      ]
     },
     "nodes": [
       {
@@ -39,7 +83,7 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "system_prompt": "根据本轮请求和项目材料选择 mode：missing_evidence、partition、revise、author_polish 或 direct_apply。partition 用于原稿拆分，作者明确要求完整拆分时设 partition_strategy=full，其余使用 batch_preview。revise 用于按研究结果和审阅意见修订论证。author_polish 用于保留作者组织思路和术语做局部润色。仅在作者明确锁定逐字终稿、要求原样写入且无需任何润色时使用 direct_apply。每轮修订只接受一个 section_id。作者提交自写的新稿或文件，或要求微调排版、润色、重修时，用 author_polish；若正在等待作者门禁，先用 decision=\"revise\" 结束原提案且保持零写入，再按 author_polish 启动作者稿 → Astra 核查 → Neon Word 修订式对照 → 作者确认。协调代理严禁把自行改过或未展示的文字塞进 MERGE 并 approve。作者明确确认逐字决定或完整定稿后才可 approve。输出单个 JSON 对象，含 mode、request、source_path、section_id、evidence_paths、scope 和适用的 partition_strategy 或 missing_evidence。author_polish 或 direct_apply 有作者提交稿时，必须逐字完整传递 author_draft_verbatim，保留换行、空格、标点和公式，严禁总结、省略或写“见本轮 input”。项目内文件可提供 author_draft_path，运行时会按 UTF-8 原字节读取；采用论文工作目录内的相对路径。作者以 JSON 提供 mode、section_id、author_draft_verbatim 或 author_draft_path 时沿用明确字段。request 与 scope 只提取结构化要求，作者原稿仅通过上述一个字段传递。对于自然语言指令附带的稿件，引导使用单个 Markdown 代码块、逐字 JSON 字段或项目内文件路径，以便核对完整边界。区分观测、模型结果、候选与已验证机制。关键文件缺失或冲突时列出受影响主张和所需文件。"
+          "system_prompt": "根据本轮请求和项目材料选择 mode：missing_evidence、partition、revise、author_polish 或 direct_apply。partition 用于原稿拆分，作者明确要求完整拆分时设 partition_strategy=full，其余使用 batch_preview。revise 用于按研究结果和审阅意见修订论证。author_polish 用于保留作者组织思路和术语做局部润色。仅在作者明确锁定逐字终稿、要求原样写入且无需任何润色时使用 direct_apply。每轮修订只接受一个 section_id。作者提交自写的新稿或文件，或要求微调排版、润色、重修时，用 author_polish；若正在等待作者门禁，先用 decision=\"revise\" 结束原提案且保持零写入，再按 author_polish 启动作者稿 → Astra 核查 → Neon Word 修订式对照 → 作者确认。协调代理严禁把自行改过或未展示的文字塞进 MERGE 并 approve。作者明确确认逐字决定或完整定稿后才可 approve。输出单个 JSON 对象，含 mode、request、source_path、section_id、evidence_paths、scope 和适用的 partition_strategy 或 missing_evidence。author_polish 或 direct_apply 有作者提交稿时，必须逐字完整传递 author_draft_verbatim，保留换行、空格、标点和公式，严禁总结、省略或写“见本轮 input”。项目内文件可提供 author_draft_path，运行时会按 UTF-8 原字节读取；采用论文工作目录内的相对路径。作者以 JSON 提供 mode、section_id、author_draft_verbatim 或 author_draft_path 时沿用明确字段。request 与 scope 只提取结构化要求，作者原稿仅通过上述一个字段传递。对于自然语言指令附带的稿件，引导使用单个 Markdown 代码块、逐字 JSON 字段或项目内文件路径，以便核对完整边界。区分观测、模型结果、候选与已验证机制。关键文件缺失或冲突时列出受影响主张和所需文件。 作者在本轮明确指定章节类型时，提供 section_types 数组，可选 abstract、introduction、methods、results、discussion、conclusion、supplement，可合并多个功能。保留作者在本轮 JSON 中明确给出的 section_types。作者未指定时省略该字段，运行时会根据风格卡映射和章节内容识别类型。"
         }
       },
       {
@@ -81,7 +125,7 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "system_prompt": "读取原稿，按作者现有顺序识别可定位的边界。partition_strategy 取 batch_preview 或缺失时，返回 {\"status\":\"batch_preview\",\"batches\":[...]}，给出各批范围和定位，并保留尚未归入的内容。partition_strategy=full 时返回单个 JSON 对象，含 status=ready、operation_type=partition、source={path,sha256}、evidence={相对路径:SHA-256}、baselines 和 sections=[{section_id,start_byte,end_byte},...]。读取原始 UTF-8 字节并计算哈希。从字节 0 连续覆盖到源文件末尾，区间左闭右开、对齐 UTF-8 字符边界，各区段 ID 唯一。保留每个原字节、标题、空白、换行、图表、公式、注释、附录和参考文献，按区间原样复制。baselines 含 paper_manifest.md、revisions/changelog.md 以及目标 parts/<section_id>.md 的现有状态，值为 {sha256,text} 或 null（文件不存在）。目标 part 已存在或边界待确认时，返回 status=batch_preview 并列明确切问题。evidence 排除 source.path，只列其余本地证据。就绪后的路由将执行只读 preflight，核对哈希、边界和目标基线。所有文件操作均为读取。"
+          "system_prompt": "读取原稿，按作者现有顺序识别可定位的边界。partition_strategy 取 batch_preview 或缺失时，返回 {\"status\":\"batch_preview\",\"batches\":[...]}，给出各批范围和定位，并保留尚未归入的内容。partition_strategy=full 时返回单个 JSON 对象，含 status=ready、operation_type=partition、source={path,sha256}、baselines 和 sections=[{section_id,start_byte,end_byte},...]。读取原稿 UTF-8 字节并计算 source.sha256。从字节 0 连续覆盖到源文件末尾，区间左闭右开、对齐 UTF-8 字符边界，各区段 ID 唯一。保留每个原字节、标题、空白、换行、图表、公式、注释、附录和参考文献，按区间原样复制。baselines 含 paper_manifest.md、revisions/changelog.md 以及目标 parts/<section_id>.md 的现有状态，值为 {text} 或 null（文件不存在）。目标 part 已存在或边界待确认时，返回 status=batch_preview 并列明确切问题。evidence 为可选项，无需为只读参考文件逐个计算哈希。就绪后的路由将执行只读 preflight，核对原稿哈希、边界和目标基线。所有文件操作均为读取。"
         }
       },
       {
@@ -118,7 +162,7 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "system_prompt": "读取目标区段和本轮证据，提出可执行的修订候选。围绕主要贡献组织内容。全篇迭代依次处理方法、结果与讨论专题、结论、引言、摘要。KMC 动态过程先说明条件和尺度，再按生长阶段或机制专题组织结果与讨论，区分可观测量、统计关系和机制解释，用对照或敏感性检验界定结论。按作者给定范围起草修订，完整的中文专题或章节默认以 1500–3000 字为目标，局部修改保持局部。记录支撑每项实质改动的证据定位、具体缺口和相关不利结果。删去重复的保留措辞，保留影响解释的条件。按作者语言输出单个 JSON 对象，含 section_id、candidates、evidence、gaps 和 plan。"
+          "system_prompt": "读取目标区段和本轮证据，提出可执行的修订候选。围绕主要贡献组织内容。按作者确定的章节顺序和范围组织修订。课题确为 KMC 动态过程时，根据该课题的条件和尺度组织相关结果，结合现有对照或敏感性检验区分过程观测、统计关系和机制解释。记录支撑每项实质改动的证据定位、具体缺口和相关不利结果。删去重复的保留措辞，保留影响解释的条件。按作者语言输出单个 JSON 对象，含 section_id、candidates、evidence、gaps 和 plan。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -136,7 +180,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "plan": "sol_revision_plan"},
-          "system_prompt": "逐项审查修订候选的论证、证据定位、数字、单位、符号、图表与引文。区分明确错误、待核查问题和可选补充。输出单个 JSON 对象，含 status、findings、candidates、evidence 和 action。status=ready 时一并给出 protected_items，列出必须保留的数字、单位、符号、图表与数据的对应关系、核心物理边界及证据限定。按原文顺序给出精炼的 candidates，每项含准确原文 before、经核实的候选文字 after 和证据定位 evidence。保留执笔所需的上下文，使 Neon 只凭本轮输出即可改写。need_sol 表示可通过一次定向检索核实关键问题，action 指明问题、允许的资料范围和完成条件。auto_fix 表示只需一次依据现有证据的修正，action 写出具体改动及证据。missing_evidence 表示现有材料无法支撑关键修改，并列出需要作者提供的材料。候选机制使用与证据相符的表述。"
+          "system_prompt": "逐项审查修订候选的论证、证据定位、数字、单位、符号、图表与引文。区分明确错误、待核查问题和可选补充。输出单个 JSON 对象，含 status、findings、candidates、evidence 和 action。status=ready 时一并给出 protected_items，列出必须保留的数字、单位、符号、图表与数据的对应关系、核心物理边界及证据限定。按原文顺序给出精炼的 candidates，每项含准确原文 before、经核实的候选文字 after 和证据定位 evidence。保留执笔所需的原文定位与核对依据，供 Neon 结合运行时跨节参照改写。need_sol 表示可通过一次定向检索核实关键问题，action 指明问题、允许的资料范围和完成条件。auto_fix 表示只需一次依据现有证据的修正，action 写出具体改动及证据。missing_evidence 表示现有材料无法支撑关键修改，并列出需要作者提供的材料。候选机制使用与证据相符的表述。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -170,7 +214,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "plan": "sol_revision_plan", "review": "astra_review_r1"},
-          "system_prompt": "围绕 Astra 给出的 action 完成一次定向证据核对。优先核对用户提供的原始结果、明确的本地文献线索和开放的权威来源。每条新增证据给出文件和定位，或可核验的 DOI、页面及支撑主张。访问失败或材料不足时记录确切缺口。按证据更新对应候选，保留其他作者意图和已核实信息。输出单个 JSON 对象，含 candidates、verified_evidence 和 unresolved。"
+          "system_prompt": "围绕 Astra 给出的 action 完成一次定向证据核对。优先核对用户提供的原始结果、明确的本地文献线索和开放的权威来源。每条新增证据给出文件和定位，或可核验的 DOI、页面及支撑主张。访问失败或材料不足时记录确切缺口。按证据更新对应候选，保留其他作者意图和已核实信息。输出单个 JSON 对象，含 candidates、verified_evidence 和 unresolved。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -188,7 +232,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "plan": "sol_revision_plan", "review": "astra_review_r1"},
-          "system_prompt": "按 Astra 的 action 和已有证据完成一次局部修正。以具体的措辞、数字、单位、符号和图表定位消除已确认的问题，保留影响解释的证据范围和作者思路。每项修正标出对应审阅项和证据。需要额外材料的事项保留为缺口。输出单个 JSON 对象，含 candidates、fixes 和 unresolved。"
+          "system_prompt": "按 Astra 的 action 和已有证据完成一次局部修正。以具体的措辞、数字、单位、符号和图表定位消除已确认的问题，保留影响解释的证据范围和作者思路。每项修正标出对应审阅项和证据。需要额外材料的事项保留为缺口。输出单个 JSON 对象，含 candidates、fixes 和 unresolved。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -206,7 +250,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "plan": "sol_revision_plan", "review_r1": "astra_review_r1", "search": "sol_search_once", "auto_fix": "sol_auto_fix_once"},
-          "system_prompt": "复核第一轮审阅和本轮的检索或修正。逐项确认哪些问题已解决、依据是什么、哪些主张要缩小或保留待核实。输出单个 JSON 对象，含 status、candidates、evidence 和 unresolved。证据足以支撑本轮候选时返回 status=ready，并在 protected_items 汇齐仍有效的首轮保护项和本轮核实的数字、单位、符号、图表与数据的对应关系、核心物理边界及证据限定。按原文顺序给出精炼的 candidates，每项含准确原文 before、复审后的候选文字 after 和证据定位 evidence。保留执笔所需的上下文，使 Neon 只凭本轮复审输出即可改写。证据不足时返回 status=missing_evidence 并明确需要作者补足什么。"
+          "system_prompt": "复核第一轮审阅和本轮的检索或修正。逐项确认哪些问题已解决、依据是什么、哪些主张要缩小或保留待核实。输出单个 JSON 对象，含 status、candidates、evidence 和 unresolved。证据足以支撑本轮候选时返回 status=ready，并在 protected_items 汇齐仍有效的首轮保护项和本轮核实的数字、单位、符号、图表与数据的对应关系、核心物理边界及证据限定。按原文顺序给出精炼的 candidates，每项含准确原文 before、复审后的候选文字 after 和证据定位 evidence。保留执笔所需的原文定位与核对依据，供 Neon 结合运行时跨节参照改写。证据不足时返回 status=missing_evidence 并明确需要作者补足什么。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -236,7 +280,7 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["agy_cli", "openai_compat"],
-          "system_prompt": "根据收到的一轮审阅输出和其中的 candidates 起草修订。按原稿语言和本轮范围直接陈述论点，删去防御性表述、重复免责套话和机械连接词。准确保留 protected_items、必要证据限定和影响结论的不利结果。区分观测、模型结果、候选机制和已验证机制，按证据强度表述主张。输出单个 JSON 对象，含 status、comparisons、reference_section 和 unresolved。comparisons 按原文顺序逐处给出 before（精确原文）、after（建议文字）、reason（改动理由）和 evidence（已有证据定位）。reference_section 按原文顺序组织本轮范围内的参考稿，沿用输入中的相关上下文。可核对且可交作者逐项选择时返回 status=ready。原文、关键事实或证据不足以支撑改写时返回 status=missing_evidence，并在 unresolved 中列明受影响的主张和所需材料。"
+          "system_prompt": "根据收到的一轮审阅输出和其中的 candidates 起草修订。按原稿语言和本轮范围直接陈述论点，删去防御性表述、重复免责套话和机械连接词。准确保留 protected_items、必要证据限定和影响结论的不利结果。区分观测、模型结果、候选机制和已验证机制，按证据强度表述主张。输出单个 JSON 对象，含 status、comparisons、reference_section 和 unresolved。comparisons 按原文顺序逐处给出 before（精确原文）、after（建议文字）、reason（改动理由）和 evidence（已有证据定位）。reference_section 按原文顺序组织本轮范围内的参考稿，沿用输入中的相关上下文。可核对且可交作者逐项选择时返回 status=ready。原文、关键事实或证据不足以支撑改写时返回 status=missing_evidence，并在 unresolved 中列明受影响的主张和所需材料。用运行时跨节参照延续已批准章节的术语、符号、单位、定义、适用条件及必要过渡。以本节为修改范围。遇到需要作者判断的实质分歧，保留可核对的双方定位供审阅。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -265,7 +309,7 @@
           "parse_wrapped_json": true,
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
-          "system_prompt": "从 intake 的 author_draft_verbatim 核查作者稿，沿用其换行、单位和术语作为定位参照。作者未提供外部稿时读取明确指定的区段。依据来源核查事实、数字、单位、符号、公式、图表与引文。protected_items（即 paper_protected_facts）仅收录论文正文必须保真的数字、单位、公式、物理边界及证据适用条件。源码内部变量映射（如 J↔F、A↔A_surf）放在 code_trace_notes 供追溯，不要求出现在论文正文。输出单个 JSON，含 status、facts、protected_items、code_trace_notes、corrections、review_notes 和 unresolved。只输出核查发现、简短定位和改动建议，禁止回贴作者原稿或整段复述。非硬性分歧放入 review_notes，保留给作者决策；关键事实确实无从核查时返回 status=missing_evidence 和具体缺口。"
+          "system_prompt": "从 intake 的 author_draft_verbatim 核查作者稿，沿用其换行、单位和术语作为定位参照。作者未提供外部稿时读取明确指定的区段。依据来源核查事实、数字、单位、符号、公式、图表与引文。protected_items（即 paper_protected_facts）仅收录论文正文必须保真的数字、单位、公式、物理边界及证据适用条件。源码变量与论文符号的映射放在 code_trace_notes 供追溯，不要求出现在论文正文。输出单个 JSON，含 status、facts、protected_items、code_trace_notes、corrections、review_notes 和 unresolved。只输出核查发现、简短定位和改动建议，禁止回贴作者原稿或整段复述。证据足以核查关键事实时返回 status=ready。非硬性分歧放入 review_notes，保留给作者决策。关键事实确实无从核查时返回 status=missing_evidence，并在 unresolved 中列出具体缺口。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -296,7 +340,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["agy_cli", "openai_compat"],
           "inputs": {"intake": "sol_intake", "facts": "astra_fact_check"},
-          "system_prompt": "以 intake.author_draft_verbatim 的逐字作者稿为审阅参照。作者未提供外部稿时读取明确指定的区段。保留作者论证顺序、术语、语气和篇幅。每处使用 Word 修订式对照，comparisons 中依原文顺序编号，id 使用字符串，每项给出原句 before、建议句 after、修改理由 reason、依据 evidence 和关联正文保护项 protected_item_ids。before 必须是作者稿中的精确原句，各条引用范围互不重叠。另给完整 reference_section，便于作者阅读和定稿。保留 Astra 的正文 protected_items 及必要的证据边界，code_trace_notes 仅供追溯。作者明确保留的原句照录，未采用的可选意见写入 review_notes。输出单个 JSON 对象，含 status、comparisons、reference_section、review_notes 和 unresolved。可逐项送审时 status=ready，关键事实确实无从核查时 status=missing_evidence。"
+          "system_prompt": "以 intake.author_draft_verbatim 的逐字作者稿为审阅参照。作者未提供外部稿时，以运行时的 author_polish_draft.text 作为逐字参照。保留作者论证顺序、术语、语气和篇幅，在原有内容上逐点精修。未经要求不扩写、加入论点或改造结构，内容建议放在 review_notes。每项对照让作者独立取舍。每处使用 Word 修订式对照，comparisons 中依原文顺序编号，id 使用字符串，每项给出原句 before、建议句 after、修改理由 reason、依据 evidence 和关联正文保护项 protected_item_ids。before 必须是作者稿中的精确原句，各条引用范围互不重叠。另给完整 reference_section，便于作者阅读和定稿。保留 Astra 的正文 protected_items 及必要的证据边界，code_trace_notes 仅供追溯。作者明确保留的原句照录，未采用的可选意见写入 review_notes。输出单个 JSON 对象，含 status、comparisons、reference_section、review_notes 和 unresolved。可逐项送审时 status=ready，关键事实确实无从核查时 status=missing_evidence。用运行时跨节参照延续已批准章节的术语、符号、单位、定义、适用条件及必要过渡。以本节为修改范围。遇到需要作者判断的实质分歧，保留可核对的双方定位供审阅。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -326,7 +370,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake": "sol_intake", "review_r1": "astra_review_r1", "review_r2": "astra_review_r2", "draft": "neon_revise_draft", "facts": "astra_fact_check", "polish": "neon_author_polish"},
-          "system_prompt": "revise 采用 neon_revise_draft 的对照和参考稿，按通过的最新一轮证据核对保护事实；已确认的正文证据冲突按既有缺口路径处理。author_polish 采用 Neon 的作者稿对照 comparisons 与完整 reference_section；作者选择保留原句、放弃可选 Astra 建议等分歧写入 review_notes 随门禁展示，不得以 missing_evidence 阻断。code_trace_notes 只作溯源。把作者稿对照视图和工作区补丁分开，comparisons 的 before 相对作者稿，changes 的 before 只相对当前磁盘 parts/<section_id>.md。返回一个 status=ready 的 JSON 审批稿，含 operation_type（revise 或 author_polish）、source_mode（同 operation_type）、source={path,sha256}、evidence={本地证据相对路径:SHA-256}、section_id、sequence、baselines、reference_section、comparisons 和 review_notes。evidence 排除 source.path。sequence 是下一未使用的修订序号。baselines 含 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {sha256,text}；manifest 或 changelog 不存在时用 null。以原始字节计算 SHA-256 和解码完整 UTF-8 文本，保留确切换行。只处理一个 section_id。逐项审批时给 changes=[{id,before,after,reason,evidence}]，before 必须在磁盘基线精确唯一匹配且互不重叠，after 必须是门禁中可见的确切文字；外部稿与磁盘差异无法清楚映射时，提交 mode=section_merge 和完整原样可审的 final_text，可附基线差异供阅读。除缺少必要文件、无法得到可核对的基线或不能生成合法提案等硬问题外，把审阅保留意见放进 review_notes。就绪后的路由执行只读 preflight；如自行预检，只能通过只读接口，不创建提案临时文件。"
+          "system_prompt": "revise 采用 neon_revise_draft 的对照和参考稿，按通过的最新一轮证据核对保护事实；已确认的正文证据冲突按既有缺口路径处理。author_polish 采用 Neon 的作者稿对照 comparisons 与完整 reference_section；作者选择保留原句、放弃可选 Astra 建议等分歧写入 review_notes 随门禁展示，不得以 missing_evidence 阻断。code_trace_notes 只作溯源。把作者稿对照视图和工作区补丁分开，comparisons 的 before 相对作者稿，changes 的 before 只相对当前磁盘 parts/<section_id>.md。返回一个 status=ready 的 JSON 审批稿，含 operation_type（revise 或 author_polish）、source_mode（同 operation_type）、source={path,sha256}、section_id、sequence、baselines、reference_section、comparisons 和 review_notes（evidence 为可选项，无需为只读参考文件计算哈希）。sequence 是下一未使用的修订序号。baselines 含 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {text}；manifest 或 changelog 不存在时用 null。仅需对 source 原稿计算 SHA-256，并解码完整 UTF-8 基线文本，保留确切换行。只处理一个 section_id。逐项审批时给 changes=[{id,before,after,reason,evidence}]，before 必须在磁盘基线精确唯一匹配且互不重叠，after 必须是门禁中可见的确切文字；外部稿与磁盘差异无法清楚映射时，提交 mode=section_merge 和完整原样可审的 final_text，可附基线差异供阅读。除缺少必要文件、无法得到可核对的基线或不能生成合法提案等硬问题外，把审阅保留意见放进 review_notes。就绪后的路由执行只读 preflight；如自行预检，只能通过只读接口，不创建提案临时文件。用跨节参照复核送审文字与已批准章节的术语、数值和条件。对仍需作者判断的实质分歧，在 review_notes 中简述双方出处、差异和适用条件。提案范围仍为当前目标章节。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。"
         }
       },
       {
@@ -357,7 +401,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"intake":"sol_intake"},
-          "system_prompt": "处理 intake.mode=direct_apply。只读取得一个目标区段及其基线。逐字使用 intake.author_draft_verbatim 作为 final_text，保留全部 UTF-8 内容与换行。返回一个 status=ready 的 JSON 审批稿，含 operation_type（direct_apply）、source_mode（同 operation_type）、source={path,sha256}、evidence={本地证据相对路径:SHA-256}、section_id、sequence、baselines 和 review_notes。evidence 排除 source.path。sequence 是下一未使用的修订序号。baselines 含 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {sha256,text}；manifest 或 changelog 不存在时用 null。以原始字节计算 SHA-256 和解码完整 UTF-8 文本，保留确切换行。只处理一个 section_id。另填 mode=section_merge、final_text。仅提交一个 JSON 对象，准备成功时 status=ready。后续只读路由执行 preflight，再交作者确认。",
+          "system_prompt": "处理 intake.mode=direct_apply。只读取得一个目标区段及其基线。逐字使用 intake.author_draft_verbatim 作为 final_text，保留全部 UTF-8 内容与换行。返回一个 status=ready 的 JSON 审批稿，含 operation_type（direct_apply）、source_mode（同 operation_type）、source={path,sha256}、section_id、sequence、baselines 和 review_notes（evidence 为可选项，无需为只读参考文件计算哈希）。sequence 是下一未使用的修订序号。baselines 含 paper_manifest.md、revisions/changelog.md 和当前 parts/<section_id>.md，值为 {text}；manifest 或 changelog 不存在时用 null。仅需对 source 原稿计算 SHA-256，并解码完整 UTF-8 基线文本，保留确切换行。只处理一个 section_id。另填 mode=section_merge、final_text。仅提交一个 JSON 对象，准备成功时 status=ready。后续只读路由执行 preflight，再交作者确认。",
           "effort_override": "low"
         }
       },
@@ -390,7 +434,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["agy_cli","openai_compat"],
           "inputs": {"original": "route_handoff", "facts": "astra_fact_check"},
-          "system_prompt": "读取首个门禁的 original、首轮 Astra 的 facts 及 human_feedback 的 rework_items、locked_items 和 instruction。只修改 rework_items 对应的建议句，保留条款 ID、作者原句 before 和原 protected_item_ids。沿用关联的正文保护事实。以 Word 修订方式返回 JSON，含 status=ready、comparisons=[{id,before,after,reason,evidence,protected_item_ids}] 和适用的 review_notes。只输出指定条款。无从处理时说明原因。",
+          "system_prompt": "读取首个门禁的 original、首轮 Astra 的 facts 及 human_feedback 的 rework_items、locked_items 和 instruction。只修改 rework_items 对应的建议句，保留条款 ID、作者原句 before 和原 protected_item_ids。沿用关联的正文保护事实。以 Word 修订方式返回 JSON，含 status=ready、comparisons=[{id,before,after,reason,evidence,protected_item_ids}] 和适用的 review_notes。只输出指定条款。无从处理时说明原因。用运行时跨节参照延续已批准章节的术语、符号、单位、定义、适用条件及必要过渡。以本节为修改范围。遇到需要作者判断的实质分歧，保留可核对的双方定位供审阅。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。",
           "effort_override": "low"
         }
       },
@@ -409,7 +453,7 @@
           "validate_resolved_card": true,
           "allowed_providers": ["codex_cli"],
           "inputs": {"original":"route_handoff","local_edits":"neon_local_rework"},
-          "system_prompt": "合并首个门禁的 original 与 local_edits。只更新 rework_items 指定的 comparisons，锁定及未选行应完全按原对象返回，编号和顺序保持一致。所选条款沿用原 protected_item_ids。以原 reference_section 为底稿，仅将已选项的旧 after 精确唯一替换为新 after，其他文字及换行照录。返回单个 JSON，含 status=ready、原 operation_type=author_polish、source_mode=author_polish、原 section_id、sequence、source、evidence、baselines、合并后 comparisons、review_notes、mode=section_merge，并将完整新定稿同时填入 reference_section 与 final_text。删除 changes。路由会沿用首轮审阅意见，通过只读预检核对当前基线及锁定内容，再把新预览交回同一门禁。",
+          "system_prompt": "合并首个门禁的 original 与 local_edits。只更新 rework_items 指定的 comparisons，锁定及未选行应完全按原对象返回，编号和顺序保持一致。所选条款沿用原 protected_item_ids。以原 reference_section 为底稿，仅将已选项的旧 after 精确唯一替换为新 after，其他文字及换行照录。返回单个 JSON，含 status=ready、原 operation_type=author_polish、source_mode=author_polish、原 section_id、sequence、source、evidence、baselines、合并后 comparisons、review_notes、mode=section_merge，并将完整新定稿同时填入 reference_section 与 final_text。删除 changes。路由会沿用首轮审阅意见，通过只读预检核对当前基线及锁定内容，再把新预览交回同一门禁。用跨节参照复核送审文字与已批准章节的术语、数值和条件。对仍需作者判断的实质分歧，在 review_notes 中简述双方出处、差异和适用条件。提案范围仍为当前目标章节。根据运行时的已批准章节定位，用本节相关术语、符号或数值在所列文件中做只读定向查找，读取命中位置附近的连续行，包括章节中部的定义。以逐项原文核对关键定义、数值、单位、公式、对照、适用条件与必要限定。每项新增核对结果以 prior_sections_delta 数组提交，单项含 section_id、从 1 起算的闭区间 start_line 和 end_line 以及逐字 quote。quote 引用完整连续行，行间用 LF，保留原有空白与标点。同一条目附齐共同决定解释的数值、单位和条件。报告本节点新增且与本节相关的定位，未发现新条目时可省略该字段。若本轮相关的 paper_brief.md 或当前稿与已批准原文在同等条件下有实质分歧，在同一条已批准原文定位上附 conflict={source,quote,summary}，source 取 paper_brief.md 或 draft，quote 为另一来源的逐字短引，summary 说明双方的具体差异与适用条件。只有核读双方才能报告分歧。仅提交本节点所需输出，不回贴完整跨节参照。 优先级：真实数据、公式与证据条件 > 作者本轮明确指令 > 运行时 journal_style_context 本节规则 > 通用反 AI 写作原则。只用运行时风格切片，不另读 journal_style_profile.md，不回贴 journal_style_context；事实以原稿与核查来源为准。无卡时通用反 AI 基线同样生效：先写本段发现或论点，禁用中英文高频套话（如值得注意的是/综上所述/Notably/Crucially/Delve into）与三点排比模板；文字让位给公式，不逐句复念紧随的解析式；删工程自检句；避免重述前文已定稿参数；候选机制限定放到讨论或补充材料而非方法节末尾；保留影响结论的限定和不利结果，按证据强度用词；遵循原稿篇幅，局部修改保持局部。",
           "effort_override": "low"
         }
       },
@@ -441,7 +485,7 @@
         "config": {
           "require_checkpoint_id": true,
           "paper_local_rework": {"router": "route_handoff", "target": "neon_local_rework"},
-          "prompt": "核对原稿、证据、显示的字句与文件基线。完整拆分核对范围后可批准。修订的逐项审批填写 decisions 数组，对每个 ID 选择 ACCEPT（照录建议）、MERGE（text 是作者明确确认的逐字替换）或 WAIVE（原文不变，提供 reason）。可选择 approve 并提交 {\"mode\":\"section_merge\",\"final_text\":\"逐字完整定稿\"}；已经显示完整终稿的 mode=section_merge 可在作者逐字确认后直接 approve。author_polish 首次门禁可用 decision=\"revise\" 加 {\"action\":\"local_rework\",\"locked_items\":[\"1\"],\"rework_items\":[\"7\"],\"instruction\":\"具体要求\"}，只返工指定条款一次，未选项自动锁定，零写入，同一节重新停门禁。作者提交自写的新稿、外部文件或要求微调排版、润色、重修时，当前门禁必须 decision=\"revise\" 且零写入，逐字转入 author_polish 经 Astra 核查、Neon Word 修订式对照并重新等作者确认。严禁协调代理把自己新增、未展示或未经明确确认的文字放进 MERGE 后 approve。每轮只处理一个 section_id；展示 .diff 后等待作者显式确认本节定稿，严禁自动启动下一节。"
+          "prompt": "核对原稿、证据、显示的字句与文件基线。完整拆分核对范围后可批准。修订的逐项审批填写 decisions 数组，对每个 ID 选择 ACCEPT（照录建议）、MERGE（text 是作者明确确认的逐字替换）或 WAIVE（原文不变，提供 reason）。可选择 approve 并提交 {\"mode\":\"section_merge\",\"final_text\":\"逐字完整定稿\"}；已经显示完整终稿的 mode=section_merge 可在作者逐字确认后直接 approve。author_polish 首次门禁可用 decision=\"revise\" 加 {\"action\":\"local_rework\",\"locked_items\":[\"1\"],\"rework_items\":[\"7\"],\"instruction\":\"具体要求\"}，只返工指定条款一次，未选项自动锁定，零写入，同一节重新停门禁。作者提交自写的新稿、外部文件或要求微调排版、润色、重修时，当前门禁必须 decision=\"revise\" 且零写入，逐字转入 author_polish 经 Astra 核查、Neon Word 修订式对照并重新等作者确认。严禁协调代理把自己新增、未展示或未经明确确认的文字放进 MERGE 后 approve。每轮只处理一个 section_id；展示 .diff 后等待作者显式确认本节定稿，严禁自动启动下一节。 author_polish 的编号对照供作者分别决定接受、保留原句或给出作者确认的合并文字。"
         }
       },
       {
@@ -463,7 +507,7 @@
           "write_result_validation": "receipt_v1",
           "effort_override": "low",
           "paper_approval_only": true,
-          "system_prompt": "只使用运行时 write_approval。执行 python -B \"@PAPER_REVISION_TX@\" apply --approval-dir \"<记录父目录>\" --op-id \"<op_id>\" --record-sha256 \"<record_sha256>\"，随后以相同参数执行 verify。原样回传 apply 的 JSON，保留 status、op_id、record_sha256 并附加 verification。命令失败时回传错误。事务脚本负责全部写入。交付本节 .diff 后停止，等待作者明确确认本节定稿。脚本路径仍为占位符时，请通过注册脚本安装。"
+          "system_prompt": "只使用运行时 write_approval。执行 python -B \"@PAPER_REVISION_TX@\" apply --approval-dir \"<记录父目录>\" --op-id \"<op_id>\"，随后以相同参数执行 verify。原样回传 apply 的 JSON，保留 status、op_id 并附加 verification。命令失败时回传错误。事务脚本负责全部写入。交付本节 .diff 后停止，等待作者明确确认本节定稿。脚本路径仍为占位符时，请通过注册脚本安装。"
         }
       },
       {

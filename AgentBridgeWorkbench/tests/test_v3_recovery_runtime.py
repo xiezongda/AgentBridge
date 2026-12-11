@@ -1,10 +1,12 @@
 import json
-from subprocess import TimeoutExpired
+from pathlib import Path
+from subprocess import CompletedProcess, TimeoutExpired
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from workbench.adapters import AdapterRegistry
+from workbench.tool_plugins import ToolPluginRegistry
 from workbench.workflow_v3 import WorkflowNodeExecutionError, WorkflowV3Executor, compile_intent_to_v3
 
 
@@ -38,7 +40,7 @@ class V3RecoveryTest(unittest.TestCase):
     def setUp(self):
         self.now = 100.0
         clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self.advance_clock)
-        for module in ("workbench.workflow_v3", "workbench.adapters"):
+        for module in ("workbench.workflow_v3", "workbench.adapters", "workbench.tool_plugins"):
             time_patch = patch(f"{module}.time", clock)
             time_patch.start()
             self.addCleanup(time_patch.stop)
@@ -206,6 +208,74 @@ class V3RecoveryTest(unittest.TestCase):
         self.assertEqual(summary["calls"], 1)
         self.assertEqual(summary["total_tokens"], 5)
 
+    def test_gate_freezes_one_second_and_tool_processes_share_that_budget(self):
+        launches = []
+
+        def plan(_node, _resolved, _prompt, _context):
+            self.advance_clock(9)
+            return "plan"
+
+        def run_process(argv, **options):
+            suite = argv[argv.index("-m") + 1]
+            launches.append((suite, options["timeout"]))
+            self.advance_clock(0.75 if suite == "unittest" else 0.25)
+            return CompletedProcess(argv, 0, "ok", "")
+
+        store = SimpleNamespace(get_tool_settings=lambda: {"zotero_mode": "live"})
+        plugins = ToolPluginRegistry(store, FixtureRegistry(), runner=run_process)
+        self.enterContext(patch.object(plugins, "_redactor", return_value=lambda value: value))
+        executor = WorkflowV3Executor(FixtureRegistry(), model_runner=plan, tool_plugins=plugins)
+        gate = {"id": "gate", "kind": "human_gate", "prompt": "Approve?"}
+        verifier = {"id": "verify", "kind": "tool", "tool_name": "run_verifier", "capability_preset": "local_tool_access"}
+        flow = workflow(model("plan"), gate, verifier, {**verifier, "id": "late"},
+                        schedule={"turn_timeout_s": 10})
+        next(node for node in flow["nodes"] if node["id"] == "verify")["config"]["verification_commands"] = [
+            "unittest", "pytest",
+        ]
+        paused = executor.run(flow, "input", workdir=str(Path.cwd()))
+        checkpoint = json.loads(json.dumps(paused["checkpoint"]))
+        self.assertEqual(checkpoint["remaining_turn_budget_s"], 1)
+        self.advance_clock(4_000)
+        with self.assertRaisesRegex(WorkflowNodeExecutionError, "Tool deadline") as failure:
+            executor.resume(flow, checkpoint)
+        self.assertEqual(failure.exception.node_id, "late")
+        self.assertEqual(launches, [("unittest", 1), ("pytest", 0.25)])
+        self.assertEqual(failure.exception.checkpoint["remaining_turn_budget_s"], 0)
+        self.assertEqual(executor.run(flow, "fresh turn", workdir=str(Path.cwd()))["checkpoint"][
+            "remaining_turn_budget_s"], 1)
+
+    def test_legacy_checkpoint_resumes_with_default_allowance_and_custom_tool_signature(self):
+        gate = {"id": "gate", "kind": "human_gate", "prompt": "Approve?"}
+        verifier = {"id": "verify", "kind": "tool", "tool_name": "run_verifier"}
+        flow = workflow(model("first"), gate, verifier, model("second"), schedule={"turn_timeout_s": 10})
+        launches = []
+
+        def invoke(_card, _prompt, *, node_id, timeout_s, **_options):
+            if node_id == "first":
+                self.advance_clock(9)
+            else:
+                launches.append((node_id, timeout_s))
+            return {"output_text": "ok"}
+
+        def run_tool(node, name, payload, capabilities):
+            launches.append((node["id"], name))
+            self.advance_clock(2)
+            return {"passed": True}
+
+        executor = WorkflowV3Executor(FixtureRegistry(), adapter_registry=SimpleNamespace(invoke=invoke),
+                                      tool_runner=run_tool)
+        paused = executor.run(flow, "input")
+        self.advance_clock(500)
+        with self.assertRaisesRegex(WorkflowNodeExecutionError, "Model deadline") as failure:
+            executor.resume(flow, paused["checkpoint"])
+        self.assertEqual(failure.exception.node_id, "second")
+        self.assertEqual(launches, [("verify", "run_verifier")])
+
+        legacy = {key: value for key, value in paused["checkpoint"].items() if key != "remaining_turn_budget_s"}
+        launches.clear()
+        self.assertEqual(executor.resume(flow, legacy)["status"], "completed")
+        self.assertEqual(launches, [("verify", "run_verifier"), ("second", 8)])
+
     def test_agy_uses_its_own_effective_permissions(self):
         permissions = []
 
@@ -217,6 +287,71 @@ class V3RecoveryTest(unittest.TestCase):
         executor.run(workflow(model(capability_preset="workspace_edit", agy_mode="plan")), "input")
         executor.run(workflow(model(capability_preset="workspace_edit", sandbox_mode="read-only")), "input")
         self.assertEqual(permissions, [("plan", "read-only"), ("accept-edits", "workspace-write")])
+
+    def test_real_tool_subprocess_kills_pipe_inheriting_grandchild_at_deadline(self):
+        import subprocess as real_subprocess
+        import sys
+        import time as real_time
+        from workbench.tool_plugins import _run_bounded_subprocess
+
+        grandchild = "import time; time.sleep(2.5)"
+        parent = (
+            "import subprocess, sys, time; "
+            f"subprocess.Popen([sys.executable, '-I', '-B', '-c', {grandchild!r}]); "
+            "time.sleep(2.5)"
+        )
+        started = real_time.monotonic()
+        with (
+            patch("workbench.tool_plugins.time", real_time),
+            patch("workbench.adapters.time", real_time),
+            self.assertRaises(real_subprocess.TimeoutExpired),
+        ):
+            _run_bounded_subprocess(
+                [sys.executable, "-I", "-B", "-c", parent],
+                cwd=str(Path.cwd()),
+                timeout=0.5,
+                deadline=started + 0.5,
+            )
+        elapsed = real_time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+
+    def test_paper_gate_preflight_respects_remaining_turn_budget(self):
+        import subprocess as real_subprocess
+        from tempfile import TemporaryDirectory
+
+        seen_timeouts = []
+
+        def fake_run(argv, **kwargs):
+            seen_timeouts.append(kwargs["timeout"])
+            return real_subprocess.CompletedProcess(argv, 0, b'{"ok": true}', b"")
+
+        with TemporaryDirectory() as tmpdir:
+            gate = {
+                "id": "gate_author", "type": "human_gate", "label": "Approve",
+                "config": {"prompt": "Approve?", "paper_local_rework": {"router": "route", "target": "rework"}},
+            }
+            flow = {
+                "format_version": 3, "name": "Paper budget", "goal": "Check preflight deadline",
+                "schedule": {"turn_timeout_s": 300},
+                "nodes": [
+                    {"id": "input", "type": "user_input", "label": "Input", "config": {}},
+                    gate,
+                    {"id": "output", "type": "final_output", "label": "Output", "config": {}},
+                ],
+                "edges": [
+                    {"id": "e1", "source": "input", "target": "gate_author"},
+                    {"id": "e2", "source": "gate_author", "target": "output"},
+                ],
+            }
+            checkpoint = {
+                "version": 1, "workdir": tmpdir, "remaining_turn_budget_s": 1,
+                "awaiting_gate": {"node_id": "gate_author", "checkpoint_id": "cp1", "preview": {"mode": "section_merge"}},
+            }
+            with patch("workbench.workflow_v3.subprocess.run", side_effect=fake_run):
+                WorkflowV3Executor.validate_paper_gate(flow, checkpoint, decision="approve", user_input="ok")
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertLessEqual(seen_timeouts[0], 1.0)
+        self.assertGreater(seen_timeouts[0], 0.0)
 
 
 if __name__ == "__main__":

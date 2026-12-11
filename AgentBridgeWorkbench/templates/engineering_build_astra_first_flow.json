@@ -1,0 +1,128 @@
+{
+  "id": "engineering_build_astra_first_flow",
+  "format_version": 3,
+  "name": "工程与工具构建流（Astra 先审）",
+  "category": "engineering",
+  "description": "先由 Astra Ultra 深度审查判断并提出初始方案，再由 Neon 整合形成统一方案；确认变更范围后交由 Sol 实施、运行测试并由 Astra 审查交付。",
+  "workflow": {
+    "format_version": 3,
+    "name": "工程与工具构建流（Astra 先审）",
+    "category": "engineering",
+    "goal": "先由 Astra Ultra 深度审查判断并提出初始方案，再由 Neon 整合形成统一方案；确认变更范围后交由 Sol 实施、运行测试并由 Astra 审查交付。",
+    "require_explicit_workdir": true,
+    "schedule": {
+      "turn_timeout_s": 14400,
+      "max_context_chars": 120000,
+      "fail_on_compaction": true
+    },
+    "nodes": [
+      {
+        "id": "input",
+        "type": "user_input",
+        "label": "提出任务",
+        "config": {},
+        "position": {"x": 0, "y": 100}
+      },
+      {
+        "id": "astra_assess_plan",
+        "type": "model",
+        "label": "Astra 审查判断与初始方案",
+        "config": {
+          "role": "reviewer",
+          "capability_preset": "read_only",
+          "card_id": "astra",
+          "effort_override": "ultra",
+          "system_prompt": "只读深入检查仓库源码、既有测试、依赖关系与潜在风险边界；判断任务根因、可行性与隐藏坑点，提出严谨的初始工程方案、精确涉及文件、兼容性约束及关键边界验证项，供下游 Neon 整合最终方案。"
+        },
+        "position": {"x": 260, "y": 100}
+      },
+      {
+        "id": "plan_engineering",
+        "type": "model",
+        "label": "Neon 整合工程方案",
+        "config": {
+          "role": "coordinator",
+          "capability_preset": "read_only",
+          "card_id": "neon",
+          "effort_override": "high",
+          "inputs": {
+            "request": "input",
+            "astra_assessment": "astra_assess_plan"
+          },
+          "system_prompt": "结合用户原始任务与 Astra 的深度审查判断，整合你自己的架构与体验方案：明确列出交付项、工作目录、兼容性要求、变更范围、关键取舍和可验证的验收条件。"
+        },
+        "position": {"x": 520, "y": 100}
+      },
+      {
+        "id": "gate_confirm_scope",
+        "type": "human_gate",
+        "label": "批准变更范围",
+        "config": {
+          "prompt": "确认变更范围、工作目录和验收条件，批准后开始修改代码。"
+        },
+        "position": {"x": 780, "y": 100}
+      },
+      {
+        "id": "implement_code",
+        "type": "model",
+        "label": "实施代码改动",
+        "config": {
+          "role": "executor",
+          "capability_preset": "workspace_edit",
+          "requires_gates": ["gate_confirm_scope"],
+          "card_id": "sol",
+          "effort_override": "ultra",
+          "system_prompt": "按批准的范围实施并说明变更文件、关键行为和兼容性验证。"
+        },
+        "position": {"x": 1040, "y": 100}
+      },
+      {
+        "id": "run_tests",
+        "type": "tool",
+        "label": "运行项目测试",
+        "config": {
+          "tool_name": "run_verifier",
+          "capability_preset": "local_tool_access",
+          "verification_commands": ["unittest", "pytest"]
+        },
+        "position": {"x": 1300, "y": 100}
+      },
+      {
+        "id": "review_code",
+        "type": "model",
+        "label": "审查变更和测试",
+        "config": {
+          "role": "reviewer",
+          "capability_preset": "read_only",
+          "card_id": "astra",
+          "effort_override": "ultra",
+          "inputs": {
+            "request": "input",
+            "scope": "gate_confirm_scope",
+            "implementation": "implement_code",
+            "verification": "run_tests"
+          },
+          "system_prompt": "对照用户原始任务和批准范围检查实际变更与两项测试回执，报告复现步骤、失败项与尚未满足的验收条件。"
+        },
+        "position": {"x": 1560, "y": 100}
+      },
+      {
+        "id": "final_output",
+        "type": "final_output",
+        "label": "交付结果",
+        "config": {"requires_verifier": "run_tests"},
+        "position": {"x": 1820, "y": 100}
+      }
+    ],
+    "edges": [
+      {"id": "edge_1", "source": "input", "target": "astra_assess_plan"},
+      {"id": "edge_2", "source": "input", "target": "plan_engineering"},
+      {"id": "edge_3", "source": "astra_assess_plan", "target": "plan_engineering"},
+      {"id": "edge_4", "source": "plan_engineering", "target": "gate_confirm_scope"},
+      {"id": "edge_5", "source": "gate_confirm_scope", "target": "implement_code"},
+      {"id": "edge_6", "source": "implement_code", "target": "run_tests"},
+      {"id": "edge_7", "source": "run_tests", "target": "review_code"},
+      {"id": "edge_8", "source": "review_code", "target": "final_output"}
+    ]
+  }
+}

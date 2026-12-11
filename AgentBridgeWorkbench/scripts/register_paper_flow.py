@@ -26,12 +26,14 @@ TRANSACTION_PATH = ROOT / "scripts" / "paper_revision_tx.py"
 TRANSACTION_PLACEHOLDER = "@PAPER_REVISION_TX@"
 
 
-def _require_supported_setting(workflow, node_id, field, invalid_value):
+def _require_supported_setting(workflow, scope, field, invalid_value):
     probe = deepcopy(workflow)
-    if node_id is None:
+    if scope is None:
+        config = probe
+    elif scope == "schedule":
         config = probe["schedule"]
     else:
-        config = next(node["config"] for node in probe["nodes"] if node["id"] == node_id)
+        config = next(node["config"] for node in probe["nodes"] if node["id"] == scope)
     config[field] = invalid_value
     try:
         validate_workflow_v3(probe)
@@ -46,9 +48,11 @@ def load_template():
     if template.get("id") != FLOW_ID or template.get("format_version") != 3:
         raise ValueError("Invalid paper revision template identity")
     workflow = validate_workflow_v3(template["workflow"])
-    for node_id, field, invalid in (
-        (None, "omit_skipped_inputs", "invalid"),
-        (None, "fail_on_compaction", "invalid"),
+    for scope, field, invalid in (
+        ("schedule", "omit_skipped_inputs", "invalid"),
+        ("schedule", "fail_on_compaction", "invalid"),
+        (None, "prior_sections_context", "invalid"),
+        (None, "journal_style_context", "invalid"),
         ("sol_intake", "include_thread_context", "invalid"),
         ("sol_intake", "parse_wrapped_json", "invalid"),
         ("sol_intake", "validate_resolved_card", "invalid"),
@@ -61,7 +65,7 @@ def load_template():
         ("sol_apply_write", "paper_approval_only", "invalid"),
         ("sol_apply_write", "write_result_validation", "invalid"),
     ):
-        _require_supported_setting(workflow, node_id, field, invalid)
+        _require_supported_setting(workflow, scope, field, invalid)
     for method, parameter in (
         (WorkflowV3Executor.run, "continuation_feedback"),
         (WorkflowV3Executor.resume, "approval_dir"),

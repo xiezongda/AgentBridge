@@ -13,14 +13,14 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from run_flow import run_cli
-from workbench.adapters import AdapterRegistry
+from workbench.adapters import AdapterRegistry, _CodexStalledError
 from workbench.executor import WorkflowExecutor, _TurnExecution
 from workbench.models import normalize_workflow
 from workbench.registry_sync import SharedRegistryBridge
@@ -176,7 +176,9 @@ class WorkerRecoveryTests(unittest.TestCase):
         }
 
     def seed_running(self, session_id, owner=None, *, old=False):
-        started_at = (datetime.now(timezone.utc) - timedelta(hours=3 if old else 0)).isoformat()
+        from workbench.models import DEFAULT_SCHEDULE
+        stale_seconds = DEFAULT_SCHEDULE["turn_timeout_s"] + 3600
+        started_at = (datetime.now(timezone.utc) - timedelta(seconds=stale_seconds if old else 0)).isoformat()
         owner = owner or {}
         session = self.store.create_v3_session({
             "session_id": session_id, "flow_id": "worker-recovery", "workflow_snapshot": self.flow, "status": "running",
@@ -404,7 +406,7 @@ class LegacyRecoveryTests(unittest.TestCase):
             on_usage({"total_tokens": 22})
             return {"output_text": "fixture", "usage": {"total_tokens": 22}}
 
-    def run_turn(self, *, retries, max_calls):
+    def run_turn(self, *, retries, max_calls, adapter=None):
         workflow = normalize_workflow({
             "nodes": [
                 {"id": "in", "type": "user_input"},
@@ -414,7 +416,8 @@ class LegacyRecoveryTests(unittest.TestCase):
             "edges": [{"source": "in", "target": "m"}, {"source": "m", "target": "out"}],
             "schedule": {"default_max_retries": retries, "max_calls_per_turn": max_calls},
         })
-        adapter = self.RecoveringAdapter()
+        if adapter is None:
+            adapter = self.RecoveringAdapter()
         metrics = []
         with TemporaryDirectory() as directory:
             store = WorkbenchStore(Path(directory) / "test.sqlite3")
@@ -456,3 +459,31 @@ class LegacyRecoveryTests(unittest.TestCase):
                 self.assertEqual((turn["status"], turn["total_model_calls"], adapter.invocations), ("failed", 1, 1))
                 self.assertEqual((metrics[-1]["status"], metrics[-1]["total_tokens"]), ("failed", 15))
                 self.assertEqual(turn["node_runs"][1]["usage"]["total_tokens"], 15)
+
+    def test_codex_stall_diagnostics_and_deadline_keep_redacted_partial_usage(self):
+        executable = "codex-sk-fixtureSecret123"
+        for reason, idle_s in (("reconnect_stalled", 90), ("thinking_stalled", 900),
+                               ("tool_stalled", 900), ("process_pipes_stalled", None), ("deadline", None)):
+            with self.subTest(reason=reason):
+                error = _CodexStalledError(executable, 1500, reason, idle_s=idle_s)
+                error.usage = {"input_tokens": 23, "output_tokens": 5}
+                adapter = SimpleNamespace(invoke=Mock(side_effect=error))
+                turn, _, metrics = self.run_turn(retries=0, max_calls=4, adapter=adapter)
+
+                node = turn["node_runs"][1]
+                self.assertEqual((turn["status"], turn["total_model_calls"]), ("failed", 1))
+                self.assertEqual(node["usage"], error.usage)
+                self.assertEqual((metrics[-1]["status"], metrics[-1]["total_tokens"]), ("failed", 28))
+                message = node["error_message"]
+                self.assertEqual(turn["error_message"], message)
+                self.assertEqual(node["attempt_log"][0]["error_message"], message)
+                self.assertEqual(metrics[-1]["error_message"], message)
+                if reason == "deadline":
+                    self.assertEqual(message, "Model timed out after 1500 seconds.")
+                else:
+                    self.assertIn(reason, message)
+                    self.assertIn("node timeout 1500s", message)
+                    self.assertIn("[redacted]", message)
+                    self.assertNotIn(executable, message)
+                    if idle_s is not None:
+                        self.assertIn(f"after {idle_s}s idle", message)
