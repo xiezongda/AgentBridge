@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowUpRight, BookOpen, ChevronDown, Copy } from 'lucide-react'
+import { ArrowUpRight, BookOpen, ChevronDown, Copy, SlidersHorizontal } from 'lucide-react'
 import { api } from './api.js'
 
 const cases = [
@@ -8,10 +8,10 @@ const cases = [
     title: '案例 1：3 分钟学会实时换模型与推理强度（流程不动，节点随时换）',
     steps: [
       '打开「模型总开关 & MCP」，在「全局角色绑定」找到 planner，选择 Neon 和可用的推理强度，再点击该行「保存」。',
-      '在「项目覆盖」输入 zotero_intro_lib，点击「打开项目」。为 reviewer 选择 Astra 和 high，保存后这个项目会优先使用该设置。',
+      '在「项目覆盖」输入 my_project，点击「打开项目」。为 reviewer 选择 Astra 和 high，保存后这个项目会优先使用该设置。',
       '运行文献素材流，展开会话的「实际使用的模型绑定」核对角色与强度。暂停时也可在审批区覆盖本次运行的后续节点。',
     ],
-    prompt: '请先用 list_models 核对模型卡与角色。把全局 planner 绑定到 neon，再用 switch_model_binding 把 zotero_intro_lib 的 reviewer 绑定到 astra，推理强度设为 high。请回报本项目生效的绑定。',
+    prompt: '请先用 list_models 核对模型卡与角色。把全局 planner 绑定到 neon，再用 switch_model_binding 把 my_project 的 reviewer 绑定到 astra，推理强度设为 high。请回报本项目生效的绑定。',
     actions: [{ label: '去模型总开关', registry: true }],
   },
   {
@@ -23,7 +23,7 @@ const cases = [
       '第一道闸门显示检索候选。核对题名、来源和相关性后批准，流程会生成只读摘录预览。证据审查通过后进入第二道闸门。',
       '第二道闸门核对原文依据、目标笔记和 run_id。确认这批写入后批准，最后查看写入回执。',
     ],
-    prompt: '请用 run_flow 启动 zotero_obsidian_live，主题为「脉冲偏压对 YSZ 薄膜表面粗糙度的影响」。第一道闸门请展示 Zotero 候选和 checkpoint_id。等我批准后再继续生成摘录预览。第二道闸门请展示原文依据、run_id 和计划写入项，等我再次明确批准后再写入 Obsidian。',
+    prompt: '请用 run_flow 启动 zotero_obsidian_live，主题为「城市绿地与夏季气温的关系」。第一道闸门请展示 Zotero 候选和 checkpoint_id。等我批准后再继续生成摘录预览。第二道闸门请展示原文依据、run_id 和计划写入项，等我再次明确批准后再写入 Obsidian。',
     actions: [
       { label: '打开该流程', entry: { flowId: 'zotero_obsidian_live', target: 'run-flow' } },
       { label: '配置本地工具', entry: { target: 'tool-settings' } },
@@ -38,7 +38,7 @@ const cases = [
       '查看独立验证器回执和 Astra 的结论审计，对照数值结果、验收阈值与适用范围。有关键证据缺口时按审计意见补齐。',
       '在 gate_confirm_release 核对可发布结论与对应证据，再决定是否发布。',
     ],
-    prompt: '请用 run_flow 启动 research_project_flow，研究「模型中的扩散速率能否解释给定时间窗内的粗糙度变化」。先提出可证伪假设、对照方案和独立验证标准，等我在 gate_lock_hypothesis 批准后实现。结论审计时分开写模拟观察、候选机制和已验证机制，并在 gate_confirm_release 等我检查。',
+    prompt: '请用 run_flow 启动 research_project_flow，研究「排队模型中改变服务窗口数量对平均等待时间有何影响」。先提出可证伪假设、对照方案和独立验证标准，等我在 gate_lock_hypothesis 批准后实现。结论审计时分开写模拟观察、候选机制和已验证机制，并在 gate_confirm_release 等我检查。',
     actions: [{ label: '打开该流程', entry: { flowId: 'research_project_flow', target: 'run-flow' } }],
   },
   {
@@ -61,14 +61,14 @@ const cases = [
       '让工作台和各客户端使用同一 SQLite 文件与共享注册表。自定义位置时，在 args 追加 --db 和 --registry 及各自路径，再让客户端重新加载配置。',
       '先用下面的话术确认目录可见，再用 bind_project_flow 绑定项目。之后可在任一已配置的客户端查看会话，用同一 session_id 和当前 checkpoint_id 继续审批。',
     ],
-    prompt: '请用 list_flows 和 list_models 确认已连到 AgentBridge Workbench。调用 bind_project_flow，把 paper_demo 绑定到 research_project_flow，把 scientist 设为 astra、推理强度设为 high。告诉我项目与流程 ID。',
+    prompt: '请用 list_flows 和 list_models 确认已连到 AgentBridge Workbench。调用 bind_project_flow，把 my_project 绑定到 research_project_flow，把 scientist 设为 astra、推理强度设为 high。告诉我项目与流程 ID。',
     actions: [{ label: '复制全局 MCP 配置', copyConfig: true }, { label: '去模型总开关', registry: true }],
   },
   {
     id: 'project-new-flow',
     title: '案例 6：为新项目从零搭建 V3 流程',
     steps: [
-      '准备项目根目录和工作台项目 ID，例如目录 D:/Work/MyProject、项目 ID my_project。项目 ID 用来选择流程和角色，工作目录指定模型访问的文件。',
+      '先找到本机项目根目录的绝对路径，再给项目取一个工作台 ID，例如 my_project。项目 ID 用来选择流程和角色，工作目录指定模型访问的文件。',
       '在「白话生成流程」填写名称和目标，再添加三个步骤：planner 只读梳理项目 → 人工确认范围 → reviewer 只读给出复核结论。点击「生成流程」，检查连线并保存模板。后续需要实施时，可以在审批后加入 executor，并为它选择「工作区编辑」。',
       '在「新建项目绑定流程」填写项目 ID，选择新模板。节点选「使用角色绑定」时，可用「添加角色覆盖」为本项目换模型或推理强度。保存后点击「使用此绑定」。',
       '在「运行流程」填工作目录和任务，启动会话。查看「待审批预览」，确认后继续。结束时展开「实际使用的模型绑定」，核对每个节点使用的卡片与推理强度。',
@@ -89,7 +89,7 @@ const cases = [
       '编辑已有模板并点「保存模板」会更新该模板。仅切换项目、目录或模型时，在项目绑定或运行表单修改。若要独立修改步骤，用「白话生成流程」保存为新模板。',
       '如果要核对真实测试结果，先检查「本地工具配置」。演示模式返回模拟回执，真实模式下此模板的验证工具会在指定目录运行 Python unittest。',
     ],
-    prompt: '用 AgentBridge Workbench 的 run_flow 启动项目 my_project 的默认流程，将工作目录设为 D:/Work/MyProject（替换成我的实际仓库路径）。先给出仓库结构、测试入口和拟定范围。在审批点展示预览和 checkpoint_id，等我决定后继续。',
+    prompt: '用 AgentBridge Workbench 的 run_flow 启动项目 my_project 的默认流程，将工作目录设为当前项目根目录的绝对路径。先给出仓库结构、测试入口和拟定范围。在审批点展示预览和 checkpoint_id，等我决定后继续。',
     actions: [
       { label: '绑定到工程与工具构建流', entry: { flowId: 'engineering_build_flow', target: 'project-flow-binding' } },
       { label: '运行工程与工具构建流', entry: { flowId: 'engineering_build_flow', target: 'run-flow' } },
@@ -113,7 +113,7 @@ const cases = [
   },
 ]
 
-export default function GuidePanel({ onRegistry, onFlows, onNew }) {
+export default function GuidePanel({ onSetup, onRegistry, onFlows, onNew }) {
   const [notice, setNotice] = useState(null)
 
   async function copy(caseId, prompt) {
@@ -141,6 +141,7 @@ export default function GuidePanel({ onRegistry, onFlows, onNew }) {
   return <section className="v3-page guide-page">
     <header className="page-header">
       <div className="page-title"><h1>快速上手 &amp; 案例</h1></div>
+      <button className="secondary-button" onClick={onSetup}><SlidersHorizontal size={15} />设置向导</button>
       <button className="secondary-button" onClick={() => onFlows()}><ArrowUpRight size={15} />打开流程库</button>
     </header>
     <div className="v3-page-body guide-body">

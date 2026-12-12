@@ -22,6 +22,7 @@ from threading import Lock
 import time
 from uuid import uuid4
 
+from . import task_control
 from .adapters import AdapterRegistry, agy_prompt_fits, _agy_prompt_note, AGY_TEXT_ONLY_RETRY_NOTE
 from .graph import REFERENCE_SCOPE, build_node_prompt, thread_model_nodes, validate_v3_options, validate_workflow
 from .models import (
@@ -2193,6 +2194,7 @@ def _load_template_file(filename):
 
 ENGINEERING_ASTRA_FIRST_TEMPLATE = _load_template_file("engineering_build_astra_first_flow.json")
 RESEARCH_DUAL_AUDIT_TEMPLATE = _load_template_file("research_project_dual_audit_flow.json")
+NEON_DISPATCH_TEMPLATE = _load_template_file("neon_understand_dispatch_flow.json")
 
 
 class WorkflowNodeExecutionError(RuntimeError):
@@ -2581,6 +2583,8 @@ class WorkflowV3Executor:
                 if include_reference:
                     node_reference = reference_key
             try:
+                # Pause only between nodes. An explicit pause does not consume turn time.
+                round_limits.deadline += task_control.boundary()
                 value, details = self._invoke(
                     workflow, node, payload, upstream, state, round_limits=round_limits, reference_key=node_reference,
                 )
@@ -2684,6 +2688,7 @@ class WorkflowV3Executor:
                 }, {}
             return payload, {}
         round_limits.check_deadline(kind)
+        task_control.check(force=True)
         if self.before_external_node is not None:
             self.before_external_node()
         _check_bound_workdir(workflow, state)
@@ -2854,6 +2859,7 @@ class WorkflowV3Executor:
                     context["retry_note"] = retry_note
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Model deadline exceeded before execution.")
+                task_control.check(force=True)
                 round_limits.reserve_call()
                 mark_launch()
                 emit_running()
@@ -3024,6 +3030,7 @@ class WorkflowV3Executor:
             options["deadline"] = deadline
             if "verification_commands" in node["config"]:
                 options["verification_commands"] = node["config"]["verification_commands"]
+        task_control.check(force=True)
         return self.tool_plugins.run(
             name, deepcopy(data), approved_gates=approved_gates, approved_run_id=approved_run_id,
             workdir=_node_workdir(workflow, node["config"], state), capabilities=capabilities, **options,

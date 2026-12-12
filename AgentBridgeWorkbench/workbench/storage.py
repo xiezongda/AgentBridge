@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from . import task_control
 from .graph import validate_workflow
 from .models import (
     DEFAULT_TEMPLATES,
@@ -24,6 +25,7 @@ from .telemetry import metric_elapsed_ms
 from .workflow_v3 import (
     CURATED_V3_TEMPLATES,
     ENGINEERING_ASTRA_FIRST_TEMPLATE,
+    NEON_DISPATCH_TEMPLATE,
     RESEARCH_DUAL_AUDIT_TEMPLATE,
     ZOTERO_V3_TEMPLATE,
     validate_workflow_v3,
@@ -230,6 +232,12 @@ class WorkbenchStore:
                 metadata_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_controls (
+                session_id TEXT PRIMARY KEY REFERENCES v3_sessions(session_id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'running',
+                network_wait INTEGER NOT NULL DEFAULT 0
+            );
             CREATE INDEX IF NOT EXISTS v3_sessions_by_update ON v3_sessions(updated_at);
             CREATE INDEX IF NOT EXISTS running_v3_sessions ON v3_sessions(session_id) WHERE status = 'running';
             CREATE TABLE IF NOT EXISTS shared_threads (
@@ -241,6 +249,14 @@ class WorkbenchStore:
                 updated_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS shared_threads_by_update ON shared_threads(updated_at DESC);
+            CREATE TABLE IF NOT EXISTS shared_thread_history (
+                thread_id TEXT PRIMARY KEY REFERENCES shared_threads(thread_id) ON DELETE CASCADE,
+                cid TEXT NOT NULL,
+                source_line INTEGER NOT NULL,
+                snapshot TEXT NOT NULL,
+                reference TEXT NOT NULL,
+                UNIQUE(cid, source_line, snapshot)
+            );
             CREATE TABLE IF NOT EXISTS shared_thread_entries (
                 entry_id TEXT PRIMARY KEY,
                 thread_id TEXT NOT NULL REFERENCES shared_threads(thread_id) ON DELETE CASCADE,
@@ -303,6 +319,7 @@ class WorkbenchStore:
                 "INSERT OR IGNORE INTO settings VALUES ('default_catalog_seeded')"
             ).rowcount
             if seeded:
+                self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('setup_pending')")
                 for table, defaults in (
                     ("model_cards", default_model_cards()),
                     ("templates", DEFAULT_TEMPLATES),
@@ -343,15 +360,13 @@ class WorkbenchStore:
                         if _is_v3_workflow(record.get("workflow"))
                     ),
                 )
-            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('engineering_astra_first_catalog_seeded')").rowcount:
-                record = ENGINEERING_ASTRA_FIRST_TEMPLATE
-                if self._conn.execute(
-                    "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
-                    (record["id"], _encode(record)),
-                ).rowcount:
-                    self._sync_template_groups(record, None)
-            if self._conn.execute("INSERT OR IGNORE INTO settings VALUES ('research_dual_audit_catalog_seeded')").rowcount:
-                record = RESEARCH_DUAL_AUDIT_TEMPLATE
+            for marker, record in (
+                ("engineering_astra_first_catalog_seeded", ENGINEERING_ASTRA_FIRST_TEMPLATE),
+                ("research_dual_audit_catalog_seeded", RESEARCH_DUAL_AUDIT_TEMPLATE),
+                ("neon_dispatch_catalog_seeded", NEON_DISPATCH_TEMPLATE),
+            ):
+                if not self._conn.execute("INSERT OR IGNORE INTO settings VALUES (?)", (marker,)).rowcount:
+                    continue
                 if self._conn.execute(
                     "INSERT OR IGNORE INTO templates (id, record) VALUES (?, ?)",
                     (record["id"], _encode(record)),
@@ -928,6 +943,30 @@ class WorkbenchStore:
             )
             return self.get_thread(thread_id)
 
+    def history_thread(self, title, reference):
+        """Create a shared thread once per archive position, without fabricating a workflow turn."""
+        title, reference = self._redact_thread_data([require_text(title, "title"), reference])
+        anchor = reference["cid"], reference["line"], reference["snapshot"]
+        with self._lock, self._conn:
+            # Serialise lookup and insertion across different MCP processes.
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT thread_id FROM shared_thread_history WHERE cid=? AND source_line=? AND snapshot=?",
+                anchor,
+            ).fetchone()
+            if row is not None:
+                return row["thread_id"], True
+            thread_id, now = uuid4().hex, _now()
+            self._conn.execute(
+                "INSERT INTO shared_threads (thread_id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (thread_id, title, now, now),
+            )
+            self._conn.execute(
+                "INSERT INTO shared_thread_history (thread_id, cid, source_line, snapshot, reference) "
+                "VALUES (?, ?, ?, ?, ?)", (thread_id, *anchor, _encode(reference)),
+            )
+            return thread_id, False
+
     def list_threads(self):
         with self._lock:
             rows = self._conn.execute("SELECT * FROM shared_threads ORDER BY updated_at DESC, rowid DESC")
@@ -942,6 +981,11 @@ class WorkbenchStore:
                 return None
             thread = dict(row)
             if include_entries:
+                source = self._conn.execute(
+                    "SELECT reference FROM shared_thread_history WHERE thread_id=?", (thread_id,),
+                ).fetchone()
+                if source is not None:
+                    thread["history_reference"] = json.loads(source["reference"])
                 rows = self._conn.execute(
                     "SELECT * FROM shared_thread_entries WHERE thread_id = ? "
                     "ORDER BY created_at DESC, rowid DESC LIMIT ?",
@@ -968,6 +1012,7 @@ class WorkbenchStore:
             )
             if not result.rowcount:
                 raise KeyError(thread_id)
+            self._conn.execute("DELETE FROM shared_thread_history WHERE thread_id = ?", (thread_id,))
             return self._conn.execute("DELETE FROM shared_thread_entries WHERE thread_id = ?", (thread_id,)).rowcount
 
     def delete_thread(self, thread_id):
@@ -1021,6 +1066,16 @@ class WorkbenchStore:
             _encode(record["metadata"]), _now(),
         )
 
+    def _sync_task_control(self, record, revision):
+        # Publish and retire the control row in the same transaction as the session.
+        self._conn.execute("DELETE FROM task_controls WHERE session_id=?", (record["session_id"],))
+        if record["status"] == "running" and record["metadata"].get("task_mode"):
+            task_control.validate_claim(self)
+            self._conn.execute(
+                "INSERT INTO task_controls(session_id,revision) VALUES (?,?)",
+                (record["session_id"], revision),
+            )
+
     def create_v3_session(self, record):
         with self._lock, self._conn:
             self._conn.execute(
@@ -1029,6 +1084,7 @@ class WorkbenchStore:
                 "metadata_json, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (record["session_id"], _V3_SESSION_TABLE_VERSION, *self._v3_session_values(record)),
             )
+            self._sync_task_control(record, 0)
             return self.get_v3_session(record["session_id"])
 
     def update_v3_session(self, record, *, expected_revision, thread_entry=None, stop_metrics=False, inactive_since=None):
@@ -1047,6 +1103,7 @@ class WorkbenchStore:
             )
             if result.rowcount != 1:
                 raise ConflictError("Session changed concurrently. Fetch its current checkpoint.")
+            self._sync_task_control(record, expected_revision + 1)
             if stop_metrics:
                 metadata = record["metadata"]
                 stopped = self._stop_session_metrics(

@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { ArrowLeft, Check, FlaskConical, Plus, Save, Sparkles, Trash2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { ArrowLeft, Check, FlaskConical, Plus, RefreshCw, Save, Shield, Sparkles, Trash2 } from 'lucide-react'
 import { api } from './api.js'
 
 const defaults = {
@@ -46,7 +46,109 @@ function EnvironmentStatus() {
   )
 }
 
+function NetworkRecovery({ close }) {
+  const dialog = useRef(null)
+  const [settings, setSettings] = useState(null)
+  const [draft, setDraft] = useState(null)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [saved, setSaved] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+
+  useEffect(() => {
+    const element = dialog.current
+    element.showModal()
+    return () => element.close()
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setLoading(true)
+    setError('')
+    setSaved(false)
+    api.networkRecovery(controller.signal).then(data => {
+      if (!controller.signal.aborted) setSettings(data)
+    }).catch(err => {
+      if (!controller.signal.aborted) setError(err.message)
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false)
+    })
+    return () => controller.abort()
+  }, [refresh])
+
+  const values = draft ?? settings
+  const route = settings?.route
+  const busy = saving || loading
+  const seconds = Number(values?.wait_s)
+  const valid = values?.wait_s !== '' && Number.isInteger(seconds) && seconds >= 0 && seconds <= 2147483647
+  const dirty = draft && (draft.enabled !== settings.enabled || seconds !== settings.wait_s || !valid)
+
+  function change(field, value) {
+    setDraft({ ...values, [field]: value })
+    setSaved(false)
+    setError('')
+  }
+
+  async function save(event) {
+    event.preventDefault()
+    if (!valid || !dirty || busy) return
+    setSaving(true)
+    setError('')
+    try {
+      const data = await api.saveNetworkRecovery({ enabled: values.enabled, wait_s: seconds })
+      setSettings(data)
+      setDraft(null)
+      setSaved(true)
+    } catch (err) { setError(err.message) }
+    finally { setSaving(false) }
+  }
+
+  return (
+    <dialog ref={dialog} className="dialog recovery-dialog" aria-labelledby="recovery-title"
+      onCancel={event => { event.preventDefault(); if (!saving) close() }}>
+      <form onSubmit={save} aria-busy={busy}>
+        <h2 id="recovery-title">代理重连</h2>
+        <p className="muted">适用于 Windows 上使用 Clash Verge 的工作台。启用后，新发起的 Codex CLI、Antigravity CLI 和远程 HTTP 模型调用都会核对代理。本机地址 127.0.0.1、localhost 和 ::1 仍直连。</p>
+        <div className="recovery-route" data-warning={!!route && (!route.available || route.automatic)}>
+          <div role="status">
+            {loading ? '正在核对代理和节点…' : route ? <>
+              <strong>{route.available ? '可核对本机代理和节点' : '无法核对本机代理或节点'}</strong>
+              {route.message && <p>{route.message}</p>}
+              {route.automatic && <p>当前启用了自动选路，超时后可能切换节点。</p>}
+            </> : '未取得代理状态'}
+          </div>
+          <button type="button" className="secondary-button" disabled={busy} onClick={() => setRefresh(n => n + 1)}>
+            <RefreshCw size={14} aria-hidden="true" />重新检测
+          </button>
+        </div>
+        {values && <>
+          <label className="recovery-enable">
+            <input name="enabled" type="checkbox" checked={values.enabled} disabled={busy}
+              onChange={e => change('enabled', e.target.checked)} />启用代理重连保护
+          </label>
+          <label>重连等待时间（秒）
+            <input type="number" name="wait_s" required min="0" max="2147483647" step="1" value={values.wait_s}
+              disabled={busy} onChange={e => change('wait_s', e.target.value)} aria-describedby="recovery-budget" />
+          </label>
+          <p id="recovery-budget" className={valid ? 'muted' : 'error-text'}>
+            {valid ? '填 0 表示不等待。等待时间计入节点和整轮总限时。' : '请填写 0 到 2147483647 之间的整数。'}
+          </p>
+          <p className="muted">开启后，短暂掉线可在等待期内通过原代理探测服务，探测不发送正文或密钥。系统代理关闭或节点变化时停止自动恢复。同一节点的公网 IP 仍可能变化。</p>
+        </>}
+        {error && <p role="alert" className="error-text">{error}</p>}
+        {saved && <p role="status" className="pass-text">代理重连设置已保存</p>}
+        <div className="dialog-actions">
+          <button type="button" className="secondary-button" disabled={saving} onClick={close}>{dirty ? '取消' : '关闭'}</button>
+          <button className="primary-button" disabled={!dirty || !valid || busy}>{saving ? '保存中…' : '保存设置'}</button>
+        </div>
+      </form>
+    </dialog>
+  )
+}
+
 export default function ModelLibrary({ models, refresh, onBack }) {
+  const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [id, setId] = useState(models[0]?.id ?? '')
   const [draft, setDraft] = useState({ ...defaults, ...models[0], api_key: '' })
   const [busy, setBusy] = useState('')
@@ -121,8 +223,12 @@ export default function ModelLibrary({ models, refresh, onBack }) {
       <header className="page-header">
         <button className="icon-button" title="返回" onClick={onBack}><ArrowLeft size={20} /></button>
         <div className="page-title"><h1>模型库</h1><small>{models.length} 张模型卡片</small></div>
+        <button className="secondary-button recovery-open" aria-haspopup="dialog" onClick={() => setRecoveryOpen(true)}>
+          <Shield size={16} aria-hidden="true" />代理重连
+        </button>
         <button className="primary-button" disabled={Boolean(busy)} onClick={() => select()}><Plus size={17} />添加模型</button>
       </header>
+      {recoveryOpen && <NetworkRecovery close={() => setRecoveryOpen(false)} />}
       <div className="library-layout">
         <aside className="library-list" aria-label="模型卡片">
           {models.map((card) => (

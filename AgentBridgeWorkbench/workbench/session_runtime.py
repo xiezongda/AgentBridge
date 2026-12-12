@@ -10,8 +10,11 @@ import threading
 from uuid import uuid4
 
 from .adapters import AdapterRegistry
+from .network_recovery import route_scope
+from . import task_control
 from .executor import WorkflowExecutor
 from .graph import REFERENCE_SCOPE, validate_workflow
+from .memory_context import project_references
 from .models import DEFAULT_SCHEDULE, model_timeout_s, normalize_model_card, normalize_workflow, require_text
 from .storage import ConflictError
 from .telemetry import normalize_usage, summarize_metrics, summarize_trace_usage
@@ -205,15 +208,17 @@ class SessionRuntime:
     """Run saved workflows and claim each pending gate with a durable SQLite revision."""
 
     def __init__(self, store, registry, *, adapter_registry=None, model_runner=None, tool_runner=None, tool_plugins=None,
-                 recover_on_startup=True):
+                 recover_on_startup=True, background_receipt=None, expected_revision=None):
         self.store = store
         self.registry = registry
         if hasattr(store, "set_redactor") and registry is not None:
             store.set_redactor(registry=registry)
-        self.adapter_registry = adapter_registry if adapter_registry is not None else AdapterRegistry()
+        self.adapter_registry = adapter_registry if adapter_registry is not None else AdapterRegistry(store=store)
         self.tool_plugins = tool_plugins if tool_plugins is not None else ToolPluginRegistry(store, registry)
         self._active_run = ContextVar("active_workbench_run", default=None)
         self._worker = current_worker()
+        self._background_receipt = background_receipt
+        self._expected_revision = expected_revision
         self._worker_instance = uuid4().hex
         self._claim_lock = threading.RLock()
         self._shutting_down = False
@@ -421,7 +426,7 @@ class SessionRuntime:
     def _public(self, record):
         checkpoint = record["checkpoint"] or {}
         gate = checkpoint.get("awaiting_gate", {}) if record["status"] == "awaiting_human" else {}
-        failed_node = checkpoint.get("failed_node") if record["status"] == "failed" else None
+        failed_node = checkpoint.get("failed_node") if record["status"] in {"failed", "interrupted"} else None
         metadata = record["metadata"]
         workflow = record["workflow_snapshot"]
         can_retry = bool(
@@ -440,7 +445,10 @@ class SessionRuntime:
                         if key not in {"session_id", "flow_id", "flow_name", "last_at", "status"}
                     }
         return self._safe({
-            **{key: value for key, value in record.items() if key not in {"revision", "metadata"}},
+            **{key: value for key, value in record.items() if key != "metadata"},
+            "background": metadata.get("background", False),
+            **{key: metadata[key] for key in ("memory_project", "memory_count", "memory_total", "memory_sources")
+               if key in metadata},
             "format_version": workflow.get("format_version", 2),
             "awaiting_gate": gate or None, "gate_id": gate.get("node_id"),
             "prompt_summary": gate.get("prompt_summary"), "preview": gate.get("preview"),
@@ -609,13 +617,21 @@ class SessionRuntime:
         with self._claim_lock:
             if self._shutting_down:
                 raise ConflictError("The workflow worker is shutting down.")
+            if self._expected_revision is not None and record.get("revision") != self._expected_revision:
+                raise ConflictError("Session changed before dispatch. Fetch its current state.")
             record["metadata"].update(
-                self._worker, worker_instance=self._worker_instance,
+                self._worker, worker_instance=self._worker_instance, background=self._background_receipt is not None,
+                task_mode="independent" if self._background_receipt is not None else "safe",
                 started_at=datetime.now(UTC).isoformat(timespec="milliseconds"), finished_at=None,
             )
             if "revision" not in record:
-                return self.store.create_v3_session(record)
-            return self.store.update_v3_session(self._safe(record), expected_revision=record["revision"])
+                claimed = self.store.create_v3_session(record)
+            else:
+                claimed = self.store.update_v3_session(self._safe(record), expected_revision=record["revision"])
+            # Acknowledge only after SQLite commits the worker identity and consumes the gate.
+            if self._background_receipt is not None:
+                self._background_receipt(self._public(claimed))
+            return claimed
 
     def _check_worker_is_running(self):
         with self._claim_lock:
@@ -629,10 +645,14 @@ class SessionRuntime:
                 return None
             raise KeyError(f"Unknown thread: {self._safe(thread_id)}")
         entries = self._safe(thread["entries"])
-        return _bounded_reference(
+        excerpts = [
             _reference_excerpt(entry["user_message"], entry["summary"], entry["deliverables"])
             for entry in entries
-        )
+        ]
+        # Recent real turns take priority. Archived text never supplies the current input or a gate decision.
+        if thread.get("history_reference") and len(excerpts) < _CONTEXT_TURNS:
+            excerpts.extend(self._safe(thread["history_reference"]["excerpts"])[:_CONTEXT_TURNS - len(excerpts)])
+        return _bounded_reference(excerpts)
 
     def _harness(self, harness):
         return self._safe(require_text(harness, "harness"))[:64]
@@ -654,6 +674,7 @@ class SessionRuntime:
             "summary": _excerpt(summary, 640), "deliverables": deliverables,
         }
 
+    @route_scope()
     def _finish(self, record, execute):
         token = self._active_run.set({
             "session_id": record["session_id"],
@@ -661,8 +682,10 @@ class SessionRuntime:
             "flow_name": record["workflow_snapshot"].get("name") or record["flow_id"],
             "revision": record["revision"],
         })
+        control = None
         try:
-            result = execute()
+            with task_control.running_task(self.store, record) as control:
+                result = execute()
         except (KeyboardInterrupt, SystemExit):
             self._stop_session(record, status="interrupted", reason=_SHUTDOWN_REASON, stopped_at=datetime.now(UTC))
             raise
@@ -680,6 +703,10 @@ class SessionRuntime:
                 if record["checkpoint"]:
                     record["checkpoint"].pop("failed_node", None)
                 record.update(status="failed", checkpoint_id=None)
+            if control and control.reason:
+                state = "cancelled" if control.cancelled else "interrupted"
+                saved, _ = self._stop_session(record, status=state, reason=control.reason, stopped_at=datetime.now(UTC))
+                return self._public(saved)
             saved, _ = self._stop_session(record, status="failed", reason=message, stopped_at=datetime.now(UTC))
             if saved["status"] in {"cancelled", "interrupted"}:
                 return self._public(saved)
@@ -725,17 +752,26 @@ class SessionRuntime:
         if workflow.get("format_version") == 3:
             metadata = record["metadata"]
             history = [] if metadata.get("thread_id") or "continuation_context" in metadata else metadata["history"][:-1]
+            shared = metadata.get("thread_context")
+            continuation = metadata.get("continuation_context")
+            # Keep the same node opt-outs and reference-only prompt budget. Earlier
+            # turns rank ahead of extra project notes when space is tight.
+            if notes := metadata.get("memory_references"):
+                if shared is not None:
+                    shared = [*shared, *notes]
+                else:
+                    continuation = [*(continuation or []), *notes]
             return self.executor.run(
                 workflow, user_input, model_overrides=overrides,
                 workdir=metadata["workdir"], history=history, project_id=metadata.get("project_id"),
-                flow_id=record["flow_id"], thread_context=metadata.get("thread_context"),
-                continuation_context=metadata.get("continuation_context"),
+                flow_id=record["flow_id"], thread_context=shared,
+                continuation_context=continuation,
                 continuation_feedback=metadata.get("continuation_feedback"),
             )
         return self._run_legacy(record, user_input, overrides)
 
     def start_session(self, flow_ref, user_input, *, model_overrides=None, workdir=None, project_id=None,
-                      thread_id=None, harness=None):
+                      thread_id=None, harness=None, memory_project=None):
         thread_metadata = {}
         if harness is not None or thread_id is not None:
             thread_metadata["harness"] = self._harness("Workbench" if harness is None else harness)
@@ -779,6 +815,8 @@ class SessionRuntime:
             workdir = self._safe(resolved_workdir)
             if explicit_workdir and workdir != resolved_workdir:
                 raise ValueError("workdir must not contain stored credentials.")
+        if memory_project is not None:
+            thread_metadata.update(self._safe(project_references(self.store, workflow, memory_project, user_input)))
         self._recover_sessions()
         record = self._claim({
             "session_id": uuid4().hex, "workflow_snapshot": workflow, "flow_id": flow_id,
@@ -792,7 +830,7 @@ class SessionRuntime:
         return self._finish(record, lambda: self._run(record, user_input, overrides))
 
     def resume_session(self, session_id, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None,
-                       approval_preview_check=None):
+                       approval_preview_check=None, harness=None):
         if decision not in DECISIONS:
             raise ValueError("decision must be approve, reject, or revise")
         record = self._get(session_id)
@@ -830,6 +868,8 @@ class SessionRuntime:
                     require_workspace_model_workdir=(self.executor.model_runner is None),
                 ):
                     approval_options["approval_dir"] = self.registry.path.resolve().parent / ".agentbridge-approvals"
+            if harness is not None:
+                record["metadata"]["harness"] = self._harness(harness)
             pending_id = record["checkpoint_id"]
             record["metadata"].setdefault("gate_decisions", []).append({
                 "checkpoint_id": pending_id, "gate_id": gate["node_id"],
@@ -841,7 +881,7 @@ class SessionRuntime:
                     user_input=user_input, model_overrides=overrides, **approval_options,
                 )
         elif record["status"] in {"completed", "partial"} and checkpoint_id is None and decision == "approve" and _new_input(user_input):
-            return self._continue(record, user_input, model_overrides, legacy_resume=True)
+            return self._continue(record, user_input, model_overrides, harness=harness, legacy_resume=True)
         else:
             raise ConflictError("Session has no open checkpoint. A completed session requires fresh input for another turn.")
 
@@ -851,9 +891,10 @@ class SessionRuntime:
         record = self._claim(record)
         return self._finish(record, execute)
 
-    def continue_session(self, session_id, *, user_input, model_overrides=None, harness=None):
+    def continue_session(self, session_id, *, user_input, model_overrides=None, harness=None, memory_project=None):
         """Run a fresh turn with this session's workflow snapshot and a new context snapshot."""
-        return self._continue(self._get(session_id), user_input, model_overrides, harness=harness)
+        return self._continue(self._get(session_id), user_input, model_overrides, harness=harness,
+                              memory_project=memory_project)
 
     @staticmethod
     def _revision_feedback(record):
@@ -870,7 +911,7 @@ class SessionRuntime:
                 return {**decision, "source_turn": metadata["turn"]}
         return None
 
-    def _continue(self, record, user_input, model_overrides, *, harness=None, legacy_resume=False):
+    def _continue(self, record, user_input, model_overrides, *, harness=None, legacy_resume=False, memory_project=None):
         if record["status"] not in _CONTINUABLE_STATUSES:
             raise ConflictError("Only completed, partial, or revision-requested sessions can start another turn.")
         user_input = self._safe(user_input)
@@ -907,17 +948,21 @@ class SessionRuntime:
                 summary, deliverables = _output_details(turn["final_response"])
                 excerpts.append(_reference_excerpt(turn["user_message"], summary, deliverables))
             metadata["continuation_context"] = _bounded_reference(excerpts)
+        for key in ("memory_project", "memory_count", "memory_total", "memory_sources", "memory_references"):
+            metadata.pop(key, None)
+        if memory_project is not None:
+            metadata.update(self._safe(project_references(self.store, workflow, memory_project, user_input)))
         metadata["turn"] += 1
         metadata["history"].append({"user_message": user_input})
         record.update(status="running", checkpoint_id=None, checkpoint=None, trace=[], active_bindings={}, output=None)
         record = self._claim(record)
         return self._finish(record, lambda: self._run(record, user_input, overrides))
 
-    def retry_session(self, session_id, *, model_overrides=None, user_input=""):
+    def retry_session(self, session_id, *, model_overrides=None, user_input="", harness=None):
         """Retry a failed V3 session from its failed node without re-running completed nodes."""
         record = self._get(session_id)
         workflow, checkpoint = record["workflow_snapshot"], record["checkpoint"]
-        if record["status"] != "failed" or workflow.get("format_version") != 3:
+        if record["status"] not in {"failed", "interrupted"} or workflow.get("format_version") != 3:
             raise ConflictError("Only a failed V3 session can be retried from its failed node.")
         try:
             self.executor.validate_checkpoint(workflow, checkpoint, allow_failed=True)
@@ -931,6 +976,8 @@ class SessionRuntime:
                 raise ConflictError("The retry workdir no longer resolves to the bound directory.")
         overrides = self._model_overrides(workflow, model_overrides)
         note = self._safe(user_input or "")
+        if harness is not None:
+            record["metadata"]["harness"] = self._harness(harness)
         record["metadata"].pop("error_message", None)
         record.update(status="running", checkpoint_id=None)
         record = self._claim(record)
@@ -969,6 +1016,7 @@ class SessionRuntime:
             self.store.update_conversation_workflow(conversation_id, workflow)
         run_store = _LegacyRunStore(self.store, extra_cards, record["revision"])
         runner = WorkflowExecutor(run_store, self.adapter_registry, sanitize=lambda turn, cards: self._safe(turn, *cards))
+        task_control.check(force=True)
         turn = runner.run_turn(
             conversation_id, user_input, flow_id=record["flow_id"], thread_context=metadata.get("thread_context"),
             continuation_context=metadata.get("continuation_context"),
@@ -978,6 +1026,7 @@ class SessionRuntime:
             metric_flow_name=metadata.get("flow_name") or record["workflow_snapshot"].get("name") or record["flow_id"],
             effort_overrides=effort_overrides, before_external_node=self._check_worker_is_running,
         )
+        task_control.check(force=True)
         return {
             "status": turn["status"], "checkpoint_id": None, "checkpoint": {"model_overrides": overrides},
             "trace": turn["node_runs"], "active_bindings": {}, "output": turn["final_response"],

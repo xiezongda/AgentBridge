@@ -21,9 +21,13 @@ import subprocess
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.parse import urlsplit
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+
+from . import task_control
 
 from .models import _validate_base_url
+from .network_recovery import ROUTE_CHECK_S, guard_for
 from .telemetry import normalize_usage
 
 
@@ -775,12 +779,30 @@ class _WindowsJobAccounting(ctypes.Structure):
     ]
 
 
+class _WindowsJobLimits(ctypes.Structure):
+    # JOBOBJECT_EXTENDED_LIMIT_INFORMATION (winnt.h). Only LimitFlags is set.
+    _fields_ = [
+        ("cpu_limits", ctypes.c_int64 * 2),
+        ("flags", wintypes.DWORD),
+        ("working_set", ctypes.c_size_t * 2),
+        ("active_limit", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t),
+        ("priority", wintypes.DWORD),
+        ("scheduling", wintypes.DWORD),
+        ("io", ctypes.c_uint64 * 6),
+        ("memory", ctypes.c_size_t * 4),
+    ]
+
+
 def _windows_job_api():
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     for name, result, arguments in (
         ("CreateJobObjectW", wintypes.HANDLE, (ctypes.c_void_p, wintypes.LPCWSTR)),
         ("AssignProcessToJobObject", wintypes.BOOL, (wintypes.HANDLE, wintypes.HANDLE)),
         ("TerminateJobObject", wintypes.BOOL, (wintypes.HANDLE, wintypes.UINT)),
+        ("SetInformationJobObject", wintypes.BOOL, (
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        )),
         ("QueryInformationJobObject", wintypes.BOOL, (
             wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
         )),
@@ -807,6 +829,12 @@ class _WindowsJob:
         handle = kernel.CreateJobObjectW(None, None)
         if not handle:
             return None
+        if task_control.active():
+            # If the owning worker itself is lost, Windows closes its job handle.
+            limits = _WindowsJobLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                kernel.CloseHandle(handle)
+                return None
         if not kernel.AssignProcessToJobObject(handle, int(process_handle)):
             kernel.CloseHandle(handle)
             return None
@@ -829,7 +857,7 @@ class _WindowsJob:
         return False
 
     def close(self):
-        # Normal completion can leave an independently launched app running.
+        # Managed job handles are private to this worker process.
         if self.handle:
             self.kernel.CloseHandle(self.handle)
             self.handle = None
@@ -839,6 +867,12 @@ def _start_process(argv, **options):
     proc = subprocess.Popen(argv, **options, **_process_group_options())
     if os.name == "nt":
         proc._workbench_job = _WindowsJob.attach(proc)
+        if task_control.active() and proc._workbench_job is None:
+            _kill_process_tree(proc, time.monotonic() + _PROCESS_CLEANUP_S)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
+            raise RuntimeError("无法将任务子进程纳入工作台管理，已请求停止。")
     return proc
 
 
@@ -945,6 +979,8 @@ class _Invocation:
         self.last_reported_usage = {}
         self.recovering = False
         self.failed_attempt = None
+        self.guard = None
+        self.tool_seen = False
 
     def emit(self, event, **details):
         _notify(self.on_recovery, {"event": event, "provider": self.provider, "attempt": self.attempt, **details})
@@ -964,6 +1000,11 @@ class _Invocation:
         return remaining
 
     def start_attempt(self):
+        task_control.check(force=True)
+        if self.attempt:
+            task_control.boundary()
+        if self.guard:
+            self.guard.check(force=True)
         self.require_time()
         if self.attempt >= self.max_attempts:
             raise RuntimeError(f"{self.provider} model attempt limit reached")
@@ -1009,7 +1050,13 @@ class _Invocation:
         self.recovering = True
         self.emit("retry_scheduled", reason=reason, delay_s=delay)
         if delay:
-            time.sleep(delay)
+            if self.guard:
+                end = time.monotonic() + delay
+                while time.monotonic() < end:
+                    self.guard.check()
+                    task_control.delay(max(0, min(ROUTE_CHECK_S, end-time.monotonic())))
+            else:
+                task_control.delay(delay)
         self.require_time()
 
     def finish(self, result):
@@ -1064,7 +1111,8 @@ def _http_usage(body, is_openai):
 class _HttpExchange:
     """Bound an entire HTTP exchange, including slowly arriving headers or body."""
 
-    def __init__(self):
+    def __init__(self, guard=None):
+        self.guard = guard
         self.cancelled = False
         self.sock = None
         self.lock = threading.Lock()
@@ -1107,9 +1155,18 @@ class _HttpExchange:
             def https_open(self, request):
                 return self.do_open(Secure, request, context=self._context)
 
-        return build_opener(_NoProviderRedirects, PlainHandler(), SecureHandler())
+        handlers = [ProxyHandler({})] if self.guard else []
+        return build_opener(_NoProviderRedirects, *handlers, PlainHandler(), SecureHandler())
 
     def run(self, request, *, deadline, read_json):
+        task_control.check(force=True)
+        if self.guard:
+            route = self.guard.launching() if read_json else self.guard.check(force=True)
+            # Never consult NO_PROXY or inherit a bypass for a protected remote service.
+            request = Request(request.full_url, data=request.data, headers=request.headers.copy(),
+                              method=request.get_method())
+            request.set_proxy(urlsplit(route.proxy_url).netloc, "http")
+            task_control.check(force=True)
         completed = threading.Event()
         body = None
         failure = None
@@ -1145,9 +1202,20 @@ class _HttpExchange:
 
         worker = threading.Thread(target=exchange, daemon=True)
         worker.start()
-        if not completed.wait(max(0, deadline - time.monotonic())):
+        try:
+            while True:
+                remaining = max(0, deadline - time.monotonic())
+                interval = min(task_control.POLL_S, remaining) if task_control.active() or self.guard else remaining
+                if completed.wait(interval):
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                task_control.check(force=True)
+                if self.guard:
+                    self.guard.check()
+        except BaseException:
             self.cancel()
-            raise TimeoutError
+            raise
         return body, failure
 
 
@@ -1157,7 +1225,7 @@ def _http_exchange(request, invocation, *, read_json, limit=None):
         deadline = min(deadline, time.monotonic() + limit)
     provider = invocation.provider
     try:
-        body, failure = _HttpExchange().run(request, deadline=deadline, read_json=read_json)
+        body, failure = _HttpExchange(invocation.guard).run(request, deadline=deadline, read_json=read_json)
     except TimeoutError as exc:
         body, failure = None, exc
     if failure is None:
@@ -1194,6 +1262,8 @@ def _http_exchange(request, invocation, *, read_json, limit=None):
 
 
 def _wait_for_http_provider(probe, invocation, failure):
+    if invocation.guard and failure.reason in {"network", "read_timeout", "http_502", "http_503", "http_504"}:
+        invocation.guard.disconnected()
     delay = 2 ** (invocation.attempt - 1)
     invocation.defer(max(delay, failure.retry_after), failure.reason)
     while True:
@@ -1202,7 +1272,7 @@ def _wait_for_http_provider(probe, invocation, failure):
             _http_exchange(probe, invocation, read_json=False, limit=_PROBE_TIMEOUT_S)
             return
         except _HttpAttemptError as exc:
-            if exc.status in (404, 405, 501):
+            if exc.status in (404, 405, 501) or (invocation.guard and exc.status in (401, 403)):
                 # Some compatible proxies only implement the chat route.
                 return
             if not exc.transient:
@@ -1212,6 +1282,15 @@ def _wait_for_http_provider(probe, invocation, failure):
 
 
 def _wait_for_cli_provider(card, invocation, reason):
+    if invocation.guard:
+        if reason in {"network", "reconnect_stalled", "http_503"}:
+            return invocation.guard.wait_until_ready()
+        # A rate limit does not need an unpinned HEAD request to a card URL.
+        if reason == "http_429":
+            invocation.defer(2, reason)
+            invocation.guard.check(force=True)
+            return True
+        return False
     # The CLI can obtain its endpoint from user state that the Workbench cannot
     # resolve. Probe only the card's explicit endpoint (with no credentials).
     # When a network outage occurs without a verifiable endpoint to confirm
@@ -1278,7 +1357,8 @@ def _invoke_http(card, prompt, invocation):
             headers=headers,
             method="POST",
         )
-        probe = Request(base + ("/models" if is_openai else "/api/tags"), headers=headers, method="GET")
+        probe = Request(base + ("/models" if is_openai else "/api/tags"),
+                        headers={} if invocation.guard else headers, method="GET")
     except (TypeError, ValueError):
         raise RuntimeError(f"{provider} request failed or returned invalid JSON") from None
     while True:
@@ -1311,16 +1391,20 @@ def _invoke_http(card, prompt, invocation):
 class AdapterRegistry:
     """Invoke providers, with injectable CLI runners for offline use."""
 
-    def __init__(self, process_runner=None):
+    def __init__(self, process_runner=None, *, store=None):
+        self._store = store
         self._process_runner = process_runner
         self._cli_process_lock = threading.RLock()
         self._active_cli_processes = set()
         self._cli_shutting_down = False
 
-    def _start_cli_process(self, argv, **options):
+    def _start_cli_process(self, argv, *, guard=None, **options):
         with self._cli_process_lock:
             if self._cli_shutting_down:
                 raise RuntimeError("Model CLI adapter is shutting down")
+            if guard:
+                options["env"] = guard.environment()
+            task_control.check(force=True)
             proc = _start_process(argv, **options)
             self._active_cli_processes.add(proc)
             return proc
@@ -1341,7 +1425,7 @@ class AdapterRegistry:
             for proc in self._active_cli_processes:
                 _kill_process_tree(proc, deadline)
 
-    def _run_process(self, argv, *, input_text, timeout_s, workdir, node_id, deadline):
+    def _run_process(self, argv, *, input_text, timeout_s, workdir, node_id, deadline, guard=None):
         options = {
             "input": input_text,
             "timeout": timeout_s,
@@ -1353,20 +1437,31 @@ class AdapterRegistry:
             "shell": False,
         }
         if self._process_runner is None or self._process_runner is subprocess.run:
+            guard_options = {"guard": guard} if guard else {}
             cleanup_start = _cleanup_start(deadline)
             proc = self._start_cli_process(
                 argv, cwd=workdir, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace",
+                text=True, encoding="utf-8", errors="replace", **guard_options,
             )
             try:
                 if input_text is not None:
                     # On Windows communicate() writes stdin before enforcing its timeout.
                     stdin, proc.stdin = proc.stdin, None
                     threading.Thread(target=_write_process_stdin, args=(stdin, input_text), daemon=True).start()
-                stdout, stderr = proc.communicate(
-                    timeout=max(0, cleanup_start - time.monotonic()),
-                )
+                while True:
+                    remaining = max(0, cleanup_start - time.monotonic())
+                    try:
+                        interval = task_control.POLL_S if task_control.active() else ROUTE_CHECK_S
+                        watch = task_control.active() or guard is not None
+                        stdout, stderr = proc.communicate(timeout=min(remaining, interval) if watch else remaining)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not watch or time.monotonic() >= cleanup_start:
+                            raise
+                        task_control.check(force=True)
+                        if guard:
+                            guard.check()
                 if proc.returncode:
                     _kill_process_tree(proc, min(deadline, time.monotonic() + _PROCESS_CLEANUP_S))
             except subprocess.TimeoutExpired as exc:
@@ -1378,7 +1473,7 @@ class AdapterRegistry:
                         except subprocess.TimeoutExpired:
                             pass
                 raise
-            except (KeyboardInterrupt, SystemExit):
+            except (RuntimeError, KeyboardInterrupt, SystemExit):
                 _kill_process_tree(proc, time.monotonic() + _PROCESS_CLEANUP_S)
                 raise
             finally:
@@ -1387,6 +1482,8 @@ class AdapterRegistry:
 
         # Test runners can declare just the process inputs they need, using seconds.
         runner = self._process_runner
+        if guard:
+            guard.launching()
         try:
             parameters = list(inspect.signature(runner).parameters.values())
         except (TypeError, ValueError):
@@ -1439,11 +1536,15 @@ class AdapterRegistry:
             "errors": "replace",
             "shell": False,
         }
+        if invocation.guard:
+            kwargs["guard"] = invocation.guard
         cleanup_start = _cleanup_start(invocation.deadline)
         proc = self._start_cli_process(argv, **kwargs)
         try:
             return self._monitor_codex(proc, argv[0], input_text, invocation, cleanup_start)
-        except (KeyboardInterrupt, SystemExit):
+        except _CodexStalledError:
+            raise  # Already cleaned up by the monitor.
+        except (RuntimeError, subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit):
             _kill_process_tree(proc, time.monotonic() + _PROCESS_CLEANUP_S)
             raise
         finally:
@@ -1457,6 +1558,7 @@ class AdapterRegistry:
         open_streams = {"stdout", "stderr"}
         last_progress = time.monotonic()
         reconnect_since = None
+        guard = invocation.guard
         result_seen = False
         terminal_error = False
         exit_time = None
@@ -1491,17 +1593,27 @@ class AdapterRegistry:
                 reconnect_since = None
             if reason in ("reconnect", "network") and not result_seen and not terminal_error and reconnect_since is None:
                 reconnect_since = time.monotonic()
-                invocation.recovering = True
-                invocation.emit("reconnect_wait", reason=reason)
+                if guard:
+                    guard.disconnected()
+                else:
+                    invocation.recovering = True
+                    invocation.emit("reconnect_wait", reason=reason)
             if event_type in {"thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed"} and report is None:
                 last_progress = time.monotonic()
                 reconnect_since = None
+                # Local lifecycle and tool events are not proof of upstream recovery.
+                item = event.get("item")
+                if guard and (event_type == "turn.completed" or (
+                    isinstance(item, Mapping) and item.get("type") in {"agent_message", "reasoning"}
+                    and item.get("text")
+                )):
+                    guard.progressed()
                 if event_type == "turn.completed":
                     result_seen = True
                 if event_type == "turn.started":
                     result_seen = False
-                item = event.get("item")
                 if isinstance(item, Mapping) and item.get("type") in _CODEX_TOOL_TYPES:
+                    invocation.tool_seen = True
                     item_id = str(item.get("id") or item.get("type"))
                     if event_type == "item.completed":
                         active_tools.discard(item_id)
@@ -1519,6 +1631,8 @@ class AdapterRegistry:
             if report is None and usage_progressed:
                 last_progress = time.monotonic()
                 reconnect_since = None
+                if guard:
+                    guard.progressed()
             invocation.report_usage(current_total)
 
         threading.Thread(target=_write_process_stdin, args=(proc.stdin, input_text), daemon=True).start()
@@ -1526,6 +1640,9 @@ class AdapterRegistry:
             threading.Thread(target=_read_stream, args=(name,), daemon=True).start()
 
         while True:
+            task_control.check()
+            if guard and time.monotonic() < cleanup_start:
+                guard.check()
             now = time.monotonic()
             if proc.poll() is not None:
                 if not open_streams:
@@ -1543,7 +1660,7 @@ class AdapterRegistry:
                 reason = "deadline"
             elif exit_time is not None and now - exit_time >= _PROCESS_CLEANUP_S:
                 reason = "process_pipes_stalled"
-            elif reconnect_since is not None and now - reconnect_since >= _CODEX_RECONNECT_GRACE_S:
+            elif not guard and reconnect_since is not None and now - reconnect_since >= _CODEX_RECONNECT_GRACE_S:
                 reason = "reconnect_stalled"
             elif not terminal_error and not result_seen and now - last_progress >= idle_limit:
                 reason = "tool_stalled" if active_tools else "thinking_stalled"
@@ -1587,6 +1704,7 @@ class AdapterRegistry:
         if workdir and os.fspath(workdir) != ".":
             workdir = os.path.abspath(workdir)
         try:
+            invocation.guard = guard_for(self._store, invocation, card)
             if invocation.provider in ("openai_compat", "ollama"):
                 result = _invoke_http(card, prompt, invocation)
             elif invocation.provider == "agy_cli":
@@ -1597,6 +1715,8 @@ class AdapterRegistry:
                 result = self._invoke_codex(card, prompt, effort, sandbox_mode, workdir, node_id, invocation)
             else:
                 raise ValueError(f"Unsupported model provider: {invocation.provider}")
+            if invocation.guard:
+                invocation.guard.check(force=True)
             return invocation.finish(result)
         except Exception as exc:
             exc.usage = invocation.usage()
@@ -1697,6 +1817,7 @@ class AdapterRegistry:
                 has_attempt = invocation.can_retry(reason)
                 if (
                     not has_attempt or not can_replay or reason == "deadline"
+                    or (invocation.guard and invocation.tool_seen)
                     or not getattr(exc, "safe_restart", _codex_replay_is_safe(stdout))
                 ):
                     raise
@@ -1720,7 +1841,7 @@ class AdapterRegistry:
             else:
                 result = self._run_process(
                     argv, input_text=input_text, timeout_s=invocation.require_time(), workdir=workdir or None,
-                    node_id=node_id, deadline=invocation.deadline,
+                    node_id=node_id, deadline=invocation.deadline, guard=invocation.guard,
                 )
         except _CodexStalledError:
             raise
@@ -1754,6 +1875,12 @@ class AdapterRegistry:
             returncode = result.returncode
             stdout = result.stdout
             stderr = result.stderr
+        if invocation.guard and provider == "codex_cli":
+            for line in _as_text(stdout).splitlines():
+                item = _json_object(line).get("item")
+                if isinstance(item, Mapping) and item.get("type") in _CODEX_TOOL_TYPES:
+                    invocation.tool_seen = True
+                    break
         if agy_stream_input:
             if returncode and _AGY_UNSUPPORTED_STDIN_RE.search(_as_text(stderr)):
                 raise ValueError("AGY CLI does not support stdin stream-json transport for oversized prompts")

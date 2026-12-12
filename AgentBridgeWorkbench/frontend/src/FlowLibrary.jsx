@@ -334,7 +334,7 @@ export function ProjectFlowBindings({ flows, models, selectedFlow, bindings, onS
 
   return <form className="v3-card" id="project-flow-binding" aria-busy={busy} onSubmit={save}>
     <h2>新建项目绑定流程</h2>
-    <label>项目 ID<input required value={projectId} disabled={busy} placeholder="例如 paper_demo"
+    <label>项目 ID<input required value={projectId} disabled={busy} placeholder="例如 my_project"
       onChange={(event) => setProjectId(event.target.value)} /></label>
     <label>绑定流程<select required value={selected?.id ?? ''} disabled={busy || !flows.length} onChange={(event) => setFlowId(event.target.value)}>
       {!flows.length && <option value="">暂无可绑定流程</option>}

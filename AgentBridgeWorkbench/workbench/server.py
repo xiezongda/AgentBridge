@@ -5,13 +5,19 @@ import logging
 import mimetypes
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .adapters import AdapterRegistry
+from . import task_control
+from .setup_api import LocalSetup
+from .network_recovery import describe_settings, save_settings
 from .executor import WorkflowExecutor
 from .graph import validate_workflow
+from .history_api import history_path, read_history
+from .workflow_requests import submit
 from .models import environment_info, redact_model_card
 from .registry_sync import SharedRegistryBridge
 from .session_runtime import SessionRuntime
@@ -27,9 +33,11 @@ class _WorkbenchServer(ThreadingHTTPServer):
         tool_plugins,
     ):
         self.store = store
+        self.history_path = history_path(store) if isinstance(store, WorkbenchStore) else None
         self.static_dir = static_dir
         self.adapter_registry = adapter_registry
         self.registry = registry
+        self.clients = task_control.WebClients()
         self._model_library_lock = Lock()
         self.executor = WorkflowExecutor(store, adapter_registry, sanitize=self.redact)
         self.runtime = SessionRuntime(
@@ -37,6 +45,7 @@ class _WorkbenchServer(ThreadingHTTPServer):
             model_runner=model_runner, tool_runner=tool_runner, tool_plugins=tool_plugins,
         )
         super().__init__(address, _Handler)
+        self.setup = LocalSetup(self)
 
     def redact(self, value, captured_cards=(), *, redact_keys=True):
         return self.registry.redact_secrets(
@@ -63,6 +72,8 @@ class _WorkbenchServer(ThreadingHTTPServer):
 
     def server_close(self):
         try:
+            if hasattr(self, "setup"):
+                self.setup.close()
             self.runtime.interrupt_owned_sessions()
         finally:
             try:
@@ -72,11 +83,16 @@ class _WorkbenchServer(ThreadingHTTPServer):
 
 
 class _Handler(BaseHTTPRequestHandler):
+    _history_request = False
+
     def _json(self, value, status=HTTPStatus.OK):
         body = json.dumps(self.server.redact(value), ensure_ascii=False, allow_nan=False).encode("utf-8")
         self._respond(status, body, "application/json; charset=utf-8")
 
     def log_message(self, format, *args):
+        # Even rejected history URLs can contain private search terms.
+        if self._history_request:
+            return
         super().log_message("%s", self.server.redact(format % args))
 
     def send_error(self, code, message=None, explain=None):
@@ -85,6 +101,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _respond(self, status, body, content_type):
         self.send_response(status)
+        if self._history_request:
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", len(body))
         self.end_headers()
@@ -385,6 +404,23 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json({"settings": plugins.update_settings(self._read_json())})
         return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
 
+    def _tasks(self, parts):
+        if not parts and self.command in {"GET", "HEAD"}:
+            return self._json({**task_control.directory(self.server.runtime),
+                               "heartbeat_timeout_s": self.server.clients.timeout})
+        if self.command == "POST" and len(parts) == 1 and parts[0] in {"control", "heartbeat", "disconnect"}:
+            if self.headers.get_content_type() != "application/json":
+                return self._json({"error": "任务操作需要 JSON。"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            data = self._read_json()
+            if parts[0] == "control":
+                return self._json(task_control.command(self.server.store, data))
+            return self._json(self.server.clients.event(data, disconnect=parts[0] == "disconnect"))
+        return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
+
+    def _submit_session(self, operation, data, session_id=None):
+        with task_control.admission(task_control.generation(self.server.store)), self.server.clients.watch(data, self.connection):
+            return submit(self.server.runtime, operation, data, session_id=session_id)
+
     def _sessions(self, parts):
         runtime = self.server.runtime
         method = self.command
@@ -392,12 +428,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(runtime.list_sessions())
         if not parts and method == "POST":
             data = self._read_json()
-            flow_ref = data.get("flow_ref", data.get("flow_id", data.get("workflow")))
-            session = runtime.start_session(
-                flow_ref, data.get("user_input", data.get("input", "")),
-                model_overrides=data.get("model_overrides"), workdir=data.get("workdir"),
-                project_id=data.get("project_id"), thread_id=data.get("thread_id"), harness=data.get("harness"),
-            )
+            session = self._submit_session("start", data)
             return self._json(session, HTTPStatus.CREATED)
         if parts == ["cleanup"] and method == "POST":
             session_id = self._read_json().get("session_id")
@@ -408,7 +439,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(runtime.cancel_session(parts[0]))
         if len(parts) == 2 and parts[1] == "resume" and method == "POST":
             data = self._read_json()
-            unexpected = data.keys() - {"decision", "checkpoint_id", "user_input", "model_overrides"}
+            unexpected = data.keys() - {"decision", "checkpoint_id", "user_input", "model_overrides",
+                                         "background", "harness", "expected_revision", "client_token"}
             if unexpected:
                 fields = ", ".join(sorted(unexpected))
                 raise ValueError(
@@ -416,26 +448,9 @@ class _Handler(BaseHTTPRequestHandler):
                     'Send new drafts with decision="revise" and put the draft text or path in user_input. '
                     "Put approval decisions in user_input when approving the displayed draft."
                 )
-            if "decision" not in data:
-                raise ValueError("An explicit decision is required to resume a session.")
-            return self._json(runtime.resume_session(
-                parts[0], decision=data["decision"],
-                checkpoint_id=data.get("checkpoint_id"), user_input=data.get("user_input", ""),
-                model_overrides=data.get("model_overrides"),
-            ))
-        if len(parts) == 2 and parts[1] == "retry" and method == "POST":
-            data = self._read_json()
-            return self._json(runtime.retry_session(
-                parts[0],
-                model_overrides=data.get("model_overrides"),
-                user_input=data.get("user_input", ""),
-            ))
-        if len(parts) == 2 and parts[1] == "continue" and method == "POST":
-            data = self._read_json()
-            return self._json(runtime.continue_session(
-                parts[0], user_input=data.get("user_input", data.get("input")),
-                model_overrides=data.get("model_overrides"), harness=data.get("harness"),
-            ))
+            return self._json(self._submit_session("resume", data, session_id=parts[0]))
+        if len(parts) == 2 and parts[1] in {"retry", "continue"} and method == "POST":
+            return self._json(self._submit_session(parts[1], self._read_json(), session_id=parts[0]))
         return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
 
     def _conversations(self, parts):
@@ -489,6 +504,68 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json({**restored, "turns": store.list_turns(conv_id)})
         return self._json({"error": "API route not found."}, HTTPStatus.NOT_FOUND)
 
+    def _reject_history(self, reason, status):
+        self._json({"error": reason}, status)
+        # On Windows, closing with unread POST bytes can reset the connection
+        # before the client gets the error. Discard the body without decoding it.
+        try:
+            remaining = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return
+        while remaining > 0:
+            block = self.rfile.read(min(remaining, 65536))
+            if not block:
+                break
+            remaining -= len(block)
+
+    def _setup(self):
+        port = self.server.server_port
+        hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost", "[::1]")}
+        if port == 80:
+            hosts.update({"127.0.0.1", "localhost", "[::1]"})
+        if (not ip_address(self.client_address[0]).is_loopback
+                or len(self.headers.get_all("Host", [])) != 1 or self.headers.get("Host", "").lower() not in hosts
+                or len(self.headers.get_all("Origin", [])) > 1 or not self._same_origin()):
+            return self._reject_history("仅允许本机工作台访问初始化向导。", HTTPStatus.FORBIDDEN)
+        if self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                return self._reject_history("初始化设置仅支持 JSON。", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            data = self._read_json()
+            with self.server._model_library_lock:
+                self.server.setup.save(data)
+        elif self.command not in {"GET", "HEAD"}:
+            return self._reject_history("请使用 GET 或 POST。", HTTPStatus.METHOD_NOT_ALLOWED)
+        return self._json(self.server.setup.describe())
+
+    def _history(self, parts):
+        if self.command != "POST":
+            return self._reject_history("历史查询仅支持 POST。", HTTPStatus.METHOD_NOT_ALLOWED)
+        port = self.server.server_port
+        hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost", "[::1]")}
+        if port == 80:
+            hosts.update({"127.0.0.1", "localhost", "[::1]"})
+        if (
+            not ip_address(self.client_address[0]).is_loopback
+            or len(self.headers.get_all("Host", [])) != 1
+            or self.headers.get("Host", "").lower() not in hosts
+            or len(self.headers.get_all("Origin", [])) > 1
+            or not self._same_origin()
+            or self.headers.get_all("X-AgentBridge-History") != ["1"]
+        ):
+            return self._reject_history("仅允许本机工作台访问历史记录。", HTTPStatus.FORBIDDEN)
+        if self.headers.get_content_type() != "application/json":
+            return self._reject_history("历史查询仅支持 JSON。", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+        if urlsplit(self.path).query:
+            return self._reject_history("请通过请求正文提交查询。", HTTPStatus.BAD_REQUEST)
+        try:
+            data = self._read_json()
+        except (ValueError, OverflowError, RecursionError):
+            return self._json({"error": "历史查询格式错误。"}, HTTPStatus.BAD_REQUEST)
+        if parts == ["review"] and data.get("text") != self.server.redact(data.get("text")):
+            return self._json({"error": "请先删除记忆中的凭据。"}, HTTPStatus.BAD_REQUEST)
+        result, status = read_history(self.server.history_path, parts, data)
+        return self._json(result, status)
+
     def _cross_origin_error(self):
         return self._json({"error": "Cross-origin requests are disabled for this route."}, HTTPStatus.FORBIDDEN)
 
@@ -500,12 +577,18 @@ class _Handler(BaseHTTPRequestHandler):
         if parts == ["environment"] and method in ("GET", "HEAD"):
             return self._json(environment_info())
         resource = parts[0] if parts else None
+        if parts == ["setup"]:
+            self._history_request = True
+            return self._setup()
+        if resource == "history":
+            self._history_request = True
+            return self._history(parts[1:])
         read_request = method in ("GET", "HEAD")
         protected_read = read_request and (
-            resource in {"sessions", "conversations"}
+            resource in {"sessions", "conversations", "network-recovery", "tasks"}
             or parts[:2] in (["v3", "groups"], ["v3", "metrics"], ["v3", "threads"])
         )
-        protected_write = not read_request and resource in {"models", "registry", "v3", "sessions", "tools"}
+        protected_write = not read_request and resource in {"models", "registry", "v3", "sessions", "tools", "network-recovery", "tasks"}
         if (protected_read or protected_write) and not self._same_origin():
             try:
                 remaining = int(self.headers.get("Content-Length", "0"))
@@ -518,6 +601,14 @@ class _Handler(BaseHTTPRequestHandler):
                     break
                 remaining -= len(chunk)
             return self._cross_origin_error()
+        if parts and parts[0] == "tasks":
+            return self._tasks(parts[1:])
+        if parts == ["network-recovery"] and method in {"GET", "HEAD", "PUT"}:
+            if method == "PUT":
+                if self.headers.get_content_type() != "application/json":
+                    return self._json({"error": "重连设置需要 JSON。"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                save_settings(store, self._read_json())
+            return self._json(describe_settings(store))
         if parts and parts[0] == "registry":
             return self._shared_registry(parts[1:])
         if parts and parts[0] == "v3":
@@ -630,7 +721,7 @@ def create_server(
     try:
         static_root = Path(static_dir if static_dir is not None else DEFAULT_STATIC_DIR).resolve()
         if adapter_registry is None:
-            adapter_registry = AdapterRegistry()
+            adapter_registry = AdapterRegistry(store=store)
         if registry is None:
             registry = registry_bridge
         if registry is None:

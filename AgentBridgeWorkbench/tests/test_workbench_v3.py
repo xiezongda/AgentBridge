@@ -188,7 +188,7 @@ class WorkbenchV3Tests(unittest.TestCase):
             expected_v3 = {"zotero_v3_gated", "zotero_obsidian_live", "research_project_flow",
                            "research_project_dual_audit_flow",
                            "engineering_build_flow", "engineering_build_astra_first_flow",
-                           "paper_style_profile_flow", compiled_id}
+                           "paper_style_profile_flow", "neon_understand_dispatch_flow", compiled_id}
             status, legacy = http_json(base, "/api/templates")
             self.assertEqual(status, 200)
             self.assertEqual(legacy["templates"], store.list_templates())
@@ -813,6 +813,10 @@ console.log(JSON.stringify({binding, legacyIds, v3Ids}));
         modules = list((ROOT / "workbench").glob("*.py")) + [
             ROOT / name for name in ("mcp_server.py", "run_workbench.py", "run_flow.py")
         ]
+        # The optional local watcher shares the importers with the standalone CLI.
+        history_scripts = {"history_watch", "history_sync", "history_store", "history_codex",
+                           "history_antigravity", "audit_antigravity_transcripts"}
+        modules.extend(ROOT / "scripts" / (name + ".py") for name in history_scripts)
         for path in modules:
             source = path.read_text(encoding="utf-8")
             self.assertIsNone(patterns.search(source), path.name)
@@ -823,6 +827,12 @@ console.log(JSON.stringify({binding, legacyIds, v3Ids}));
                 elif isinstance(node, ast.ImportFrom) and not node.level:
                     imports = [node.module]
                 for name in imports:
+                    if name in {"scripts", "scripts.history_watch", "scripts.history_sync", "scripts.history_store"}:
+                        if name == "scripts":
+                            self.assertTrue(all(alias.name in history_scripts for alias in node.names))
+                        continue
+                    if path.parent.name == "scripts" and name in history_scripts:
+                        continue  # Standalone invocation of the same local modules.
                     self.assertIn(name.split(".")[0], sys.stdlib_module_names | {"workbench"})
         for path in (ROOT / "frontend" / "src").glob("*"):
             self.assertIsNone(patterns.search(path.read_text(encoding="utf-8")), path.name)

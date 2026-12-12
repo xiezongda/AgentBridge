@@ -32,6 +32,7 @@ ZOTERO = "zotero_obsidian_live"
 RESEARCH = "research_project_flow"
 ENGINEERING = "engineering_build_flow"
 ENGINEERING_ASTRA_FIRST = "engineering_build_astra_first_flow"
+NEON_DISPATCH = "neon_understand_dispatch_flow"
 RUN_ID = "a123bc"
 INTENT = {
     "name": "Summarize a review", "goal": "Assemble a traceable review summary",
@@ -256,7 +257,7 @@ class Phase3Tests(unittest.TestCase):
 
     def test_05_seeded_flows_validate_and_legacy_catalog_stays_legacy(self):
         expected = {"zotero_v3_gated", ZOTERO, RESEARCH, "research_project_dual_audit_flow",
-                    ENGINEERING, ENGINEERING_ASTRA_FIRST, "paper_style_profile_flow"}
+                    ENGINEERING, ENGINEERING_ASTRA_FIRST, NEON_DISPATCH, "paper_style_profile_flow"}
         flows = SessionRuntime(self.store, self.registry).list_flows()
         self.assertEqual({flow["id"] for flow in flows if flow["format_version"] == 3}, expected)
         self.assertEqual({flow["id"] for flow in self.store.list_templates()}, {
@@ -747,6 +748,7 @@ class Phase3Tests(unittest.TestCase):
                 ENGINEERING: [groups["工程构建"]],
                 ENGINEERING_ASTRA_FIRST: [groups["工程构建"]],
                 "paper_style_profile_flow": [groups["科研课题"]],
+                NEON_DISPATCH: [groups["自定义"]],
                 "old_uncategorized": [groups["自定义"]], "zotero_v3_gated": [groups["文献素材"]], "direct_sol": [],
             })
             self.assertEqual(records[RESEARCH]["workflow"], research["workflow"])

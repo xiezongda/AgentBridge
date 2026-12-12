@@ -1,0 +1,117 @@
+{
+  "id": "neon_understand_dispatch_flow",
+  "format_version": 3,
+  "name": "Neon 理解需求 → Sol/Astra 执行",
+  "category": "custom",
+  "description": "Neon 先只读理解任务目标与需求，并自动判断交由 Sol（工程落地）或 Astra（科研深审）；经一次轻量人工确认后，自动分流给对应模型在工作区执行并交付结果。",
+  "workflow": {
+    "format_version": 3,
+    "name": "Neon 理解需求 → Sol/Astra 执行",
+    "category": "custom",
+    "goal": "Neon 先只读理解任务目标与需求，并自动判断交由 Sol（工程落地）或 Astra（科研深审）；经一次轻量人工确认后，自动分流给对应模型在工作区执行并交付结果。",
+    "schedule": {
+      "turn_timeout_s": 14400,
+      "max_context_chars": 120000
+    },
+    "nodes": [
+      {
+        "id": "input",
+        "type": "user_input",
+        "label": "提出任务",
+        "config": {},
+        "position": {"x": 0, "y": 120}
+      },
+      {
+        "id": "neon_understand",
+        "type": "model",
+        "label": "Neon 理解需求与分流",
+        "config": {
+          "role": "coordinator",
+          "capability_preset": "read_only",
+          "card_id": "neon",
+          "effort_override": "high",
+          "parse_wrapped_json": true,
+          "system_prompt": "先只读理解用户的任务目标、核心需求、约束条件与期望交付物（若存在工作目录，可仅做只读检查以确认上下文，不改动任何文件），并判断最适合接手干活的模型：\n- 选 \"sol\"：代码编写、脚本开发、Bug 修复、工程重构、数据处理、文档整理等工程落地与日常执行任务（默认）。\n- 选 \"astra\"：科研假设与理论推导、复杂架构或论文深度审阅、多方案权衡论证、高严谨度分析与核查任务。\n- 若用户在输入中明确指定了 Sol 或 Astra，必须严格遵循用户指定。\n\n仅输出合法 JSON 对象（不要加多余说明），包含以下字段：\n{\n  \"executor\": \"sol\" 或 \"astra\",\n  \"reason\": \"一句话说明派给该模型的理由\",\n  \"goal\": \"提炼后的核心任务目标\",\n  \"requirements\": [\"逐条列出关键需求与交付物\"],\n  \"constraints\": [\"列出硬约束、边界或需保持不变的部分\"],\n  \"execution_brief\": \"给下游执行模型的清晰行动指令（含涉及路径、步骤和验证要点）\",\n  \"open_questions\": [\"需要用户在确认门补充澄清的问题，无则为空数组\"]\n}"
+        },
+        "position": {"x": 260, "y": 120}
+      },
+      {
+        "id": "gate_confirm_brief",
+        "type": "human_gate",
+        "label": "确认需求与派单",
+        "config": {
+          "prompt": "核对 Neon 理解的任务目标、需求要点与推荐执行模型（Sol / Astra）。确认无误后点击批准开始干活（可在审批意见中补充细节或约束）；如需改派模型或调整目标，请选择修订并在新输入中说明。"
+        },
+        "position": {"x": 520, "y": 120}
+      },
+      {
+        "id": "route_executor",
+        "type": "router",
+        "label": "分流至 Sol 或 Astra",
+        "config": {
+          "field": "executor",
+          "field_type": "string",
+          "parse_wrapped_json": true,
+          "routes": {
+            "sol": "sol_execute",
+            "astra": "astra_execute"
+          },
+          "default": "sol_execute"
+        },
+        "position": {"x": 780, "y": 120}
+      },
+      {
+        "id": "sol_execute",
+        "type": "model",
+        "label": "Sol 执行任务",
+        "config": {
+          "role": "executor",
+          "capability_preset": "workspace_edit",
+          "requires_gates": ["gate_confirm_brief"],
+          "card_id": "sol",
+          "effort_override": "ultra",
+          "inputs": {
+            "request": "input",
+            "brief": "gate_confirm_brief"
+          },
+          "system_prompt": "依据用户原始需求、Neon 整理且经用户批准的任务简报，以及确认门里的补充意见（如有）完成任务。在批准的工作范围内实施改动与必要验证，最后清晰汇报交付结果、修改文件路径、验证情况与仍需注意的事项。"
+        },
+        "position": {"x": 1060, "y": 20}
+      },
+      {
+        "id": "astra_execute",
+        "type": "model",
+        "label": "Astra 执行任务",
+        "config": {
+          "role": "scientist",
+          "capability_preset": "workspace_edit",
+          "requires_gates": ["gate_confirm_brief"],
+          "card_id": "astra",
+          "effort_override": "ultra",
+          "inputs": {
+            "request": "input",
+            "brief": "gate_confirm_brief"
+          },
+          "system_prompt": "依据用户原始需求、Neon 整理且经用户批准的任务简报，以及确认门里的补充意见（如有）完成深度分析、科研计算或高严谨度实施任务。在批准的工作范围内完成产出与核查，明确区分已验证事实与推断，最后清晰汇报交付结果、涉及文件路径与核查结论。"
+        },
+        "position": {"x": 1060, "y": 220}
+      },
+      {
+        "id": "final_output",
+        "type": "final_output",
+        "label": "交付结果",
+        "config": {},
+        "position": {"x": 1340, "y": 120}
+      }
+    ],
+    "edges": [
+      {"id": "edge_1", "source": "input", "target": "neon_understand"},
+      {"id": "edge_2", "source": "neon_understand", "target": "gate_confirm_brief"},
+      {"id": "edge_3", "source": "gate_confirm_brief", "target": "route_executor"},
+      {"id": "edge_4", "source": "route_executor", "target": "sol_execute"},
+      {"id": "edge_5", "source": "route_executor", "target": "astra_execute"},
+      {"id": "edge_6", "source": "sol_execute", "target": "final_output"},
+      {"id": "edge_7", "source": "astra_execute", "target": "final_output"}
+    ]
+  }
+}

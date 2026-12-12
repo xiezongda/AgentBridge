@@ -15,6 +15,38 @@ async function request(path, { method = 'GET', body, signal } = {}) {
 
 const item = (path, id) => `${path}/${encodeURIComponent(id)}`
 const write = (path, method, body) => request(path, { method, body })
+
+// The initiating document owns the heartbeat, even when the user changes workbench panels.
+async function sessionWrite(path, data = {}) {
+  if (data.background === true || typeof window === 'undefined') return write(path, 'POST', data)
+  const client_token = crypto.randomUUID()
+  const controller = new AbortController()
+  const heartbeat = () => request('/api/tasks/heartbeat', {
+    method: 'POST', body: { client_token }, signal: controller.signal,
+  }).catch(() => {}) // The server enforces the configured loss threshold.
+  const timer = window.setInterval(heartbeat, 5000)
+  function stop() {
+    window.clearInterval(timer)
+    controller.abort()
+    window.removeEventListener('pagehide', disconnect)
+  }
+  function disconnect() {
+    stop()
+    fetch('/api/tasks/disconnect', {
+      method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_token }),
+    }).catch(() => {})
+  }
+  window.addEventListener('pagehide', disconnect)
+  try {
+    const result = write(path, 'POST', { ...data, client_token })
+    heartbeat()
+    return await result
+  } finally {
+    stop()
+  }
+}
+
 async function list(path, key, signal) {
   const payload = await request(path, { signal })
   const records = Array.isArray(payload) ? payload : payload?.[key]
@@ -22,9 +54,24 @@ async function list(path, key, signal) {
   return records
 }
 
+export async function archiveRequest(action, params, signal) {
+  const response = await fetch('/api/history/' + action, {
+    method: 'POST', cache: 'no-store', signal,
+    headers: { 'Content-Type': 'application/json', 'X-AgentBridge-History': '1' },
+    body: JSON.stringify(params),
+  })
+  const value = await response.json()
+  if (!response.ok) throw new Error(value.error || '无法访问历史库。')
+  return value
+}
+
 export const api = {
   health: () => request('/api/health'),
+  setup: (signal) => request('/api/setup', { signal }),
+  saveSetup: (data) => write('/api/setup', 'POST', data),
   environment: (signal) => request('/api/environment', { signal }),
+  networkRecovery: (signal) => request('/api/network-recovery', { signal }),
+  saveNetworkRecovery: (data) => write('/api/network-recovery', 'PUT', data),
   models: () => list('/api/models', 'models'),
   createModel: (model) => write('/api/models', 'POST', model),
   updateModel: (id, model) => write(item('/api/models', id), 'PUT', model),
@@ -89,10 +136,12 @@ export const api = {
   threads: (signal) => list('/api/v3/threads', 'threads', signal),
   thread: async (id, signal) => (await request(item('/api/v3/threads', id), { signal })).thread,
   createThread: async (data) => (await write('/api/v3/threads', 'POST', data)).thread,
+  tasks: (signal) => request('/api/tasks', { signal }),
+  controlTask: (data) => write('/api/tasks/control', 'POST', data),
   sessions: () => list('/api/sessions', 'sessions'),
   session: (id, signal) => request(item('/api/sessions', id), { signal }),
-  startSession: (data) => write('/api/sessions', 'POST', data),
-  continueSession: (id, data) => write(`${item('/api/sessions', id)}/continue`, 'POST', data),
-  resumeSession: (id, data) => write(`${item('/api/sessions', id)}/resume`, 'POST', data),
-  retrySession: (id, data) => write(`${item('/api/sessions', id)}/retry`, 'POST', data ?? {}),
+  startSession: (data) => sessionWrite('/api/sessions', data),
+  continueSession: (id, data) => sessionWrite(`${item('/api/sessions', id)}/continue`, data),
+  resumeSession: (id, data) => sessionWrite(`${item('/api/sessions', id)}/resume`, data),
+  retrySession: (id, data) => sessionWrite(`${item('/api/sessions', id)}/retry`, data ?? {}),
 }

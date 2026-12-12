@@ -441,6 +441,17 @@ class LegacyRecoveryTests(unittest.TestCase):
                          (metrics[-1]["id"], metrics[-1]["status"], metrics[-1]["total_tokens"]))
         return turn, adapter, metrics
 
+    def test_same_tick_rounding_never_extends_model_or_attempt_budget(self):
+        # The deadline crosses a binary precision boundary on this clock tick.
+        tick = 65535.002
+        self.assertGreater((tick + 1500) - tick, 1500)
+        with patch("workbench.executor.monotonic", return_value=tick):
+            turn, adapter, _ = self.run_turn(retries=1, max_calls=2)
+        self.assertEqual(turn["status"], "completed")
+        self.assertEqual(adapter.options["timeout_s"], 1500)
+        logs = turn["node_runs"][1]["attempt_log"]
+        self.assertEqual([attempt["timeout_s"] for attempt in logs], [1500, 1500])
+
     def test_recovery_occurs_inside_one_invocation_and_one_metric(self):
         turn, adapter, metrics = self.run_turn(retries=4, max_calls=4)
         self.assertEqual((turn["status"], turn["total_model_calls"], adapter.invocations), ("completed", 2, 1))

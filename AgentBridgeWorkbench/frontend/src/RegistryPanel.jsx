@@ -125,8 +125,8 @@ export default function RegistryPanel({ onBack, refreshModels }) {
           <section className="v3-card">
             <h2>项目覆盖</h2>
             <form className="v3-inline" onSubmit={(event) => { event.preventDefault(); setProjectId(projectDraft.trim()) }}>
-              <label>项目 ID<input list="registry-projects" placeholder="zotero_intro_lib" value={projectDraft} onChange={(event) => setProjectDraft(event.target.value)} required />
-                <datalist id="registry-projects">{[...new Set(['zotero_intro_lib', ...Object.keys(snapshot.project_overrides ?? {})])].map((id) => <option key={id} value={id} />)}</datalist>
+              <label>项目 ID<input list="registry-projects" placeholder="例如 my_project" value={projectDraft} onChange={(event) => setProjectDraft(event.target.value)} required />
+                <datalist id="registry-projects">{Object.keys(snapshot.project_overrides ?? {}).map((id) => <option key={id} value={id} />)}</datalist>
               </label>
               <button className="secondary-button" disabled={busy || !projectDraft.trim()}>打开项目</button>
             </form>

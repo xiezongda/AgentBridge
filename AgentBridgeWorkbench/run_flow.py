@@ -20,6 +20,7 @@ if str(PROJECT_DIR) not in sys.path:
 from workbench.adapters import AdapterRegistry
 from workbench.executor import WorkflowExecutor
 from workbench.registry_sync import SafeArgumentParser, SharedRegistryBridge, mcp_config_snippet
+from workbench import task_control
 from workbench.session_runtime import SessionExecutionError, SessionRuntime, graceful_worker_signals
 from workbench.storage import WorkbenchStore
 from workbench.worker import WorkerInterrupted
@@ -254,7 +255,7 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
                     workdir=args.workdir, thread_id=args.thread, harness=harness,
                 )
             print_json(result)
-            return 1 if result["status"] == "failed" else 0
+            return 1 if result["status"] in {"failed", "cancelled", "interrupted"} else 0
         if args.harness is not None:
             raise ValueError("--harness requires a persistent session")
         if args.model_override or args.checkpoint_id or args.decision != "approve":
@@ -284,7 +285,7 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
 
         prompt = _read_prompt(args)
         mapping = _parse_mappings(args.mappings)
-        executor = WorkflowExecutor(store, adapter_registry or AdapterRegistry(), sanitize=redact)
+        executor = WorkflowExecutor(store, adapter_registry or AdapterRegistry(store=store), sanitize=redact)
 
         temporary_conv_id = None
         if args.conversation_id:
@@ -345,7 +346,7 @@ def main() -> int:
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
     try:
-        with graceful_worker_signals():
+        with graceful_worker_signals(), task_control.client_watch(task_control.parent_watch()):
             return run_cli()
     except WorkerInterrupted as exc:
         return 128 + exc.signum

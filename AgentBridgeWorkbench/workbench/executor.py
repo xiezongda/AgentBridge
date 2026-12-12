@@ -2,6 +2,7 @@
 
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from copy import deepcopy
 from datetime import datetime, timezone
 from subprocess import TimeoutExpired
@@ -12,6 +13,8 @@ from .adapters import AdapterRegistry, _CodexStalledError, agy_prompt_fits
 from .graph import build_node_prompt, thread_model_nodes, validate_workflow
 from .models import WORKSPACE_DEFAULTS, model_timeout_s, normalize_workflow, redact_model_card
 from .telemetry import normalize_usage, sanitize_error_text
+from . import task_control
+from .network_recovery import route_scope
 from .worker import current_worker
 
 
@@ -126,13 +129,13 @@ class _TurnExecution:
             output = self._final_output(node_id)
         return self._run_record(node_id, "success", output=output)
 
-    def _reserve_call(self, deadline, attempts, previous_start):
+    def _reserve_call(self, deadline, attempts, previous_start, budget_s):
         if self.before_external_node is not None:
             self.before_external_node()
         with self.lock:
             if self.aborted:
                 raise RuntimeError("Turn execution stopped.")
-            remaining = deadline - monotonic()
+            remaining = min(budget_s, deadline - monotonic())
             if remaining <= 0:
                 raise RuntimeError("Turn timeout exceeded." if deadline == self.deadline else "Node timeout exceeded.")
             if self.calls >= self.schedule["max_calls_per_turn"]:
@@ -178,6 +181,9 @@ class _TurnExecution:
         effort_source = "run_override" if run_effort else "node_override" if node_effort else "model_card"
         timeout_s = model_timeout_s(config, card.get("timeout_s"), self.schedule)
         deadline = min(self.deadline, start + timeout_s)
+        # Subtracting the clock from a rounded absolute deadline can add a fraction
+        # of a tick. Never give the adapter or the audit log more than either limit.
+        budget_s = min(timeout_s, self.schedule["turn_timeout_s"])
         sandbox = workspace["sandbox_mode"]
         retries = config.get("max_retries_override")
         if retries is None:
@@ -243,7 +249,7 @@ class _TurnExecution:
 
             def before_attempt():
                 nonlocal attempt_started
-                self._reserve_call(deadline, attempts, attempt_started)
+                self._reserve_call(deadline, attempts, attempt_started, budget_s)
                 attempt_started = monotonic()
 
             def on_recovery(event):
@@ -267,7 +273,7 @@ class _TurnExecution:
                     }
                 else:
                     before_attempt()
-                effective_timeout = deadline - monotonic()
+                effective_timeout = min(budget_s, deadline - monotonic())
                 if effective_timeout <= 0:
                     raise TimeoutExpired(card.get("provider", "model"), timeout_s)
                 result = self.registry.invoke(
@@ -312,10 +318,15 @@ class _TurnExecution:
         pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="workbench-model")
         try:
             while pending or running:
+                # Finish the current parallel batch before acknowledging a pause.
+                if not running:
+                    self.deadline += task_control.boundary()
                 if monotonic() >= self.deadline:
                     stopped_by = "Turn timeout exceeded."
                     break
                 for node_id in self.order:
+                    if running and task_control.check(force=True) == "pausing":
+                        break
                     if node_id not in pending or not all(
                         source in self.runs for source in self.incoming[node_id]
                     ):
@@ -336,7 +347,7 @@ class _TurnExecution:
                         include_reference = node_id in self.reference_targets or (
                             not self.reference_targets and node_id == self.first_model
                         )
-                        running[pool.submit(self._run_model, node_id, upstream, include_reference)] = (
+                        running[pool.submit(copy_context().run, self._run_model, node_id, upstream, include_reference)] = (
                             node_id, monotonic()
                         )
                     else:
@@ -462,6 +473,7 @@ class WorkflowExecutor:
             provider=card.get("provider"),
         )
 
+    @route_scope()
     def run_turn(
         self, conversation_id, user_message, *, flow_id=None, thread_context=None,
         continuation_context=None, include_conversation_history=True,

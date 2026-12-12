@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>AgentBridge · 论文审阅</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --paper: light-dark(#f8f8f5, #181a18);
+      --surface: light-dark(#fff, #202320);
+      --line: light-dark(#d1dbd0, #475047);
+      --muted: light-dark(#536055, #bac4b8);
+      --accent: light-dark(#176149, #9ee2c3);
+      --hover: light-dark(#eff8f0, #253b2d);
+      font: 14px/1.5 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+      background: var(--paper);
+      color: var(--muted);
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; height: 100dvh; display: flex; flex-direction: column; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px 0 8px; border-bottom: 1px solid var(--line); background: var(--surface);
+    }
+    [role="tablist"] { display: flex; gap: 4px; }
+    button {
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 11px 12px 9px; background: none; border: 0; border-bottom: 2px solid transparent;
+      font: inherit; color: inherit; cursor: pointer;
+    }
+    button[aria-selected="true"] { color: var(--accent); border-color: currentColor; font-weight: 650; }
+    button:not(:disabled):hover { background: var(--hover); }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+    button:disabled { cursor: default; }
+    svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.65;
+          stroke-linecap: round; stroke-linejoin: round; }
+    .brand { font-size: 12px; letter-spacing: .02em; }
+    #notice { margin: 24px 16px; text-align: center; overflow-wrap: anywhere; }
+    #notice[role="alert"] { color: light-dark(#922b2b, #ffb5b5); }
+    [role="tabpanel"] { flex: 1; min-height: 0; }
+    iframe { display: block; width: 100%; height: 100%; border: 0; }
+    @media (max-width: 380px) {
+      .brand { display: none; }
+      header { padding: 0 4px; }
+      [role="tablist"] { width: 100%; }
+      button { flex: 1; padding-inline: 2px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <nav role="tablist" aria-label="论文工具">
+      <button role="tab" id="tab-review" aria-controls="review" aria-selected="false" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M9 15l1-4 8-8a2.1 2.1 0 0 1 3 3l-8 8-4 1Zm7-10 3 3"/>
+        </svg>修订审阅
+      </button>
+      <button role="tab" id="tab-manuscript" aria-controls="manuscript" aria-selected="false" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 6C9 4 6 4 2 5v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1Zm0 0v14"/>
+        </svg>全文阅读
+      </button>
+    </nav>
+    <span class="brand">AgentBridge</span>
+  </header>
+  <p id="notice" role="status">正在连接本地工作台…</p>
+  <section role="tabpanel" id="review" aria-labelledby="tab-review" hidden></section>
+  <section role="tabpanel" id="manuscript" aria-labelledby="tab-manuscript" hidden></section>
+
+  <script>
+    'use strict';
+    const token = location.hash.slice(1);
+    const tabs = [...document.querySelectorAll('[role="tab"]')];
+    const frames = new Map();
+    const tools = {
+      review: new Set([
+        'app_read_redline_review', 'app_import_redline_review', 'app_save_redline_state',
+        'app_list_redline_paper_sessions', 'app_import_redline_paper_session', 'export_redline_feedback'
+      ]),
+      manuscript: new Set(['app_read_manuscript_preview', 'app_export_manuscript_preview'])
+    };
+    let options;
+
+    async function request(name, body) {
+      const response = await fetch('/api/' + name, {
+        // Preserve Origin on these local POSTs even with the document's no-referrer policy.
+        method: 'POST', mode: 'same-origin', referrerPolicy: 'same-origin',
+        redirect: 'error', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', 'X-AgentBridge-Panel': token },
+        body: JSON.stringify(body)
+      }).catch(() => { throw new Error('无法连接本地面板，请在 Codex 中重新打开。'); });
+      const result = await response.json().catch(() => {
+        throw new Error('本地面板返回了无效数据（HTTP ' + response.status + '）。');
+      });
+      if (!response.ok) throw new Error(result?.error || '请求失败（HTTP ' + response.status + '）。');
+      return result;
+    }
+
+    // Keep the existing app documents mounted, including unsaved edits and reading position.
+    function activate(name) {
+      for (const tab of tabs) {
+        const id = tab.getAttribute('aria-controls');
+        const active = id === name;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        document.getElementById(id).hidden = !active;
+        if (active) document.title = tab.textContent.trim() + ' · AgentBridge';
+      }
+      if (frames.has(name)) return;
+      const frame = document.createElement('iframe');
+      frame.title = document.getElementById('tab-' + name).textContent.trim();
+      frame.src = '/' + name;
+      frame.allow = 'clipboard-write';
+      frames.set(name, frame);
+      document.getElementById(name).append(frame);
+    }
+
+    function configureApp(name, doc) {
+      const get = id => doc.getElementById(id);
+      const hint = doc.createElement('p');
+      hint.className = 'subtle';
+      if (name === 'review') {
+        get('send-message').hidden = get('send-context').hidden = true;
+        hint.textContent = '点击「复制反馈」后，可粘贴到 Codex 对话中。';
+        get('copy-feedback').parentElement.after(hint);
+      } else {
+        const row = get('custom-workdir').parentElement;
+        row.hidden = true;
+        hint.textContent = '可切换到列表中的项目。要打开其他论文，请在 Codex 中指定项目目录。';
+        row.after(hint);
+        // The original empty state directs users to the unrestricted path input.
+        const reader = get('reader-view');
+        new MutationObserver(() => {
+          const box = reader.querySelector(':scope > .empty-box');
+          if (box && !box.dataset.panelHint && get('toc-panel').hidden) {
+            box.dataset.panelHint = 'true';
+            get('project-panel').open = true;
+            box.textContent = get('project-picker').value
+              ? '在上方选择论文项目，点击「切换」开始阅读。'
+              : '未发现论文项目。请在 Codex 中指定含 paper_manifest.md 的项目目录。';
+          }
+        }).observe(reader, { childList: true });
+      }
+    }
+
+    window.addEventListener('message', async event => {
+      if (event.origin !== location.origin || !event.source) return;
+      const entry = [...frames].find(([, frame]) => frame.contentWindow === event.source);
+      const message = event.data;
+      if (!entry || message?.jsonrpc !== '2.0' || message.id == null || !message.method) return;
+      const [name, frame] = entry;
+      const send = payload => event.source.postMessage({ jsonrpc: '2.0', ...payload }, location.origin);
+      const { id, method, params } = message;
+      try {
+        if (method === 'ui/initialize') {
+          configureApp(name, frame.contentDocument);
+          // Both apps perform an immediate read after initialize resolves.
+          send({ method: 'ui/notifications/tool-input', params: { arguments: options[name] || {} } });
+          send({ id, result: {
+            protocolVersion: params.protocolVersion,
+            hostInfo: { name: 'AgentBridge', version: '1.0' },
+            hostCapabilities: { message: false, updateModelContext: false, downloadFile: false },
+            hostContext: {}
+          } });
+        } else if (method === 'tools/call' && tools[name].has(params?.name)) {
+          const result = await request(name, { name: params.name, arguments: params.arguments || {} });
+          send({ id, result });
+        } else if (method === 'ping') {
+          send({ id, result: {} });
+        } else {
+          send({ id, error: { code: -32601, message: '此面板不支持该操作。' } });
+        }
+      } catch (error) {
+        send({ id, error: { code: -32000, message: error.message } });
+      }
+    });
+
+    async function start() {
+      const notice = document.getElementById('notice');
+      try {
+        if (!token) throw new Error('缺少本地访问口令，请从 Codex 重新打开面板。');
+        options = await request('init', {});
+        tabs.forEach((tab, index) => {
+          tab.disabled = false;
+          tab.addEventListener('click', () => activate(tab.getAttribute('aria-controls')));
+          tab.addEventListener('keydown', event => {
+            const next = { ArrowLeft: 1 - index, ArrowRight: 1 - index, Home: 0, End: 1 }[event.key];
+            if (next === undefined) return;
+            event.preventDefault();
+            tabs[next].focus();
+            tabs[next].click();
+          });
+        });
+        activate(options.tab === 'manuscript' ? 'manuscript' : 'review');
+        notice.hidden = true;
+      } catch (error) {
+        notice.setAttribute('role', 'alert');
+        notice.textContent = error.message;
+      }
+    }
+    void start();
+  </script>
+</body>
+</html>

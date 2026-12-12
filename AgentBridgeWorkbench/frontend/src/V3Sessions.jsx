@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowLeft, Check, Clock3, Copy, GitBranch, Pencil, Play, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
-import { api } from './api.js'
+import { api, archiveRequest } from './api.js'
 import { CardOptions, EffortOptions, isV3, registryCards } from './v3Options.jsx'
 import { DEFAULT_TURN_TIMEOUT_S, effortSources, IntentDialog, resolveNodeModel, turnTimeoutDescription } from './V3Controls.jsx'
 import { CloneFlowDialog, FlowCatalog, ProjectFlowBindings, ToolSettings } from './FlowLibrary.jsx'
 import FlowMonitorPanel from './FlowMonitorPanel.jsx'
+import SessionHandoff from './SessionHandoff.jsx'
 import RunFlowPicker from './RunFlowPicker.jsx'
 import {
   elapsedMs, formatLatency, modelWallClockDescription, modelWallClockLabel, RuntimeStatus, useElapsedClock,
@@ -72,9 +73,14 @@ function PendingBadge() {
 
 function ThreadSummaries({ thread, error }) {
   return <details className="v3-node-options">
-    <summary>近期摘要</summary>
+    <summary>{thread?.history_reference ? '历史接续与近期摘要' : '近期摘要'}</summary>
+    {!error && thread?.history_reference && <div className="v3-thread-entries">
+      <strong>历史接续 · {thread.history_reference.project} · 截至第 {thread.history_reference.line} 行</strong>
+      <p className="muted">以下是历史摘录，后续工作台对话优先。{thread.history_reference.cid}</p>
+      {thread.history_reference.excerpts.map((text, i) => <p key={i}>{text}</p>)}
+    </div>}
     {error ? <p role="alert">{error}</p> : !thread ? <p className="muted" role="status">正在读取摘要…</p>
-      : !thread.entries?.length ? <p className="muted">暂无已保存的摘要。</p>
+      : !thread.entries?.length ? (thread.history_reference ? null : <p className="muted">暂无已保存的摘要。</p>)
       : <ul className="v3-thread-entries">{thread.entries.slice(0, 5).map((entry) => <li key={entry.entry_id}>
         <small className="muted">{[entry.flow_name || entry.flow_id, `第 ${entry.turn} 轮`, entry.harness].filter(Boolean).join(' · ')}</small>
         <p>{entry.summary}</p>
@@ -82,9 +88,52 @@ function ThreadSummaries({ thread, error }) {
   </details>
 }
 
-function SessionDetail({ session, models, busy, resume, retry, continueTurn, threadTitle }) {
+function BackgroundChoice({ enabled, onChange, busy, timeout }) {
+  const limit = timeout ? `${timeout} 秒` : '默认 30 秒'
+  return <div className="v3-background">
+    <label><input type="checkbox" checked={enabled} disabled={busy} onChange={e => onChange(e.target.checked)} />后台运行</label>
+    <small role="status">{enabled
+      ? '独立后台模式。关闭页面或客户端后任务仍会运行，遇到审批会等待。请在后台任务中心手动终止。'
+      : `安全模式。关闭或刷新发起页会请求中断，暂停时也要保留页面。页面冻结可能导致失联。无心跳判定时限为 ${limit}，可在服务端调整。`}</small>
+  </div>
+}
+
+function ProjectChoice({ value, onChange, busy }) {
+  const [open, setOpen] = useState(false)
+  const [projects, setProjects] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!open) return
+    const controller = new AbortController()
+    setError('')
+    archiveRequest('summary', {}, controller.signal).then(data => {
+      if (!controller.signal.aborted) setProjects(data.projects.filter(name => name !== '未归类'))
+    }).catch(err => { if (!controller.signal.aborted) setError(err.message) })
+    return () => controller.abort()
+  }, [open])
+  return <details className="v3-node-options" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>引用项目记忆 · {value || '本轮不引用'}</summary>
+    <label>记忆所属项目
+      <select value={value} disabled={busy} onChange={e => onChange(e.target.value)}>
+        <option value="">本轮不引用</option>
+        {value && !projects?.includes(value) && <option disabled>{value}</option>}
+        {projects?.map(name => <option key={name}>{name}</option>)}
+      </select>
+    </label>
+    {error ? <small role="alert">{error}</small> : !projects && <small role="status">正在读取项目…</small>}
+    <small>按本轮输入的相关性选取最多 5 条已确认记忆，可能作为背景发送给支持该功能的模型节点。每轮单独选择。</small>
+  </details>
+}
+
+function SessionDetail({ session, models, heartbeatTimeout, busy, resume, retry, continueTurn, threadTitle }) {
   const [feedback, setFeedback] = useState('')
   const [nextInput, setNextInput] = useState('')
+  const [background, setBackground] = useState(false)
+  const [memoryProject, setMemoryProject] = useState('')
+  function takeMode() {
+    setBackground(false)
+    return { background, harness: 'Workbench', ...(background ? { expected_revision: session.revision } : {}) }
+  }
   const [overrides, setOverrides] = useState(() => (
     session.can_retry && session.failed_node?.node_id
       ? [{ key: 'retry-target', target: session.failed_node.node_id, cardId: '', effort: '' }]
@@ -93,7 +142,8 @@ function SessionDetail({ session, models, busy, resume, retry, continueTurn, thr
   const gate = session.awaiting_gate ?? session.checkpoint?.awaiting_gate
   const checkpointId = session.checkpoint_id ?? gate?.checkpoint_id
   const pending = session.status === 'awaiting_human'
-  const canRetry = Boolean(session.can_retry && session.status === 'failed')
+  const canRetry = Boolean(session.can_retry && ['failed', 'interrupted'].includes(session.status))
+  const retryLabel = session.status === 'interrupted' ? '从中断节点重试' : '从失败节点重试'
   const revisionRequested = session.status === 'revision_requested'
   const canContinue = session.can_continue ?? (revisionRequested || ['completed', 'partial'].includes(session.status))
   const gateId = session.gate_id ?? gate?.gate_id ?? gate?.node_id
@@ -101,11 +151,19 @@ function SessionDetail({ session, models, busy, resume, retry, continueTurn, thr
   const usage = session.usage_summary
   const now = useElapsedClock(session.status === 'running')
   const wallClock = elapsedMs(usage?.running > 0 ? 'running' : null, usage?.wall_clock_latency_ms, usage?.started_at, now)
-  return <article className="v3-card v3-session-detail" data-pending={pending || undefined} aria-busy={busy}>
+  return <article id="session-detail" className="v3-card v3-session-detail" data-pending={pending || undefined} aria-busy={busy}>
     <div className="v3-section-heading"><div><h2>{session.workflow_snapshot?.name ?? session.flow_id ?? '流程会话'}</h2>
       <small className="v3-path" title={session.session_id}>{session.session_id}</small>
       {threadTitle && <small className="v3-thread-label muted">共享会话 · {threadTitle}</small>}</div>
       <RuntimeStatus status={session.status} /></div>
+    <div className="v3-handoff">
+      <small>{session.background ? '后台会话' : '流程会话'}{session.harness && ' · ' + session.harness}
+        {session.status === 'running' && ' · 运行中，自动刷新进度'}
+        {session.memory_project && ' · ' + session.memory_project + ' 已引用 ' + session.memory_count + ' / ' + session.memory_total + ' 条已确认记忆'}
+      </small>
+      <SessionHandoff sessionId={session.session_id} />
+    </div>
+    {(pending || canRetry || canContinue) && <BackgroundChoice enabled={background} onChange={setBackground} busy={busy} timeout={heartbeatTimeout} />}
     {session.workflow_snapshot && <RoundTimeout workflow={session.workflow_snapshot} />}
     {pending && <section className="v3-gate" aria-label="人工审批">
       <div className="v3-gate-heading">
@@ -117,22 +175,22 @@ function SessionDetail({ session, models, busy, resume, retry, continueTurn, thr
       <label>审批意见<textarea rows={2} value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="可留空" /></label>
       <ModelOverrides rows={overrides} setRows={setOverrides} models={models} workflow={session.workflow_snapshot} scope="resume" busy={busy} />
       <div className="v3-actions v3-gate-actions">
-        <button type="button" className="primary-button" disabled={busy || !checkpointId} onClick={() => resume('approve', checkpointId, feedback, overrides)}><Check size={15} />批准并继续</button>
-        <button type="button" className="secondary-button" disabled={busy || !checkpointId} onClick={() => resume('revise', checkpointId, feedback, overrides)}>要求修改</button>
-        <button type="button" className="secondary-button danger-ghost" disabled={busy || !checkpointId} onClick={() => resume('reject', checkpointId, feedback, overrides)}>拒绝</button>
+        <button type="button" className="primary-button" disabled={busy || !checkpointId} onClick={() => resume('approve', checkpointId, feedback, overrides, takeMode())}><Check size={15} />批准并继续</button>
+        <button type="button" className="secondary-button" disabled={busy || !checkpointId} onClick={() => resume('revise', checkpointId, feedback, overrides, takeMode())}>要求修改</button>
+        <button type="button" className="secondary-button danger-ghost" disabled={busy || !checkpointId} onClick={() => resume('reject', checkpointId, feedback, overrides, takeMode())}>拒绝</button>
       </div>
     </section>}
-    {canRetry && <section className="v3-gate" aria-label="从失败节点重试">
+    {canRetry && <section className="v3-gate" aria-label={retryLabel}>
       <div className="v3-gate-heading">
         <h3>断点续跑 · <code>{session.failed_node?.label || session.failed_node?.node_id}</code></h3>
-        <span className="trace-state failed">失败可重试</span>
+        <span className="trace-state failed">{session.status === 'interrupted' ? '已中断，可重试' : '失败可重试'}</span>
       </div>
-      <p className="muted">已完成的前序节点产出已保留，不会重复消耗 Token。你可以直接重试本节点，或在下方临时更换模型/调整推理强度。</p>
+      <p className="muted">已完成的前序节点产出已保留。重试前请核对本节点已经发出的请求和写入。你可以在下方临时更换模型或调整推理强度。</p>
       <label>补充说明（可选）<textarea rows={2} value={feedback} onChange={(event) => setFeedback(event.target.value)} placeholder="例如：请精简输出或换用其他思路继续" /></label>
       <ModelOverrides rows={overrides} setRows={setOverrides} models={models} workflow={session.workflow_snapshot} scope="retry" busy={busy} />
       <div className="v3-actions">
-        <button type="button" className="primary-button" disabled={busy} onClick={() => retry(feedback, overrides.filter((row) => row.target.trim() && (row.cardId || row.effort)))}>
-          <RefreshCw size={15} />从失败节点重试
+        <button type="button" className="primary-button" disabled={busy} onClick={() => retry(feedback, overrides.filter((row) => row.target.trim() && (row.cardId || row.effort)), takeMode())}>
+          <RefreshCw size={15} />{retryLabel}
         </button>
       </div>
     </section>}
@@ -161,10 +219,14 @@ function SessionDetail({ session, models, busy, resume, retry, continueTurn, thr
     </details>}
     {canContinue && <form className="v3-next-turn" onSubmit={async (event) => {
       event.preventDefault()
-      if (!busy && nextInput.trim() && await continueTurn(nextInput)) setNextInput('')
+      if (!busy && nextInput.trim() && await continueTurn(nextInput, takeMode(), memoryProject)) {
+        setNextInput('')
+        setMemoryProject('')
+      }
     }}>
       <label>下一轮输入<textarea rows={3} value={nextInput} onChange={(event) => setNextInput(event.target.value)} disabled={busy} required
         placeholder={revisionRequested ? '补充修改要求。上一轮的审批意见会自动带入。' : undefined} /></label>
+      <ProjectChoice value={memoryProject} onChange={setMemoryProject} busy={busy} />
       <div className="v3-actions"><button className="primary-button" disabled={busy || !nextInput.trim()}><Play size={15} />开始下一轮</button></div>
     </form>}
   </article>
@@ -216,6 +278,10 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
   const [threadInfo, setThreadInfo] = useState(null)
   const [input, setInput] = useState('')
   const [workdir, setWorkdir] = useState('')
+  const [background, setBackground] = useState(false)
+  const [memoryProject, setMemoryProject] = useState('')
+  const [heartbeatTimeout, setHeartbeatTimeout] = useState(null)
+  const [sessionQuery, setSessionQuery] = useState(entry.sessionId ?? '')
   const [overrides, setOverrides] = useState([])
   const [sessions, setSessions] = useState(null)
   const [session, setSession] = useState(null)
@@ -234,6 +300,10 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
   const chosen = (flowId === draftId ? draftOption : flows.find((flow) => flow.id === flowId)) ?? flows[0]
   const { placeholder: workdirPlaceholder = '可留空，使用默认目录', hint: workdirHint } = approvalWorkdirField(chosen)
   const selectedSessionId = session?.session_id
+  const term = sessionQuery.trim().toLowerCase()
+  const visibleSessions = term ? sessions?.filter(record =>
+    [record.session_id, record.workflow_snapshot?.name, record.flow_id, record.harness, record.background && '后台']
+      .some(value => typeof value === 'string' && value.toLowerCase().includes(term))) : sessions
   const runningSessions = session?.status === 'running' || sessions?.some((record) => record.status === 'running')
   const now = useElapsedClock(executionStartedAt != null)
 
@@ -264,6 +334,16 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
     const controller = new AbortController()
     refreshCatalog(controller.signal)
     refreshThreads(controller.signal)
+    api.tasks(controller.signal).then((data) => {
+      if (!controller.signal.aborted) setHeartbeatTimeout(data.heartbeat_timeout_s)
+    }).catch(() => {}) // A missing service configuration still allows the default hint.
+    if (entry.sessionId) {
+      api.session(entry.sessionId, controller.signal).then((record) => {
+        if (!controller.signal.aborted) setSession(record)
+      }).catch((err) => {
+        if (!controller.signal.aborted) setError(err.message)
+      })
+    }
     api.sessions().then((records) => { if (!controller.signal.aborted) setSessions(records) }).catch((err) => {
       if (!controller.signal.aborted) {
         setSessions([])
@@ -321,9 +401,17 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
     if (entry.target) document.getElementById(entry.target)?.scrollIntoView({ block: 'start' })
   }, [entry, flows.length])
 
+  useEffect(() => {
+    if (entry.sessionId && entry.sessionId === selectedSessionId && sessions) {
+      document.getElementById('session-detail')?.scrollIntoView({ block: 'start' })
+    }
+  }, [entry.sessionId, selectedSessionId, sessions === null])
+
   function selectFlow(id, project = '') {
     setFlowId(id)
+    setBackground(false)
     setProjectId(project)
+    setMemoryProject('')
     document.getElementById('run-flow')?.scrollIntoView({ block: 'start' })
   }
 
@@ -378,6 +466,8 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
   function start(event) {
     event.preventDefault()
     if (!chosen || busy) return
+    setBackground(false)
+    setSessionQuery('')
     run(async () => {
       const renamed = await renameRequest.current?.catch(() => null)
       const flow = renamed?.id === chosen.id ? renamed : chosen
@@ -404,28 +494,32 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
         ...scope,
         ...(selectedThreadId ? { thread_id: selectedThreadId } : {}),
         harness: 'Workbench',
+        ...(background ? { background: true } : {}),
+        ...(memoryProject ? { memory_project: memoryProject } : {}),
       })
-    }, true, true)
+    }, true, true).then(ok => { if (ok) setMemoryProject('') })
   }
 
-  function resume(decision, checkpointId, feedback, rows) {
+  function resume(decision, checkpointId, feedback, rows, mode) {
     run(() => api.resumeSession(session.session_id, {
-      decision, checkpoint_id: checkpointId, user_input: feedback,
+      ...mode, decision, checkpoint_id: checkpointId, user_input: feedback,
       ...(decision === 'approve' ? { model_overrides: modelOverrides(rows) } : {}),
     }), true, decision === 'approve')
   }
 
-  function retry(feedback, rows) {
+  function retry(feedback, rows, mode) {
     run(() => api.retrySession(session.session_id, {
+      ...mode,
       user_input: feedback,
       model_overrides: modelOverrides(rows),
     }), true, true)
   }
 
-  function continueTurn(userInput) {
+  function continueTurn(userInput, mode, memoryProject) {
     return run(() => api.continueSession(session.session_id, {
-      user_input: userInput,
+      ...mode, user_input: userInput,
       harness: 'Workbench',
+      ...(memoryProject ? { memory_project: memoryProject } : {}),
     }), true, true)
   }
 
@@ -465,7 +559,9 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
         <RunFlowPicker chosen={chosen} options={draftOption ? [draftOption, ...flows] : flows} busy={busy}
           onRename={renameFlow} onSelect={(id) => {
             setFlowId(id)
+            setBackground(false)
             setProjectId('')
+            setMemoryProject('')
           }}>
           <div className="v3-actions">
             <button type="button" className="secondary-button" disabled={!chosen || busy} onClick={() =>
@@ -488,7 +584,7 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
           </div>
         </RunFlowPicker>
         {chosen?.workflow && <RoundTimeout workflow={chosen.workflow} />}
-        <label>使用项目绑定<select value={projectId} disabled={busy} onChange={(event) => setProjectId(event.target.value)}>
+        <label>使用项目绑定<select value={projectId} disabled={busy} onChange={(event) => { setProjectId(event.target.value); setMemoryProject('') }}>
           <option value="">使用流程默认绑定</option>
           {bindings.filter((record) => record.flow_id === chosen?.id).map((record) =>
             <option key={record.project_id} value={record.project_id}>{record.project_id}</option>)}
@@ -524,6 +620,8 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
           }))} />
         </details>}
         <ModelOverrides rows={overrides} setRows={setOverrides} models={models} workflow={chosen?.workflow} scope="start" busy={busy} />
+        <ProjectChoice value={memoryProject} onChange={setMemoryProject} busy={busy} />
+        <BackgroundChoice enabled={background} onChange={setBackground} busy={busy} timeout={heartbeatTimeout} />
         <div className="v3-actions"><button className="primary-button" disabled={busy || !chosen
           || (threadId && threadId !== newThreadId && !threads?.some((thread) => thread.thread_id === threadId))}>
           <Play size={15} />启动会话
@@ -536,23 +634,25 @@ export default function V3Sessions({ draft, onOpen, onRenameDraft, onBack, entry
         <div className="v3-section-heading"><h2>会话记录</h2><button className="secondary-button" disabled={busy} onClick={() =>
           run(() => session ? api.session(session.session_id) : undefined, true)
         }><RefreshCw size={15} />刷新</button></div>
+        <input type="search" aria-label="筛选流程会话" placeholder="会话 ID、流程名称、客户端或“后台”"
+          value={sessionQuery} onChange={e => setSessionQuery(e.target.value)} autoComplete="off" />
         {sessions === null ? <p className="muted panel-status panel-loading" role="status">正在读取会话…</p>
-          : sessions.length > 0 ? <div className="v3-session-list">{sessions.map((record) => {
+          : visibleSessions.length > 0 ? <div className="v3-session-list">{visibleSessions.map((record) => {
             const selected = record.session_id === session?.session_id
             const pending = record.status === 'awaiting_human'
             const name = record.workflow_snapshot?.name ?? record.flow_id ?? record.session_id
             return <button key={record.session_id} disabled={busy} type="button" className={`room-button v3-session-row ${selected ? 'active' : ''}`}
               data-pending={pending || undefined} aria-current={selected || undefined} onClick={() => run(() => api.session(record.session_id))}>
-              <GitBranch size={15} aria-hidden="true" /><span title={name}>{name}</span>
+              <GitBranch size={15} aria-hidden="true" /><span title={name}>{record.background && <b className="v3-background-label">后台</b>}{name}</span>
               <span className="v3-status-stack">
                 {pending && <PendingBadge />}
                 <RuntimeStatus status={record.status} />
               </span>
             </button>
-          })}</div> : <p className="muted panel-status panel-empty">暂无会话。</p>}
+          })}</div> : <p className="muted panel-status panel-empty" role="status">{term ? '没有匹配的会话。' : '暂无会话。'}</p>}
       </section>
-      {session && <SessionDetail key={`${session.session_id}:${session.checkpoint_id ?? session.status}:${session.failed_node?.node_id ?? ''}`}
-        session={session} models={models} busy={busy} resume={resume} retry={retry} continueTurn={continueTurn}
+      {session && <SessionDetail key={`${session.session_id}:${session.revision}:${session.checkpoint_id ?? session.status}:${session.failed_node?.node_id ?? ''}`}
+        session={session} models={models} heartbeatTimeout={heartbeatTimeout} busy={busy} resume={resume} retry={retry} continueTurn={continueTurn}
         threadTitle={session.thread_id && (threads?.find((thread) => thread.thread_id === session.thread_id)?.title ?? session.thread_id)} />}
       <ToolSettings />
       <ProjectFlowBindings flows={flows} models={models} selectedFlow={chosen?.id} bindings={bindings} onSave={saveProjectBinding} onChoose={selectFlow} />

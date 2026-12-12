@@ -12,6 +12,7 @@ import time
 from typing import Literal
 from uuid import uuid4
 
+from . import task_control
 from .adapters import (
     _PROCESS_CLEANUP_S, _close_process_job, _env_timeout_seconds, _kill_process_tree, _start_process,
 )
@@ -73,6 +74,7 @@ def _run_bounded_subprocess(argv, *, cwd, timeout, deadline=None):
     hard_deadline = time.monotonic() + timeout
     if deadline is not None:
         hard_deadline = min(hard_deadline, deadline)
+    task_control.check(force=True)
     proc = _start_process(
         argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", shell=False,
@@ -108,15 +110,25 @@ def _run_bounded_subprocess(argv, *, cwd, timeout, deadline=None):
         if remaining <= 0:
             timed_out = True
         else:
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+            while True:
+                try:
+                    proc.wait(timeout=min(task_control.POLL_S, remaining) if task_control.active() else remaining)
+                    break
+                except subprocess.TimeoutExpired:
+                    remaining = hard_deadline - time.monotonic()
+                    if not task_control.active() or remaining <= 0:
+                        timed_out = True
+                        break
+                    task_control.check(force=True)
         if not timed_out:
             for thread in readers:
                 remaining = hard_deadline - time.monotonic()
-                if remaining > 0:
-                    thread.join(timeout=remaining)
+                while remaining > 0 and thread.is_alive():
+                    thread.join(timeout=min(task_control.POLL_S, remaining) if task_control.active() else remaining)
+                    if not task_control.active():
+                        break
+                    task_control.check(force=True)
+                    remaining = hard_deadline - time.monotonic()
                 if thread.is_alive():
                     timed_out = True
                     break

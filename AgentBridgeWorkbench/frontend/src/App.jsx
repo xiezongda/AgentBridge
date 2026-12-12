@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
-  Activity, ArrowRight, ArrowUp, BookOpen, ChevronRight, CircleAlert, GitBranch, LibraryBig, LoaderCircle,
+  Activity, ArrowRight, ArrowUp, BookOpen, ChevronRight, CircleAlert, GitBranch, History, LibraryBig, ListChecks, LoaderCircle,
   MessageSquare, Network, Pencil, Plus, RotateCcw, Settings2, Sparkles, Terminal, Trash2,
 } from 'lucide-react'
 import { api } from './api.js'
@@ -14,8 +14,11 @@ import './styles.css'
 
 const RegistryPanel = lazy(() => import('./RegistryPanel.jsx'))
 const V3Sessions = lazy(() => import('./V3Sessions.jsx'))
+const TaskCenter = lazy(() => import('./TaskCenter.jsx'))
+const HistoryLibrary = lazy(() => import('./HistoryLibrary.jsx'))
 const UsageMonitor = lazy(() => import('./UsageMonitor.jsx'))
 const GuidePanel = lazy(() => import('./GuidePanel.jsx'))
+const SetupWizard = lazy(() => import('./SetupWizard.jsx'))
 
 const templateDescriptions = {
   direct_sol: '用 Sol 单模型对话。',
@@ -24,7 +27,7 @@ const templateDescriptions = {
   blank: '从输入与输出节点开始搭建。',
 }
 
-function Rail({ activeId, rooms, page, health, theme, onSelect, onNew, onLibrary, onRegistry, onV3, onMonitor, onGuide }) {
+function Rail({ activeId, rooms, page, health, theme, onSelect, onNew, onLibrary, onRegistry, onV3, onTasks, onHistory, onMonitor, onGuide }) {
   return (
     <aside className="rail">
       <div className="brand"><BrandMark className="brand-mark" /><div><strong>AgentBridge</strong><small>WORKBENCH</small></div></div>
@@ -39,8 +42,10 @@ function Rail({ activeId, rooms, page, health, theme, onSelect, onNew, onLibrary
           <button className={`room-button ${page === 'library' ? 'active' : ''}`} aria-current={page === 'library' ? 'page' : undefined} onClick={onLibrary}><LibraryBig size={16} /><span>模型库</span></button>
           <button className={`room-button ${page === 'registry' ? 'active' : ''}`} aria-current={page === 'registry' ? 'page' : undefined} title="模型总开关 &amp; MCP" onClick={onRegistry}><Settings2 size={16} /><span>模型总开关 &amp; MCP</span></button>
           <button className={`room-button ${page.startsWith('v3-') ? 'active' : ''}`} aria-current={page.startsWith('v3-') ? 'page' : undefined} title="流程库" onClick={onV3}><GitBranch size={16} /><span>流程库</span></button>
+          <button className={`room-button ${page === 'tasks' ? 'active' : ''}`} aria-current={page === 'tasks' ? 'page' : undefined} title="后台任务中心" onClick={onTasks}><ListChecks size={16} /><span>后台任务中心</span></button>
+          <button className={`room-button ${page === 'history' ? 'active' : ''}`} aria-current={page === 'history' ? 'page' : undefined} title="历史检索" onClick={onHistory}><History size={16} /><span>历史检索</span></button>
           <button className={`room-button ${page === 'monitor' ? 'active' : ''}`} aria-current={page === 'monitor' ? 'page' : undefined} title="消耗监控" onClick={onMonitor}><Activity size={16} /><span>消耗监控</span></button>
-          <button className={`room-button ${page === 'guide' ? 'active' : ''}`} aria-current={page === 'guide' ? 'page' : undefined} title="快速上手 &amp; 案例" onClick={onGuide}><BookOpen size={16} /><span>快速上手 &amp; 案例</span></button>
+          <button className={`room-button ${['guide', 'setup'].includes(page) ? 'active' : ''}`} aria-current={['guide', 'setup'].includes(page) ? 'page' : undefined} title="快速上手 &amp; 案例" onClick={onGuide}><BookOpen size={16} /><span>快速上手 &amp; 案例</span></button>
         </nav>
         <ThemeToggle preference={theme.preference} onChange={theme.changeTheme} />
         <div className="connection"><span className={`indicator ${health}`} />{health === 'online' ? '本地服务已连接' : health === 'offline' ? '本地服务未连接' : '正在连接本地服务'}</div>
@@ -225,8 +230,9 @@ export default function App() {
   const [templates, setTemplates] = useState([])
   const [activeId, setActiveId] = useState(null)
   const [details, setDetails] = useState({})
-  const [page, setPage] = useState('chat')
+  const [page, setPage] = useState(() => ['#history', '#tasks'].includes(window.location.hash) ? window.location.hash.slice(1) : 'chat')
   const [libraryReturn, setLibraryReturn] = useState('chat')
+  const [firstSetup, setFirstSetup] = useState(null)
   const [workflow, setWorkflow] = useState(null)
   const [workflowVersion, setWorkflowVersion] = useState(null)
   const [v3Draft, setV3Draft] = useState(null)
@@ -238,6 +244,59 @@ export default function App() {
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState(null)
   const room = details[activeId]
+
+  useEffect(() => {
+    function followHash() {
+      if (['#history', '#tasks'].includes(window.location.hash)) setPage(window.location.hash.slice(1))
+      else setPage(current => ['history', 'tasks'].includes(current) ? 'chat' : current)
+    }
+    window.addEventListener('hashchange', followHash)
+    return () => window.removeEventListener('hashchange', followHash)
+  }, [])
+
+  useEffect(() => {
+    if (['history', 'tasks'].includes(page)) {
+      window.history.replaceState(window.history.state, '', '#' + page)
+    } else if (['#history', '#tasks'].includes(window.location.hash)) {
+      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
+    }
+  }, [page])
+
+  useEffect(() => {
+    if (window.location.hash) return
+    const controller = new AbortController()
+    // Do not interrupt a user who has already started working while detection was pending.
+    const cancel = () => controller.abort()
+    window.addEventListener('pointerdown', cancel, { once: true })
+    window.addEventListener('keydown', cancel, { once: true })
+    function removeListeners() {
+      window.removeEventListener('pointerdown', cancel)
+      window.removeEventListener('keydown', cancel)
+    }
+    api.setup(controller.signal).then(info => {
+      if (controller.signal.aborted || info?.first_run !== true) return
+      setFirstSetup(info)
+      setPage(current => current === 'chat' ? 'setup' : current)
+    }).catch(() => {}).finally(removeListeners)
+    return () => { cancel(); removeListeners() }
+  }, [])
+
+  function openSetup() {
+    setFirstSetup(null)
+    setNotice(null)
+    setPage('setup')
+  }
+
+  function closeSetup() {
+    setPage(current => current === 'setup' ? (firstSetup ? 'chat' : 'guide') : current)
+    setFirstSetup(null)
+  }
+
+  function finishSetup(changes) {
+    closeSetup()
+    setNotice({ text: '设置向导已完成。可在「快速上手 & 案例」重新打开。' })
+    if (changes.models) refreshModels().catch(err => setNotice({ text: err.message, error: true }))
+  }
 
   function remember(record) {
     setDetails((current) => ({ ...current, [record.id]: record }))
@@ -456,18 +515,29 @@ export default function App() {
   return (
     <div className="app-shell">
       <Rail rooms={rooms} activeId={activeId} page={page} health={health} theme={theme} onSelect={selectRoom} onNew={() => openNew()} onLibrary={openLibrary}
-        onRegistry={openRegistry} onV3={() => openV3Sessions()} onMonitor={() => { setPage('monitor'); setNotice(null) }} onGuide={() => { setPage('guide'); setNotice(null) }} />
+        onRegistry={openRegistry} onV3={() => openV3Sessions()} onTasks={() => { setPage('tasks'); setNotice(null) }}
+        onHistory={() => { setPage('history'); setNotice(null) }}
+        onMonitor={() => { setPage('monitor'); setNotice(null) }} onGuide={() => { setPage('guide'); setNotice(null) }} />
       <main className="app-main">
         {notice && <div className={`toast ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.error ? <CircleAlert size={16} /> : <Terminal size={16} />}<span>{notice.text}</span><button className="icon-button" aria-label="关闭通知" onClick={() => setNotice(null)}>×</button></div>}
         {page === 'library' ? <ModelLibrary models={models} refresh={refreshModels} onBack={() => setPage(libraryReturn)} />
           : page === 'registry' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开共享注册表…</div>}>
             <RegistryPanel onBack={() => setPage('chat')} refreshModels={refreshModels} />
           </Suspense>
+          : page === 'tasks' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开后台任务中心…</div>}>
+            <TaskCenter onBack={() => setPage('chat')} onFlows={openV3Sessions} />
+          </Suspense>
+          : page === 'history' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开历史检索…</div>}>
+            <HistoryLibrary onBack={() => setPage('chat')} />
+          </Suspense>
           : page === 'monitor' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开消耗监控…</div>}>
             <UsageMonitor onBack={() => setPage('chat')} onFlows={openV3Sessions} />
           </Suspense>
+          : page === 'setup' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开设置向导…</div>}>
+            <SetupWizard initial={firstSetup} onClose={closeSetup} onDone={finishSetup} />
+          </Suspense>
           : page === 'guide' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开案例…</div>}>
-            <GuidePanel onRegistry={openRegistry} onFlows={openV3Sessions} onNew={openNew} />
+            <GuidePanel onSetup={openSetup} onRegistry={openRegistry} onFlows={openV3Sessions} onNew={openNew} />
           </Suspense>
           : page === 'v3-sessions' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开流程库…</div>}>
             <V3Sessions draft={v3Draft} entry={v3Entry} onOpen={openV3} onRenameDraft={syncRenamedV3Draft} onBack={() => setPage('chat')} />
