@@ -69,7 +69,7 @@ class Phase3Tests(unittest.TestCase):
         self.addCleanup(settings_env.stop)
 
     def live(self):
-        self.store.update_tool_settings({"zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)})
+        self.store.update_tool_settings({"verification_mode": "demo", "zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)})
 
     @contextmanager
     def server(self, db_path=None):
@@ -119,21 +119,21 @@ class Phase3Tests(unittest.TestCase):
         with self.server() as port:
             status, result = self.http(port, "GET", "/api/tools")
             self.assertEqual(status, 200)
-            self.assertEqual(result["settings"], {"zotero_mode": "demo", "zotero_lib_dir": ""})
+            self.assertEqual(result["settings"], {"verification_mode": "demo", "zotero_mode": "demo", "zotero_lib_dir": ""})
             self.assertEqual({row["name"]: row["side_effect"] for row in result["tools"]}, {
                 "zotero_status": "read_only", "zotero_inventory": "read_only", "zotero_recall": "read_only",
                 "zotero_extract_preview": "read_only", "zotero_apply": "workspace_edit", "run_verifier": "read_only",
                 "paper_style_collect": "read_only", "paper_style_preview": "read_only",
                 "paper_style_write": "workspace_edit",
             })
-            settings = {"zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)}
+            settings = {"verification_mode": "demo", "zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)}
             status, _ = self.http(port, "PUT", "/api/tools/settings", {
                 **settings, "padding": "x" * 70000,
             }, origin="https://foreign.invalid")
             self.assertEqual(status, 403)
             for invalid in ({"zotero_mode": "other"}, {"zotero_lib_dir": 17}):
                 self.assertEqual(self.http(port, "PUT", "/api/tools/settings", invalid)[0], 400)
-            self.assertEqual(self.store.get_tool_settings(), {"zotero_mode": "demo", "zotero_lib_dir": ""})
+            self.assertEqual(self.store.get_tool_settings(), {"verification_mode": "demo", "zotero_mode": "demo", "zotero_lib_dir": ""})
             status, saved = self.http(port, "PUT", "/api/tools/settings", settings, origin=f"http://127.0.0.1:{port}")
             self.assertEqual((status, saved["settings"]), (200, settings))
         with self.server() as port:
@@ -158,7 +158,7 @@ class Phase3Tests(unittest.TestCase):
             return CompletedProcess(argv, 0, json.dumps({"run_id": RUN_ID}), "")
 
         tools = ToolPluginRegistry(self.store, self.registry, subprocess_runner=runner)
-        settings = {"zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)}
+        settings = {"verification_mode": "demo", "zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)}
         self.assertEqual(tools.update_settings(settings), settings)
         self.assertEqual(self.store.get_tool_settings(), settings)
         capabilities = {"tool_policy": {"local_access": True, "workspace_write": False}}
@@ -404,7 +404,7 @@ class Phase3Tests(unittest.TestCase):
         self.assertEqual(saved["research_fixture"], {"scientist": {"card_id": "sol", "effort": "low"}})
 
     def test_11_verifier_live_runs_isolated_unittest_in_explicit_directory(self):
-        self.live()
+        self.store.update_tool_settings({"verification_mode": "live"})
         tests = self.directory / "tests"
         tests.mkdir()
         (tests / "test_fixture.py").write_text(
@@ -425,14 +425,14 @@ class Phase3Tests(unittest.TestCase):
 
     def test_12_tool_setting_environment_is_fallback_per_field(self):
         with patch.dict(os.environ, {"AGENTBRIDGE_ZOTERO_MODE": "live", "ZOTERO_INTRO_LIB_DIR": str(self.zotero_dir)}):
-            self.assertEqual(self.store.get_tool_settings(), {"zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)})
+            self.assertEqual(self.store.get_tool_settings(), {"verification_mode": "demo", "zotero_mode": "live", "zotero_lib_dir": str(self.zotero_dir)})
             self.store.update_tool_settings({"zotero_mode": "demo"})
-            self.assertEqual(self.store.get_tool_settings(), {"zotero_mode": "demo", "zotero_lib_dir": str(self.zotero_dir)})
+            self.assertEqual(self.store.get_tool_settings(), {"verification_mode": "demo", "zotero_mode": "demo", "zotero_lib_dir": str(self.zotero_dir)})
             self.store.update_tool_settings({"zotero_lib_dir": ""})
-            self.assertEqual(self.store.get_tool_settings(), {"zotero_mode": "demo", "zotero_lib_dir": ""})
+            self.assertEqual(self.store.get_tool_settings(), {"verification_mode": "demo", "zotero_mode": "demo", "zotero_lib_dir": ""})
 
     def test_13_research_release_requires_a_passing_verifier_receipt(self):
-        self.live()
+        self.store.update_tool_settings({"verification_mode": "live"})
         calls = []
 
         def runner(argv, **_kwargs):

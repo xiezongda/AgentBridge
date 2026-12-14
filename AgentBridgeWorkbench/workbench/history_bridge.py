@@ -51,12 +51,13 @@ def _reference(index, args, snapshot, redact):
     }
 
 
-def history_tool(store, name, args, redact):
+def history_tool(store, name, args, redact, *, history_project=None):
     path = history_path(store)
     if path is None or not path.is_file():
         raise ValueError("未找到当前工作台的历史快照。请先在对应工作台建立历史索引。")
     try:
         with closing(History(path)) as index:
+            index.conn.execute("BEGIN")
             summary = index.summary()
             snapshot = summary["built_utc"]
             if "snapshot" in args and args["snapshot"] != snapshot:
@@ -68,13 +69,18 @@ def history_tool(store, name, args, redact):
             if name == "search_history":
                 page = search_history(index, params, redact)
                 end = params.get("offset", 0) + len(page["rows"])
-                return {**common, **page, "projects": index.projects(),
+                return {**common, **page, "projects": index.projects(scope=params.get("scope", "active")),
                         "next_offset": end if end < page["total"] else None}
             if name == "read_history":
                 return {**common, **read_history(index, params, redact)}
             if name != "continue_history" or params.get("action", "preview") not in {"preview", "create"}:
                 raise ValueError("无效的历史接续操作。")
             reference = _reference(index, params, snapshot, redact)
+            # A conversation can be deliberately classified under more than one project.
+            if history_project is not None and not index.conn.execute(
+                "SELECT 1 FROM projects WHERE cid=? AND project=?", (reference["cid"], history_project)
+            ).fetchone():
+                raise ValueError("历史来源与当前项目不符。")
     except (sqlite3.Error, OSError, TypeError, KeyError, RecursionError):
         raise ValueError("无法读取当前工作台的历史快照，请检查索引状态。") from None
 

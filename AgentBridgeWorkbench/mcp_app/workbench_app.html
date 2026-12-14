@@ -532,6 +532,7 @@
             state.snapshot = await callServerTool('app_workbench_snapshot', snapshotArgs());
             throw new Error('审批检查点已更新，请查看当前预览。');
           }
+          if (!reviewPreview(loaded.preview).trim()) throw new Error('未能读到完整审批预览，请重新加载。');
           state.fullGatePreviews.set(sessionId, {
             checkpoint_id: checkpointId, preview: loaded.preview,
           });
@@ -546,7 +547,8 @@
       async function decideGate(sessionId, checkpointId, decision) {
         const session = state.snapshot?.sessions?.find((item) => item.session_id === sessionId)
           || (state.activeSession?.session_id === sessionId ? state.activeSession : null);
-        if (state.busy || session?.checkpoint_id !== checkpointId || session.status !== 'awaiting_human') return;
+        if (state.busy || !session || session.checkpoint_id !== checkpointId || session.status !== 'awaiting_human') return;
+        if (decision === 'approve' && session.preview_core_truncated && !fullGatePreview(session)) return;
         state.busy = true;
         if (decision === 'approve') state.executionStartedAt = Date.now();
         state.notice = null;
@@ -847,7 +849,7 @@
                 <textarea rows="2" data-gate-input="${esc(s.session_id)}" placeholder="可留空">${esc(state.gateFeedback[s.session_id] || '')}</textarea>
               </div>
               <div class="row">
-                <button class="btn primary" data-gate-action="approve" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>批准并继续</button>
+                <button class="btn primary" data-gate-action="approve" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy || coreTruncated ? 'disabled' : ''}>批准并继续</button>
                 <button class="btn" data-gate-action="revise" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>要求修改</button>
                 <button class="btn danger" data-gate-action="reject" data-sid="${esc(s.session_id)}" data-cid="${esc(s.checkpoint_id)}" ${state.busy ? 'disabled' : ''}>拒绝</button>
               </div>

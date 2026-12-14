@@ -254,7 +254,7 @@ export function CloneFlowDialog({ flows, groups, groupError, initialSourceId, cl
   </div>
 }
 
-export function ToolSettings() {
+export function ToolSettings({ onSave }) {
   const [settings, setSettings] = useState(null)
   const [notice, setNotice] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -274,6 +274,7 @@ export function ToolSettings() {
     try {
       const result = await api.updateToolSettings(settings)
       setSettings(result.settings)
+      onSave?.()
       setNotice({ text: '本地工具配置已保存。' })
     } catch (err) { setNotice({ error: true, text: err.message }) }
     finally { setBusy(false) }
@@ -286,6 +287,11 @@ export function ToolSettings() {
         setSettings({ ...settings, zotero_mode: event.target.value })}>
         <option value="demo">演示</option><option value="live">真实</option>
       </select></label>
+      <label>工程验收模式<select value={settings.verification_mode ?? 'demo'} disabled={busy} onChange={(event) =>
+        setSettings({ ...settings, verification_mode: event.target.value })}>
+        <option value="demo">演示</option><option value="live">真实</option>
+      </select></label>
+      <small>两项设置独立生效。真实验收会在工作目录执行命令。演示模式只模拟对应工具，模型仍可能联网。</small>
       <label>ZoteroIntroLib 目录<input className="tech-input" spellCheck={false}
         value={settings.zotero_lib_dir} disabled={busy} placeholder="包含 cli.py 的本地目录"
         onChange={(event) => setSettings({ ...settings, zotero_lib_dir: event.target.value })} /></label>

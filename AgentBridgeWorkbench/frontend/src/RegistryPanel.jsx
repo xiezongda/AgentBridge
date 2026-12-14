@@ -59,10 +59,13 @@ function RoleBindings({ snapshot, projectId, cards, busy, save }) {
   </>
 }
 
-export default function RegistryPanel({ onBack, refreshModels }) {
+export default function RegistryPanel({ onBack, refreshModels, initialProject = '' }) {
   const [snapshot, setSnapshot] = useState(null)
-  const [projectId, setProjectId] = useState('')
-  const [projectDraft, setProjectDraft] = useState('')
+  const [projectId, setProjectId] = useState(initialProject)
+  const [projectDraft, setProjectDraft] = useState(initialProject)
+  useEffect(() => {
+    if (initialProject && snapshot) document.getElementById('project-roles')?.scrollIntoView({ block: 'start' })
+  }, [initialProject, !!snapshot])
   const [profileName, setProfileName] = useState('')
   const [newProfile, setNewProfile] = useState('')
   const [busy, setBusy] = useState(false)
@@ -122,7 +125,7 @@ export default function RegistryPanel({ onBack, refreshModels }) {
             <p className="muted">角色按项目覆盖、当前配置档、全局绑定的顺序选中一项。该绑定留空时，推理等级继承最终选择的模型卡。</p>
             <RoleBindings snapshot={snapshot} cards={cards} busy={busy} save={save} />
           </section>
-          <section className="v3-card">
+          <section className="v3-card" id="project-roles">
             <h2>项目覆盖</h2>
             <form className="v3-inline" onSubmit={(event) => { event.preventDefault(); setProjectId(projectDraft.trim()) }}>
               <label>项目 ID<input list="registry-projects" placeholder="例如 my_project" value={projectDraft} onChange={(event) => setProjectDraft(event.target.value)} required />

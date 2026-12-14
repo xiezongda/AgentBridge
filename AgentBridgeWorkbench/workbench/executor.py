@@ -518,12 +518,15 @@ class WorkflowExecutor:
             flow_id=flow_id, thread_context=thread_context, continuation_context=continuation_context,
             effort_overrides=effort_overrides, before_external_node=before_external_node,
         )
+        from .workspace_guard import legacy_scope
+        with legacy_scope(execution.effective_workspaces, resolved_session_id):
+            result = execution.run()
         record = {
             "user_message": user_message,
             "workflow_version": conversation["workflow_version"],
             "workflow_snapshot": workflow,
             "model_cards_snapshot": {card_id: redact_model_card(card) for card_id, card in run_cards.items()},
-            **execution.run(),
+            **result,
         }
         if self.sanitize is not None:
             record = self.sanitize(record, run_cards.values())

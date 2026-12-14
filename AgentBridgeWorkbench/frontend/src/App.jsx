@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import {
-  Activity, ArrowRight, ArrowUp, BookOpen, ChevronRight, CircleAlert, GitBranch, History, LibraryBig, ListChecks, LoaderCircle,
+  Activity, Brain, FolderKanban, ArrowRight, ArrowUp, BookOpen, ChevronRight, CircleAlert, GitBranch, History, LibraryBig, ListChecks, LoaderCircle,
   MessageSquare, Network, Pencil, Plus, RotateCcw, Settings2, Sparkles, Terminal, Trash2,
 } from 'lucide-react'
 import { api } from './api.js'
@@ -14,7 +14,9 @@ import './styles.css'
 
 const RegistryPanel = lazy(() => import('./RegistryPanel.jsx'))
 const V3Sessions = lazy(() => import('./V3Sessions.jsx'))
+const ProjectCenter = lazy(() => import('./ProjectCenter.jsx'))
 const TaskCenter = lazy(() => import('./TaskCenter.jsx'))
+const MemoryCenter = lazy(() => import('./MemoryCenter.jsx'))
 const HistoryLibrary = lazy(() => import('./HistoryLibrary.jsx'))
 const UsageMonitor = lazy(() => import('./UsageMonitor.jsx'))
 const GuidePanel = lazy(() => import('./GuidePanel.jsx'))
@@ -27,7 +29,7 @@ const templateDescriptions = {
   blank: '从输入与输出节点开始搭建。',
 }
 
-function Rail({ activeId, rooms, page, health, theme, onSelect, onNew, onLibrary, onRegistry, onV3, onTasks, onHistory, onMonitor, onGuide }) {
+function Rail({ activeId, rooms, page, health, theme, onSelect, onNew, onLibrary, onRegistry, onV3, onProjects, onTasks, onHistory, onMemory, onMonitor, onGuide }) {
   return (
     <aside className="rail">
       <div className="brand"><BrandMark className="brand-mark" /><div><strong>AgentBridge</strong><small>WORKBENCH</small></div></div>
@@ -41,9 +43,11 @@ function Rail({ activeId, rooms, page, health, theme, onSelect, onNew, onLibrary
         <nav className="rail-navigation" aria-label="工作台导航">
           <button className={`room-button ${page === 'library' ? 'active' : ''}`} aria-current={page === 'library' ? 'page' : undefined} onClick={onLibrary}><LibraryBig size={16} /><span>模型库</span></button>
           <button className={`room-button ${page === 'registry' ? 'active' : ''}`} aria-current={page === 'registry' ? 'page' : undefined} title="模型总开关 &amp; MCP" onClick={onRegistry}><Settings2 size={16} /><span>模型总开关 &amp; MCP</span></button>
+          <button className={`room-button ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} title="项目中心" onClick={onProjects}><FolderKanban size={16} /><span>项目中心</span></button>
           <button className={`room-button ${page.startsWith('v3-') ? 'active' : ''}`} aria-current={page.startsWith('v3-') ? 'page' : undefined} title="流程库" onClick={onV3}><GitBranch size={16} /><span>流程库</span></button>
           <button className={`room-button ${page === 'tasks' ? 'active' : ''}`} aria-current={page === 'tasks' ? 'page' : undefined} title="后台任务中心" onClick={onTasks}><ListChecks size={16} /><span>后台任务中心</span></button>
           <button className={`room-button ${page === 'history' ? 'active' : ''}`} aria-current={page === 'history' ? 'page' : undefined} title="历史检索" onClick={onHistory}><History size={16} /><span>历史检索</span></button>
+          <button className={`room-button ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} title="记忆管理中心" onClick={onMemory}><Brain size={16} /><span>记忆管理中心</span></button>
           <button className={`room-button ${page === 'monitor' ? 'active' : ''}`} aria-current={page === 'monitor' ? 'page' : undefined} title="消耗监控" onClick={onMonitor}><Activity size={16} /><span>消耗监控</span></button>
           <button className={`room-button ${['guide', 'setup'].includes(page) ? 'active' : ''}`} aria-current={['guide', 'setup'].includes(page) ? 'page' : undefined} title="快速上手 &amp; 案例" onClick={onGuide}><BookOpen size={16} /><span>快速上手 &amp; 案例</span></button>
         </nav>
@@ -230,7 +234,10 @@ export default function App() {
   const [templates, setTemplates] = useState([])
   const [activeId, setActiveId] = useState(null)
   const [details, setDetails] = useState({})
-  const [page, setPage] = useState(() => ['#history', '#tasks'].includes(window.location.hash) ? window.location.hash.slice(1) : 'chat')
+  const [registryId, setRegistryId] = useState('')
+  const [projectEntry, setProjectEntry] = useState({})
+  const [historyFilter, setHistoryFilter] = useState('')
+  const [page, setPage] = useState(() => ['#history', '#tasks', '#projects', '#memory'].includes(window.location.hash) ? window.location.hash.slice(1) : 'chat')
   const [libraryReturn, setLibraryReturn] = useState('chat')
   const [firstSetup, setFirstSetup] = useState(null)
   const [workflow, setWorkflow] = useState(null)
@@ -247,17 +254,17 @@ export default function App() {
 
   useEffect(() => {
     function followHash() {
-      if (['#history', '#tasks'].includes(window.location.hash)) setPage(window.location.hash.slice(1))
-      else setPage(current => ['history', 'tasks'].includes(current) ? 'chat' : current)
+      if (['#history', '#tasks', '#projects', '#memory'].includes(window.location.hash)) setPage(window.location.hash.slice(1))
+      else setPage(current => ['history', 'tasks', 'projects', 'memory'].includes(current) ? 'chat' : current)
     }
     window.addEventListener('hashchange', followHash)
     return () => window.removeEventListener('hashchange', followHash)
   }, [])
 
   useEffect(() => {
-    if (['history', 'tasks'].includes(page)) {
+    if (['history', 'tasks', 'projects', 'memory'].includes(page)) {
       window.history.replaceState(window.history.state, '', '#' + page)
-    } else if (['#history', '#tasks'].includes(window.location.hash)) {
+    } else if (['#history', '#tasks', '#projects', '#memory'].includes(window.location.hash)) {
       window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
     }
   }, [page])
@@ -366,13 +373,26 @@ export default function App() {
     setNotice(options.notice ? { text: options.notice } : null)
   }
 
+  function openProjects(entry = {}) {
+    setProjectEntry(entry)
+    setPage('projects')
+    setNotice(null)
+  }
+
+  function openHistory(project = '') {
+    setHistoryFilter(project)
+    setPage('history')
+    setNotice(null)
+  }
+
   function openV3Sessions(entry = {}) {
     setV3Entry(entry)
     setPage('v3-sessions')
     setNotice(null)
   }
 
-  function openRegistry() {
+  function openRegistry(id) {
+    setRegistryId(typeof id === 'string' ? id : '')
     setPage('registry')
     setNotice(null)
   }
@@ -516,19 +536,25 @@ export default function App() {
     <div className="app-shell">
       <Rail rooms={rooms} activeId={activeId} page={page} health={health} theme={theme} onSelect={selectRoom} onNew={() => openNew()} onLibrary={openLibrary}
         onRegistry={openRegistry} onV3={() => openV3Sessions()} onTasks={() => { setPage('tasks'); setNotice(null) }}
-        onHistory={() => { setPage('history'); setNotice(null) }}
+        onHistory={() => openHistory()} onMemory={() => { setPage('memory'); setNotice(null) }} onProjects={() => openProjects()}
         onMonitor={() => { setPage('monitor'); setNotice(null) }} onGuide={() => { setPage('guide'); setNotice(null) }} />
       <main className="app-main">
         {notice && <div className={`toast ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.error ? <CircleAlert size={16} /> : <Terminal size={16} />}<span>{notice.text}</span><button className="icon-button" aria-label="关闭通知" onClick={() => setNotice(null)}>×</button></div>}
         {page === 'library' ? <ModelLibrary models={models} refresh={refreshModels} onBack={() => setPage(libraryReturn)} />
           : page === 'registry' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开共享注册表…</div>}>
-            <RegistryPanel onBack={() => setPage('chat')} refreshModels={refreshModels} />
+            <RegistryPanel key={registryId} initialProject={registryId} onBack={() => registryId ? openProjects({ projectId: registryId }) : setPage('chat')} refreshModels={refreshModels} />
+          </Suspense>
+          : page === 'projects' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开项目中心…</div>}>
+            <ProjectCenter key={JSON.stringify(projectEntry)} entry={projectEntry} onRegistry={openRegistry} onBack={() => setPage('chat')} onFlows={openV3Sessions} onHistory={openHistory} />
           </Suspense>
           : page === 'tasks' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开后台任务中心…</div>}>
             <TaskCenter onBack={() => setPage('chat')} onFlows={openV3Sessions} />
           </Suspense>
           : page === 'history' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开历史检索…</div>}>
-            <HistoryLibrary onBack={() => setPage('chat')} />
+            <HistoryLibrary key={historyFilter} project={historyFilter} onFlows={openV3Sessions} onProjects={openProjects} onBack={() => setPage('chat')} />
+          </Suspense>
+          : page === 'memory' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开记忆管理中心…</div>}>
+            <MemoryCenter onBack={() => setPage('chat')} onProjects={openProjects} onSetup={() => setPage('setup')} />
           </Suspense>
           : page === 'monitor' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开消耗监控…</div>}>
             <UsageMonitor onBack={() => setPage('chat')} onFlows={openV3Sessions} />
@@ -537,10 +563,10 @@ export default function App() {
             <SetupWizard initial={firstSetup} onClose={closeSetup} onDone={finishSetup} />
           </Suspense>
           : page === 'guide' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开案例…</div>}>
-            <GuidePanel onSetup={openSetup} onRegistry={openRegistry} onFlows={openV3Sessions} onNew={openNew} />
+            <GuidePanel onMemory={() => setPage('memory')} onSetup={openSetup} onRegistry={openRegistry} onFlows={openV3Sessions} onNew={openNew} />
           </Suspense>
           : page === 'v3-sessions' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开流程库…</div>}>
-            <V3Sessions draft={v3Draft} entry={v3Entry} onOpen={openV3} onRenameDraft={syncRenamedV3Draft} onBack={() => setPage('chat')} />
+            <V3Sessions onProjects={openProjects} draft={v3Draft} entry={v3Entry} onOpen={openV3} onRenameDraft={syncRenamedV3Draft} onBack={() => setPage('chat')} />
           </Suspense>
           : page === 'v3-editor' && v3Draft ? <FlowEditor key="v3-editor" colorMode={theme.colorMode} flowId={v3Draft.templateId} workflow={v3Draft.workflow} setWorkflow={editV3Workflow} models={v3Models}
             onSave={saveV3Workflow} onSaveAs={saveAsNewV3Workflow} saving={saving} onBack={() => openV3Sessions()} onLibrary={openLibrary}

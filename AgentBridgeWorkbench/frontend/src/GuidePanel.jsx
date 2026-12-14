@@ -33,7 +33,7 @@ const cases = [
     id: 'research',
     title: '案例 3：科研课题与数值模拟全流程实战',
     steps: [
-      '打开「科研课题研究与计算流」，输入研究问题、已有数据、对照条件及可量化的验收指标。需要执行本地独立验证时，填写待实施和验证的项目目录并启用真实模式。',
+      '打开「科研课题研究与计算流」，输入研究问题、已有数据、对照条件及可量化的验收指标。需要执行本地独立验证时，填写待实施和验证的项目目录，把「工程验收模式」设为真实。',
       '先看 Astra 的假设审查与 Neon 的研究计划。核对检验变量和通过条件，再批准 gate_lock_hypothesis，启动 Sol 实现。',
       '查看独立验证器回执和 Astra 的结论审计，对照数值结果、验收阈值与适用范围。有关键证据缺口时按审计意见补齐。',
       '在 gate_confirm_release 核对可发布结论与对应证据，再决定是否发布。',
@@ -87,7 +87,7 @@ const cases = [
       '需要长期复用时，在「新建项目绑定流程」填写新项目 ID，选择同一个模板并保存。可为各项目分别设置 coordinator、executor、reviewer 的模型卡或强度。固定了模型卡的节点优先使用该卡。',
       '点击「使用此绑定」，在「运行流程」填写目标仓库或 Git worktree 的绝对路径。只改本次选模时展开「覆盖本次模型和推理强度」。启动后在「会话记录」继续审批或查看回执。',
       '编辑已有模板并点「保存模板」会更新该模板。仅切换项目、目录或模型时，在项目绑定或运行表单修改。若要独立修改步骤，用「白话生成流程」保存为新模板。',
-      '如果要核对真实测试结果，先检查「本地工具配置」。演示模式返回模拟回执，真实模式下此模板的验证工具会在指定目录运行 Python unittest。',
+      '如果要核对真实测试结果，先检查「本地工具配置」里的「工程验收模式」。演示模式返回模拟回执，真实模式下此模板的验证工具会在指定目录运行 Python unittest。',
     ],
     prompt: '用 AgentBridge Workbench 的 run_flow 启动项目 my_project 的默认流程，将工作目录设为当前项目根目录的绝对路径。先给出仓库结构、测试入口和拟定范围。在审批点展示预览和 checkpoint_id，等我决定后继续。',
     actions: [
@@ -111,9 +111,20 @@ const cases = [
       { label: '查看模型卡与 MCP', registry: true },
     ],
   },
+  {
+    id: 'memory-center',
+    title: '案例 9 · 管理归档、已删除聊天与项目记忆',
+    steps: [
+      '在「记忆管理中心」选择来源，用标题或原文查找聊天。点「查看关联记忆」核对每条记忆的来源和引用状态。',
+      '客户端归档会暂停接续。已删除的会话进入回收站，来源暂时不可读时先进入待核对。工作台只管理本地副本。',
+      '恢复后核对当前状态。清理回收站副本前，请核对受影响的消息、记忆和交接快照。手工填写的项目档案独立保存。',
+    ],
+    prompt: '请只读查找我在这个目录下已经归档的会话，列出标题和时间。不要恢复、接续或启动流程。',
+    actions: [{ label: '打开记忆管理中心', memory: true }],
+  },
 ]
 
-export default function GuidePanel({ onSetup, onRegistry, onFlows, onNew }) {
+export default function GuidePanel({ onSetup, onRegistry, onFlows, onNew, onMemory }) {
   const [notice, setNotice] = useState(null)
 
   async function copy(caseId, prompt) {
@@ -134,6 +145,7 @@ export default function GuidePanel({ onSetup, onRegistry, onFlows, onNew }) {
   function openCaseAction(action, caseId) {
     if (action.copyConfig) return copy(caseId)
     if (action.registry) return onRegistry()
+    if (action.memory) return onMemory()
     if (action.templateId) return onNew(action.templateId)
     return onFlows(action.entry)
   }

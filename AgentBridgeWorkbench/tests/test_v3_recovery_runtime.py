@@ -221,7 +221,7 @@ class V3RecoveryTest(unittest.TestCase):
             self.advance_clock(0.75 if suite == "unittest" else 0.25)
             return CompletedProcess(argv, 0, "ok", "")
 
-        store = SimpleNamespace(get_tool_settings=lambda: {"zotero_mode": "live"})
+        store = SimpleNamespace(get_tool_settings=lambda: {"verification_mode": "live"})
         plugins = ToolPluginRegistry(store, FixtureRegistry(), runner=run_process)
         self.enterContext(patch.object(plugins, "_redactor", return_value=lambda value: value))
         executor = WorkflowV3Executor(FixtureRegistry(), model_runner=plan, tool_plugins=plugins)

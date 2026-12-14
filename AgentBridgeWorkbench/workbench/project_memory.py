@@ -7,6 +7,7 @@ import re
 import sqlite3
 
 from .history_reader import APP_ID
+from .history_state import ensure_state, install_views, next_id
 
 
 KINDS = ("requirement", "decision", "result", "failure", "todo")
@@ -32,20 +33,27 @@ _SCHEMA = (
 
 # Recheck project membership at read/review time. An old project loses access
 # immediately after reclassification, including before the next extraction.
-_VISIBLE = """
+_EVIDENCE = """
     WITH evidence AS (
-        SELECT src.memory_id,min(src.mid) anchor,count(*) source_count
+        SELECT src.memory_id,coalesce(min(src.mid) FILTER(WHERE v.state='active'),min(src.mid)) anchor,
+               count(*) source_count
         FROM project_memory_sources src JOIN project_memories mem USING(memory_id)
         JOIN messages msg USING(mid) JOIN projects p ON p.cid=msg.cid AND p.project=mem.project
+        JOIN history_visibility v ON v.cid=msg.cid
+        {filter}
         GROUP BY src.memory_id
     )
 """
-_SELECT = _VISIBLE + """
+_VISIBLE = _EVIDENCE.format(filter="WHERE v.state='active'")
+_MANAGED = _EVIDENCE.format(filter="")
+_FIELDS = """
     SELECT mem.memory_id,mem.project,mem.kind,mem.text,mem.status,mem.revision,mem.updated_at,
            mem.superseded_by,e.source_count,msg.cid,msg.line,msg.created_at,msg.role,s.host
     FROM project_memories mem JOIN evidence e USING(memory_id)
     JOIN messages msg ON msg.mid=e.anchor JOIN sessions s ON s.cid=msg.cid
 """
+
+_SELECT = _VISIBLE + _FIELDS
 
 # Conservative patterns pick whole, self-contained lines, never partial sentences.
 # A reported result is a candidate statement, not independently verified evidence.
@@ -127,6 +135,9 @@ def _open(db, *, write=False):
             version = conn.execute("SELECT built_utc FROM snapshot").fetchone()
             if not version:
                 raise ValueError("历史库缺少建库标识。")
+            if write:
+                ensure_state(conn)
+            install_views(conn)
             yield conn, version[0]
     except sqlite3.Error as exc:
         raise ValueError(f"项目记忆数据库操作失败，请检查历史库和写入权限。{type(exc).__name__}") from exc
@@ -150,10 +161,11 @@ def extract_memories(db):
             for statement in _SCHEMA:
                 conn.execute(statement)
         stamp = _now()
+        memory_id = next_id(conn, memory=True)
         cursors = {}
         rows = conn.execute("""
             SELECT p.project,m.cid,m.mid,m.role,m.status,m.clipped,m.body
-            FROM projects p JOIN messages m USING(cid)
+            FROM projects p JOIN messages m USING(cid) JOIN active_history USING(cid)
             LEFT JOIN project_memory_cursors c ON p.project=c.project AND p.cid=c.cid
             WHERE m.mid>coalesce(c.last_mid,0)
             ORDER BY m.mid
@@ -166,10 +178,12 @@ def extract_memories(db):
                 continue
             for kind, line in _candidates(item["role"], item["body"]):
                 key = (project, kind, line.rstrip("。.!！"))
-                added += conn.execute("""
-                    INSERT INTO project_memories(project,kind,original,text,updated_at) VALUES(?,?,?,?,?)
+                created = conn.execute("""
+                    INSERT INTO project_memories(memory_id,project,kind,original,text,updated_at) VALUES(?,?,?,?,?,?)
                     ON CONFLICT(project,kind,original) DO NOTHING
-                """, (*key, line, stamp)).rowcount
+                """, (memory_id, *key, line, stamp)).rowcount
+                added += created
+                memory_id += created
                 linked += conn.execute("""
                     INSERT INTO project_memory_sources(memory_id,mid)
                     SELECT memory_id,? FROM project_memories WHERE project=? AND kind=? AND original=?
@@ -186,16 +200,23 @@ def _positive(value):
     return type(value) is int and 1 <= value < 2**63
 
 
-def list_memories(db, *, project="", status="confirmed", kind="", query="", limit=30, offset=0):
+def list_memories(db, *, project="", status="confirmed", kind="", query="", limit=30, offset=0,
+                  management=False, cid="", include_inactive=False):
     """Use one read transaction for the counters, source positions and review revisions."""
     if not all(isinstance(v, str) and "\0" not in v for v in (project, status, kind, query)):
         raise ValueError("项目记忆筛选参数无效。")
+    if not isinstance(cid, str) or "\0" in cid or type(include_inactive) is not bool:
+        raise ValueError("无效的记忆来源。")
     if status not in (*STATUSES, "all") or kind not in (*KINDS, ""):
         raise ValueError("项目记忆类型或状态无效。")
     if not _positive(limit) or limit > 100 or type(offset) is not int or not 0 <= offset < 2**63:
         raise ValueError("每页数量应为 1 至 100 的整数，起始位置应为非负整数。")
     with _open(db) as (conn, snapshot):
-        projects = [r[0] for r in conn.execute("SELECT DISTINCT project FROM projects ORDER BY project COLLATE NOCASE")]
+        show_all = management and include_inactive
+        evidence = _MANAGED if show_all else _VISIBLE
+        eligible = "" if show_all else " JOIN active_history USING(cid)"
+        projects = [r[0] for r in conn.execute("SELECT DISTINCT project FROM projects" + eligible
+                                               + " ORDER BY project COLLATE NOCASE")]
         counts = dict.fromkeys(STATUSES, 0)
         page = dict(snapshot=snapshot, rows=[], counts=counts, projects=projects, total=0, next_offset=None)
         if not _exists(conn):
@@ -204,6 +225,11 @@ def list_memories(db, *, project="", status="confirmed", kind="", query="", limi
         if project:
             filters.append("mem.project=?")
             params.append(project)
+        if management and cid:
+            filters.append(f"""EXISTS (SELECT 1 FROM project_memory_sources src JOIN messages m USING(mid)
+                JOIN projects p USING(cid) {eligible}
+                WHERE src.memory_id=mem.memory_id AND m.cid=? AND p.project=mem.project)""")
+            params.append(cid)
         if kind:
             filters.append("mem.kind=?")
             params.append(kind)
@@ -211,17 +237,29 @@ def list_memories(db, *, project="", status="confirmed", kind="", query="", limi
             filters.append("instr(lower(mem.text),lower(?))>0")
             params.append(query)
         where = " WHERE " + " AND ".join(filters)
-        counts.update(conn.execute(_VISIBLE + """
-            SELECT mem.status,count(*) FROM project_memories mem JOIN evidence USING(memory_id)
+        counts.update(conn.execute(evidence + """
+            SELECT mem.status,count(*) FROM project_memories mem JOIN evidence e USING(memory_id)
         """ + where + " GROUP BY mem.status", params))
         page["total"] = counts[status] if status != "all" else sum(counts.values())
         if status != "all":
             where += " AND mem.status=?"
             params.append(status)
-        rows = conn.execute(_SELECT + where + """
+        rows = conn.execute(evidence + _FIELDS + where + """
             ORDER BY mem.updated_at DESC,msg.created_at DESC,mem.memory_id DESC LIMIT ? OFFSET ?
         """, (*params, limit, offset))
         page["rows"] = [dict(row, snapshot=snapshot) for row in rows]
+        if management:
+            for row in page["rows"]:
+                row["sources"] = [dict(r) for r in conn.execute("""
+                    SELECT m.cid,m.line,m.role,m.created_at,s.title,s.host,v.revision,v.state AS visibility
+                    FROM project_memory_sources src JOIN messages m USING(mid)
+                    JOIN sessions s USING(cid) JOIN projects p USING(cid) JOIN history_visibility v USING(cid)
+                    WHERE src.memory_id=? AND p.project=? AND (? OR v.state='active')
+                    ORDER BY v.state='active' DESC,m.mid
+                """, (row["memory_id"], row["project"], show_all))]
+                row["active_count"] = sum(s["visibility"] == "active" for s in row["sources"])
+                row["eligible"] = bool(row["active_count"] and row["status"] == "confirmed"
+                                       and row["project"] != "未归类")
         end = offset + len(page["rows"])
         if end < page["total"]:
             page["next_offset"] = end
@@ -290,3 +328,62 @@ def review_memory(db, *, memory_id, action, revision, snapshot, text=None, super
             UPDATE project_memories SET status=?,text=?,updated_at=?,revision=revision+1 WHERE memory_id=?
         """, (new_status, new_text, stamp, memory_id))
         return dict(_review_target(conn, memory_id, revision + 1), snapshot=current)
+
+
+def context_history(db, project, *, hosts=(), since="", until="", raw=False, query="", mids=None):
+    """Stream current project evidence from one snapshot. Filter *before* deduplication
+    so a confirmed note with multiple sources can cite the requested client.
+    """
+    if not project or project == "未归类":
+        raise ValueError("请先将历史会话归类到具体项目。")
+    filters, params = ["p.project=?"], [project]
+    if hosts:
+        filters.append("s.host IN (" + ",".join("?" for _ in hosts) + ")")
+        params.extend(hosts)
+    if mids is not None:
+        filters.append("m.mid IN (" + ",".join("?" for _ in mids) + ")")
+        params.extend(mids)
+    for value, op in ((since, ">="), (until, "<=")):
+        if value:
+            filters.append(f"julianday(m.created_at){op}julianday(?)")
+            params.append(value)
+    where = " AND ".join(filters)
+    base = " FROM messages m JOIN sessions s USING(cid) JOIN projects p USING(cid) JOIN active_history USING(cid)"
+    fields = "m.mid,m.cid,m.line,m.role,m.created_at,s.host"
+    with _open(db) as (conn, snapshot):
+        if _exists(conn):
+            rows = conn.execute(f"""
+                SELECT * FROM (
+                    SELECT {fields},mem.memory_id,mem.revision,mem.kind,mem.text,
+                        row_number() OVER (PARTITION BY mem.memory_id ORDER BY m.mid) AS anchor
+                    {base} JOIN project_memory_sources src USING(mid) JOIN project_memories mem USING(memory_id)
+                    WHERE {where} AND mem.project=p.project AND mem.status='confirmed'
+                ) WHERE anchor=1 OR ?""", (*params, mids is not None))
+            for row in rows:
+                yield dict(row, snapshot=snapshot)
+        if raw:
+            # The existing trigram index accepts quoted literal phrases. Keep
+            # semantic-only matches eligible, even without literal overlap.
+            exact = "NULL"
+            if len(query) >= 3:
+                exact = "m.mid IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)"
+                params.insert(0, '"' + query.replace('"', '""') + '"')
+            rows = conn.execute(f"""
+                SELECT {fields},m.body AS text,m.clipped,{exact} AS exact
+                {base} WHERE {where} AND m.status='DONE' AND m.role IN ('user','assistant')
+                AND m.body<>''""", params)
+            for row in rows:
+                yield dict(row, snapshot=snapshot)
+
+
+def source_text(db, project, source):
+    """Revalidate both the snapshot and the current project mapping at read time."""
+    with _open(db) as (conn, snapshot):
+        if snapshot == source["snapshot"]:
+            row = conn.execute("""
+                SELECT body FROM messages m JOIN projects p USING(cid) JOIN active_history USING(cid)
+                WHERE p.project=? AND m.cid=? AND m.line=?""",
+                (project, source["cid"], source["line"])).fetchone()
+            if row:
+                return row["body"]
+    raise ValueError("历史原文已变化或移出本项目，请重新预览。")

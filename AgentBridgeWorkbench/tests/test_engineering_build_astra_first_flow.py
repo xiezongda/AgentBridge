@@ -44,7 +44,7 @@ class AstraFirstEngineeringTests(unittest.TestCase):
         self.workflow = validate_workflow_v3(self.template["workflow"])
         self.store = self.open_store(self.directory / "workbench.sqlite3")
         self.registry = SharedRegistryBridge(self.directory / "registry.json")
-        self.store.update_tool_settings({"zotero_mode": "demo"})
+        self.store.update_tool_settings({"verification_mode": "demo"})
         self.model_outputs = dict(MODEL_OUTPUTS)
         self.model_launches = []
         self.verifier_launches = []
@@ -175,7 +175,7 @@ class AstraFirstEngineeringTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("pytest") is not None, "Real verifier subprocess tests require pytest")
     def test_real_verifier_requires_success_from_both_suites(self):
-        self.store.update_tool_settings({"zotero_mode": "live"})
+        self.store.update_tool_settings({"verification_mode": "live"})
         tests_dir = self.project / "tests"
         tests_dir.mkdir()
         (tests_dir / "test_project.py").write_text(
@@ -298,7 +298,7 @@ class AstraFirstEngineeringTests(unittest.TestCase):
         self.assertEqual(self.runtime.get_session(completed["session_id"])["turn"], 1)
 
     def test_huge_verifier_failure_log_is_bounded_and_still_reaches_review_code(self):
-        self.store.update_tool_settings({"zotero_mode": "live"})
+        self.store.update_tool_settings({"verification_mode": "live"})
         huge_failure = ("HEADER-FAILURE\n" + ("x" * 130_000) + "\nTAIL-ASSERTION-ERROR")
 
         def run_huge_failure(argv, **_options):

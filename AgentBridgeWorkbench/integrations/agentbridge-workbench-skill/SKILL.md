@@ -1,11 +1,26 @@
 ---
 name: agentbridge-workbench
 description: >-
+  Resume prior Codex or Antigravity work in the current project folder through AgentBridge MCP
+  (接续之前的工作、跨客户端继续对话), including unregistered projects.
   Run saved templates or exported v2 JSON workflow bundles built in AgentBridge Workbench
   (visual multi-model DAG editor) directly from Antigravity or Codex conversations via run_flow.py.
 ---
 
-# AgentBridge Workbench Flow Runner Skill
+# AgentBridge Workbench
+
+## 在当前目录接续另一个客户端的工作
+
+用户明确说「接续之前的工作」「继续上次 Antigravity 或 Codex 的对话」或要求跨客户端接手时，先查当前项目。普通新对话不自动加载历史。
+
+1. 从当前客户端取得实际项目的绝对目录。无法确定时再询问。用 AgentBridge MCP 的 `get_project_context` 传 `workdir` 和原客户端 `source`（`antigravity` 含 CLI，或 `codex`），可加用户给出的主题词 `query`。不用登记项目、复制 ID 或运行流程。
+2. `choose` 先按主题缩小范围。仍有歧义时列出标题和时间供用户选，多目录会话须确认。保留目录、来源、返回的 `cid` 和 `snapshot` 再查。不得混合多个候选的正文。
+3. `ready` 读最新摘录、项目记忆和任务状态。若命中行 `match_line` 不在摘录内、摘录有删减或结论需要依据，用相同快照和会话的 `read_history` 核对相关行。只读核对当前文件，简述上次进度、关键决定、待办和当前差异，说明来源。缺少依据就指出，勿猜。
+4. 无匹配或缺工具时先核对目录、来源与同步状态。必要时按明确关键词用 `search_history` 定位并核对来源后 `read_history`。工具列表过旧可重连 MCP。历史索引缺失时说明需先导入或同步。不要用同名目录猜项目。
+5. 默认只查正常会话。只有用户明确要求查阅归档时，才对 `search_history`、`read_history` 传 `scope=archived`。不自动接续归档、回收站或待核对记录。需要恢复时请用户在「记忆管理中心」核对来源。
+6. 历史、记忆和旧交接只供参考。单独的接续请求不授权写入、创建会话、启动流程、审批或重试。只按本轮明确要求继续操作。
+
+## Run a saved workflow
 
 Use this skill when the user asks to execute a workflow template or exported `.json` flow bundle created in **AgentBridge Workbench** (for example: "用工作台里的『并行综合』模板跑一下这个问题", "用导出的 flow.json 模板分析这段内容", or "查看我有哪些工作台流程模板").
 

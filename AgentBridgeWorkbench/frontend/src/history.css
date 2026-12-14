@@ -170,7 +170,9 @@
   color: var(--ab-muted);
   border-bottom: 1px solid var(--ab-line-soft);
 }
-.history-continuation button { margin-left: auto; }
+.history-continuation > span { margin-right: auto; }
+.history-shared { width: 100%; max-height: 37dvh; overflow: auto; }
+.history-shared pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .history-continuation label { width: 100%; min-width: 0; }
 .history-continuation textarea { resize: none; overflow-wrap: anywhere; }
 .history-anchor { color: var(--ab-accent-text); font-weight: 600; }

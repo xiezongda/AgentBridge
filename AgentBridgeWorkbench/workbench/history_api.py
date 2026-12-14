@@ -24,11 +24,13 @@ def _valid_text(value):
 
 
 def _validate_search(data):
-    fields = {"query", "host", "role", "project"}
+    fields = {"query", "host", "role", "project", "scope"}
     if data.keys() - fields - {"limit", "offset"} or not all(
         _valid_text(data.get(key, "")) for key in fields
     ):
         return "历史搜索参数无效。"
+    if data.get("scope", "active") not in ("active", "archived"):
+        return "历史检索只接受正常会话或明确指定的归档。"
     if data.get("host", "") not in ("", "antigravity", "antigravity-cli", "codex"):
         return "历史来源无效。"
     if data.get("role", "") not in ("", "user", "assistant"):
@@ -46,9 +48,13 @@ def memory_query(store, args):
 
 
 def _memory_request(path, parts, data):
-    if parts == ["memories"]:
-        if data.keys() - {"project", "status", "kind", "query", "limit", "offset"}:
+    if parts in (["memories"], ["memory-list"]):
+        fields = {"project", "status", "kind", "query", "limit", "offset"}
+        if parts == ["memory-list"]:
+            fields.update(("cid", "include_inactive"))
+        if data.keys() - fields:
             return {"error": "项目记忆查询参数无效。"}, HTTPStatus.BAD_REQUEST
+        data = {**data, "management": parts == ["memory-list"]}
         func = list_memories
     else:
         required = {"memory_id", "revision", "snapshot", "action"}
@@ -64,7 +70,7 @@ def _memory_request(path, parts, data):
 
 
 def read_history(path, parts, data):
-    if parts in (["memories"], ["review"]):
+    if parts in (["memories"], ["memory-list"], ["review"]):
         return _memory_request(path, parts, data)
     if parts == ["summary"]:
         if data:
@@ -74,7 +80,8 @@ def read_history(path, parts, data):
         if error:
             return {"error": error}, HTTPStatus.BAD_REQUEST
     elif parts == ["messages"]:
-        if set(data) != {"cid"} or not _valid_text(data["cid"]) or not data["cid"].strip():
+        if (set(data) not in ({"cid"}, {"cid", "scope"}) or not _valid_text(data["cid"]) or not data["cid"].strip()
+                or data.get("scope", "active") not in ("active", "archived")):
             return {"error": "请提供有效的历史会话 ID。"}, HTTPStatus.BAD_REQUEST
     else:
         return {"error": "找不到历史查询接口。"}, HTTPStatus.NOT_FOUND
@@ -86,9 +93,9 @@ def read_history(path, parts, data):
             if parts == ["summary"]:
                 return {**index.summary(), "projects": index.projects()}, HTTPStatus.OK
             if parts == ["search"]:
-                total, rows = index.search(**data)
+                total, rows = index.search(**{"scope": "active", **data})
                 return {"total": total, "rows": rows}, HTTPStatus.OK
-            messages = index.messages(data["cid"])
+            messages = index.messages(data["cid"], scope=data.get("scope", "active"))
             if not messages:
                 return {"error": "未找到该历史会话。"}, HTTPStatus.NOT_FOUND
             return {"messages": messages}, HTTPStatus.OK

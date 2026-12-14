@@ -39,6 +39,8 @@ class _WorkbenchServer(ThreadingHTTPServer):
         self.registry = registry
         self.clients = task_control.WebClients()
         self._model_library_lock = Lock()
+        self._handoff_lock = Lock()
+        self._handoff_previews = {}
         self.executor = WorkflowExecutor(store, adapter_registry, sanitize=self.redact)
         self.runtime = SessionRuntime(
             store, registry, adapter_registry=adapter_registry,
@@ -518,7 +520,7 @@ class _Handler(BaseHTTPRequestHandler):
                 break
             remaining -= len(block)
 
-    def _setup(self):
+    def _local_request(self):
         port = self.server.server_port
         hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost", "[::1]")}
         if port == 80:
@@ -526,7 +528,30 @@ class _Handler(BaseHTTPRequestHandler):
         if (not ip_address(self.client_address[0]).is_loopback
                 or len(self.headers.get_all("Host", [])) != 1 or self.headers.get("Host", "").lower() not in hosts
                 or len(self.headers.get_all("Origin", [])) > 1 or not self._same_origin()):
-            return self._reject_history("仅允许本机工作台访问初始化向导。", HTTPStatus.FORBIDDEN)
+            self._reject_history("仅允许本机工作台访问。", HTTPStatus.FORBIDDEN)
+            return False
+        return True
+
+    def _projects(self, parts):
+        from .project_api import project_request
+        if not self._local_request():
+            return
+        if urlsplit(self.path).query:
+            return self._reject_history("请通过请求正文提交参数。", HTTPStatus.BAD_REQUEST)
+        if self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                return self._reject_history("项目操作只支持 JSON。", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            data = self._read_json()
+        elif self.command in ("GET", "HEAD"):
+            data = None
+        else:
+            return self._reject_history("请使用 GET 或 POST。", HTTPStatus.METHOD_NOT_ALLOWED)
+        result = project_request(self.server, parts, data)
+        return self._json(self.server.redact(result, redact_keys=False))
+
+    def _setup(self):
+        if not self._local_request():
+            return
         if self.command == "POST":
             if self.headers.get_content_type() != "application/json":
                 return self._reject_history("初始化设置仅支持 JSON。", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
@@ -561,8 +586,19 @@ class _Handler(BaseHTTPRequestHandler):
             data = self._read_json()
         except (ValueError, OverflowError, RecursionError):
             return self._json({"error": "历史查询格式错误。"}, HTTPStatus.BAD_REQUEST)
+        if parts == ["center"]:
+            from .history_center import center_request
+            result, status = center_request(self.server.store, data)
+            return self._json(result, status)
         if parts == ["review"] and data.get("text") != self.server.redact(data.get("text")):
             return self._json({"error": "请先删除记忆中的凭据。"}, HTTPStatus.BAD_REQUEST)
+        if parts == ["continue"]:
+            from .history_bridge import history_tool
+            if (data.keys() - {"action", "cid", "line", "snapshot"} or not data.get("snapshot")
+                    or not isinstance(data.get("cid"), str) or type(data.get("line")) is not int):
+                raise ValueError("请先选择一条带快照和行号的历史消息。")
+            result = history_tool(self.server.store, "continue_history", data, self.server.redact)
+            return self._json(self.server.redact(result))
         result, status = read_history(self.server.history_path, parts, data)
         return self._json(result, status)
 
@@ -577,6 +613,9 @@ class _Handler(BaseHTTPRequestHandler):
         if parts == ["environment"] and method in ("GET", "HEAD"):
             return self._json(environment_info())
         resource = parts[0] if parts else None
+        if resource == "projects":
+            self._history_request = True
+            return self._projects(parts[1:])
         if parts == ["setup"]:
             self._history_request = True
             return self._setup()

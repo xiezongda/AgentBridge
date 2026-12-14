@@ -390,6 +390,17 @@ def exercise(tab, snapshot, folder):
     assert json.loads(tab.js('window.copied').split("\n", 1)[1]) == {
         "cid": new_cid, "line": 8, "snapshot": snapshot,
     }
+    # While the transcript is open, simulate a change reported by the independent
+    # watcher. The old message and continuation must leave the default reader.
+    history = folder / "data" / "antigravity_history" / "history.sqlite3"
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("INSERT INTO history_state VALUES (?, 'archived', 'follow', 'client_archive', '', 0, 1, 'test')",
+                   (new_cid,))
+    tab.until("document.querySelector('.history-page')?.textContent.includes('没有找到')")
+    assert not tab.js("!!document.querySelector('.history-continuation,.history-reader')")
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("UPDATE history_state SET native='active',revision=2 WHERE cid=?", (new_cid,))
+    tab.until(f"document.querySelector('{SELECTED}')?.textContent.includes('补充验收清单')")
     tab.js("Object.assign(window.testSync, {state:'error', issues:2}); true")
     tab.until("document.querySelector('.history-sync-info [data-state=error]')?.textContent.includes('2 项异常')")
     tab.size(390, 844)

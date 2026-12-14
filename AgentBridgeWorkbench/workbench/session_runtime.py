@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .adapters import AdapterRegistry
 from .network_recovery import route_scope
-from . import task_control
+from . import task_control, workspace_guard
 from .executor import WorkflowExecutor
 from .graph import REFERENCE_SCOPE, validate_workflow
 from .memory_context import project_references
@@ -458,6 +458,9 @@ class SessionRuntime:
             "gate_decisions": metadata.get("gate_decisions", []),
             "error_message": metadata.get("error_message"),
             "usage_summary": usage_summary,
+            **({"workdir": metadata["workdir"], "workspace_mode": metadata["workspace_mode"],
+                "git_baseline": workspace_guard.git.public_snapshot(metadata["git_baseline"])}
+               if metadata.get("workspace_managed") else {}),
             **{key: metadata[key] for key in (*_WORKER_FIELDS, "started_at", "finished_at") if key in metadata},
             **{key: metadata[key] for key in ("conversation_id", "legacy_turn", "project_id", "thread_id", "harness") if key in metadata},
         })
@@ -613,6 +616,12 @@ class SessionRuntime:
             with self._claim_lock:
                 self._active_legacy_turns -= 1
 
+    def _run_claimed(self, record, execute, *, rejecting=False):
+        # Scope and lease checks precede the durable claim so conflicts never consume a gate.
+        with workspace_guard.run_scope(self.store, record, rejecting=rejecting):
+            claimed = self._claim(record)
+            return self._finish(claimed, lambda: execute(claimed))
+
     def _claim(self, record):
         with self._claim_lock:
             if self._shutting_down:
@@ -637,8 +646,12 @@ class SessionRuntime:
         with self._claim_lock:
             if self._shutting_down:
                 raise ConflictError("The workflow worker is shutting down.")
+        # A source can become unavailable between two model or tool nodes.
+        ctx = self._active_run.get()
+        if ctx and ctx["references"]:
+            self._require_sources(ctx["references"])
 
-    def _thread_context(self, thread_id, *, allow_deleted=False):
+    def _thread_context(self, thread_id, *, allow_deleted=False, citations=None):
         thread = self.store.get_thread(thread_id, limit=_CONTEXT_TURNS)
         if thread is None:
             if allow_deleted:
@@ -651,7 +664,14 @@ class SessionRuntime:
         ]
         # Recent real turns take priority. Archived text never supplies the current input or a gate decision.
         if thread.get("history_reference") and len(excerpts) < _CONTEXT_TURNS:
+            if citations is not None:
+                citations.append({k: thread["history_reference"][k] for k in ("cid", "line", "snapshot")})
             excerpts.extend(self._safe(thread["history_reference"]["excerpts"])[:_CONTEXT_TURNS - len(excerpts)])
+        if thread.get("handoff") and len(excerpts) < _CONTEXT_TURNS:
+            if citations is not None:
+                from .history_links import packet_links
+                citations.extend(packet_links(thread["handoff"], self.store))
+            excerpts.extend(self._safe(thread["handoff"]["excerpts"])[:_CONTEXT_TURNS - len(excerpts)])
         return _bounded_reference(excerpts)
 
     def _harness(self, harness):
@@ -676,7 +696,9 @@ class SessionRuntime:
 
     @route_scope()
     def _finish(self, record, execute):
+        from .history_links import run_links
         token = self._active_run.set({
+            "references": run_links(self.store, record["metadata"]),
             "session_id": record["session_id"],
             "flow_id": record["flow_id"],
             "flow_name": record["workflow_snapshot"].get("name") or record["flow_id"],
@@ -686,6 +708,8 @@ class SessionRuntime:
         try:
             with task_control.running_task(self.store, record) as control:
                 result = execute()
+                if result["status"] != "rejected":
+                    workspace_guard.refresh_baseline(record)
         except (KeyboardInterrupt, SystemExit):
             self._stop_session(record, status="interrupted", reason=_SHUTDOWN_REASON, stopped_at=datetime.now(UTC))
             raise
@@ -771,16 +795,18 @@ class SessionRuntime:
         return self._run_legacy(record, user_input, overrides)
 
     def start_session(self, flow_ref, user_input, *, model_overrides=None, workdir=None, project_id=None,
-                      thread_id=None, harness=None, memory_project=None):
+                      thread_id=None, harness=None, memory_project=None, context_selection=None, _preview=False):
         thread_metadata = {}
         if harness is not None or thread_id is not None:
             thread_metadata["harness"] = self._harness("Workbench" if harness is None else harness)
         if thread_id is not None:
             thread_id = require_text(thread_id, "thread_id")
+            sources = []
             thread_metadata.update({
                 "thread_id": thread_id,
-                "thread_context": self._thread_context(thread_id),
+                "thread_context": self._thread_context(thread_id, citations=sources),
             })
+            thread_metadata["thread_sources"] = sources
         if project_id is not None:
             project_id = require_text(project_id, "project_id")
             if "\0" in project_id or self._safe(project_id) != project_id:
@@ -790,6 +816,11 @@ class SessionRuntime:
                 if binding is None:
                     raise KeyError(f"No flow bound to project: {project_id}")
                 flow_ref = binding["flow_id"]
+        from .projects import project_for_run
+        from .workspace_guard import bind_project
+        project = project_for_run(self.store, project_id)
+        if project:
+            workdir = bind_project(project, workdir)
         flow_id, workflow, flow_name = self._flow(flow_ref)
         if not isinstance(workflow, dict):
             raise ValueError("Workflow must be an object")
@@ -811,14 +842,19 @@ class SessionRuntime:
             if not isinstance(workdir, (str, Path)) or not str(workdir).strip():
                 raise ValueError("workdir must be a nonempty path")
             explicit_workdir = workflow.get("format_version") == 3 and workflow.get("require_explicit_workdir")
-            resolved_workdir = workdir if explicit_workdir else str(Path(workdir).resolve())
+            resolved_workdir = workdir if explicit_workdir else str(Path(workdir).expanduser().resolve())
             workdir = self._safe(resolved_workdir)
             if explicit_workdir and workdir != resolved_workdir:
                 raise ValueError("workdir must not contain stored credentials.")
-        if memory_project is not None:
-            thread_metadata.update(self._safe(project_references(self.store, workflow, memory_project, user_input)))
+        if memory_project is not None or context_selection is not None:
+            thread_metadata.update(self._safe(project_references(
+                self.store, workflow, memory_project, user_input, selection=context_selection, project_id=project_id)))
+        if _preview:
+            from .projects import preview_run
+            return preview_run(self, project, workflow, overrides, {
+                **thread_metadata, "project_id": project_id, "workdir": workdir})
         self._recover_sessions()
-        record = self._claim({
+        record = {
             "session_id": uuid4().hex, "workflow_snapshot": workflow, "flow_id": flow_id,
             "status": "running", "metadata": {
                 "created_at": datetime.now(UTC).isoformat(timespec="milliseconds"), "turn": 1,
@@ -826,8 +862,17 @@ class SessionRuntime:
                 **({"flow_name": flow_name} if thread_metadata and isinstance(flow_name, str) and flow_name else {}),
                 **({"project_id": project_id} if project_id is not None else {}),
             },
-        })
-        return self._finish(record, lambda: self._run(record, user_input, overrides))
+        }
+        return self._run_claimed(record, lambda claimed: self._run(claimed, user_input, overrides))
+
+    def _check_reference_sources(self, record):
+        from .history_links import run_links
+        self._require_sources(run_links(self.store, record["metadata"]))
+
+    def _require_sources(self, links):
+        from .history_links import eligible
+        if not eligible(self.store, links):
+            raise ConflictError("任务引用的会话已归档、删除或暂不可用。请恢复来源或重新发起任务。")
 
     def resume_session(self, session_id, *, decision="approve", checkpoint_id=None, user_input="", model_overrides=None,
                        approval_preview_check=None, harness=None):
@@ -851,6 +896,8 @@ class SessionRuntime:
                         for node in workflow["nodes"]
                     )):
                 raise ConflictError("Pass the pending checkpoint_id to approve a Zotero write preview")
+            if decision != "reject":
+                self._check_reference_sources(record)
             if decision == "approve" and approval_preview_check is not None:
                 approval_preview_check(record["session_id"], gate)
             overrides = self._model_overrides(workflow, model_overrides)
@@ -860,7 +907,7 @@ class SessionRuntime:
             if decision == "approve":
                 live_tools = (
                     self.executor.tool_runner is None
-                    and self.store.get_tool_settings().get("zotero_mode") == "live"
+                    and self.store.get_tool_settings().get("verification_mode") == "live"
                 )
                 if _approval_workdirs(
                     workflow, checkpoint,
@@ -888,13 +935,13 @@ class SessionRuntime:
         # Claim first so another process cannot lift the same gate. A process that
         # stops during execution leaves a closed claim rather than retrying a side effect.
         record.update(status="running", checkpoint_id=None)
-        record = self._claim(record)
-        return self._finish(record, execute)
+        return self._run_claimed(record, lambda _: execute(), rejecting=decision == "reject")
 
-    def continue_session(self, session_id, *, user_input, model_overrides=None, harness=None, memory_project=None):
+    def continue_session(self, session_id, *, user_input, model_overrides=None, harness=None, memory_project=None,
+                         context_selection=None, _preview=False):
         """Run a fresh turn with this session's workflow snapshot and a new context snapshot."""
         return self._continue(self._get(session_id), user_input, model_overrides, harness=harness,
-                              memory_project=memory_project)
+                              memory_project=memory_project, context_selection=context_selection, _preview=_preview)
 
     @staticmethod
     def _revision_feedback(record):
@@ -911,7 +958,8 @@ class SessionRuntime:
                 return {**decision, "source_turn": metadata["turn"]}
         return None
 
-    def _continue(self, record, user_input, model_overrides, *, harness=None, legacy_resume=False, memory_project=None):
+    def _continue(self, record, user_input, model_overrides, *, harness=None, legacy_resume=False, memory_project=None,
+                  context_selection=None, _preview=False):
         if record["status"] not in _CONTINUABLE_STATUSES:
             raise ConflictError("Only completed, partial, or revision-requested sessions can start another turn.")
         user_input = self._safe(user_input)
@@ -936,8 +984,11 @@ class SessionRuntime:
         if harness is not None:
             metadata["harness"] = self._harness(harness)
         thread_id = metadata.get("thread_id")
-        thread_context = self._thread_context(thread_id, allow_deleted=True) if thread_id else None
+        sources = []
+        thread_context = self._thread_context(thread_id, allow_deleted=True, citations=sources) if thread_id else None
+        metadata.pop("thread_sources", None)
         if thread_context is not None:
+            metadata["thread_sources"] = sources
             metadata["thread_context"] = thread_context
         elif thread_id or not legacy_resume:
             for key in ("thread_id", "thread_context"):
@@ -950,13 +1001,17 @@ class SessionRuntime:
             metadata["continuation_context"] = _bounded_reference(excerpts)
         for key in ("memory_project", "memory_count", "memory_total", "memory_sources", "memory_references"):
             metadata.pop(key, None)
-        if memory_project is not None:
-            metadata.update(self._safe(project_references(self.store, workflow, memory_project, user_input)))
+        if memory_project is not None or context_selection is not None:
+            metadata.update(self._safe(project_references(
+                self.store, workflow, memory_project, user_input, selection=context_selection, project_id=metadata.get("project_id"))))
+        if _preview:
+            from .projects import preview_run, project_for_run
+            return preview_run(self, project_for_run(self.store, metadata.get("project_id")), workflow,
+                               overrides, metadata, session=record)
         metadata["turn"] += 1
         metadata["history"].append({"user_message": user_input})
         record.update(status="running", checkpoint_id=None, checkpoint=None, trace=[], active_bindings={}, output=None)
-        record = self._claim(record)
-        return self._finish(record, lambda: self._run(record, user_input, overrides))
+        return self._run_claimed(record, lambda claimed: self._run(claimed, user_input, overrides))
 
     def retry_session(self, session_id, *, model_overrides=None, user_input="", harness=None):
         """Retry a failed V3 session from its failed node without re-running completed nodes."""
@@ -968,6 +1023,7 @@ class SessionRuntime:
             self.executor.validate_checkpoint(workflow, checkpoint, allow_failed=True)
         except ValueError as exc:
             raise ConflictError(str(exc)) from None
+        self._check_reference_sources(record)
         if reason := self._retry_budget_error(workflow, checkpoint):
             raise ConflictError(reason)
         if workflow.get("require_explicit_workdir"):
@@ -980,10 +1036,9 @@ class SessionRuntime:
             record["metadata"]["harness"] = self._harness(harness)
         record["metadata"].pop("error_message", None)
         record.update(status="running", checkpoint_id=None)
-        record = self._claim(record)
-        return self._finish(
+        return self._run_claimed(
             record,
-            lambda: self.executor.retry(workflow, checkpoint, model_overrides=overrides, user_input=note),
+            lambda _: self.executor.retry(workflow, checkpoint, model_overrides=overrides, user_input=note),
         )
 
     def _run_legacy(self, record, user_input, overrides):

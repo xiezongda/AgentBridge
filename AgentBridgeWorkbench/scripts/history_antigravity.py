@@ -1,7 +1,7 @@
 """Read-only adapter for Antigravity app and CLI transcripts, without model calls."""
 
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 from pathlib import Path, PurePosixPath
 import re
@@ -16,11 +16,10 @@ else:
     from audit_antigravity_transcripts import FULL, HOSTS, MODEL, SHORT, USER, signature, valid_row
 
 
-def _catalog(path):
+@contextmanager
+def _metadata(path):
     # Never let SQLite create a journal or shared-memory file beside a source DB.
     # With live WAL pages, read a private copy including the WAL, not a stale main DB.
-    if not path.is_file():
-        return {}
     wal = path.with_name(path.name + "-wal")
     before = signature((path, wal))
     with TemporaryDirectory(prefix="agentbridge-metadata-") as tmp:
@@ -35,15 +34,22 @@ def _catalog(path):
             db.execute("PRAGMA query_only=ON")
             db.execute("PRAGMA trusted_schema=OFF")
             db.row_factory = sqlite3.Row
-            table = db.execute("SELECT type FROM sqlite_master WHERE name='conversation_summaries'").fetchone()
-            if not table or table[0] != "table":
-                raise ValueError("会话目录结构不匹配")
-            catalog = {row["conversation_id"]: dict(row) for row in db.execute(
-                "SELECT conversation_id, title, workspace_uris, project_id, parent_conversation_id "
-                "FROM conversation_summaries")}
+            yield db
     if before != signature((path, wal)):
         raise ValueError("读取期间会话目录已变化，请在对话停止写入后重试")
-    return catalog
+
+def _catalog(path):
+    if not path.is_file():
+        return {}
+    with _metadata(path) as db:
+        table = db.execute("SELECT type FROM sqlite_master WHERE name='conversation_summaries'").fetchone()
+        if not table or table[0] != "table":
+            raise ValueError("会话目录结构不匹配")
+        columns = {r[1] for r in db.execute("PRAGMA table_info(conversation_summaries)")}
+        flags = "".join(", " + col for col in ("archived", "deleted") if col in columns)
+        return {row["conversation_id"]: dict(row) for row in db.execute(
+            "SELECT conversation_id, title, workspace_uris, project_id, parent_conversation_id "
+            + flags + " FROM conversation_summaries")}
 
 
 def _directory(uri):
@@ -155,16 +161,17 @@ def _sources(root):
     return result
 
 
-def conversations(root, config, stats: Counter):
+def conversations(root, config, stats: Counter, *, catalogs=None):
     folders, manual = _rules(config)
     sources = _sources(root)
     if not sources:
         raise ValueError("未找到可导入的 Antigravity 会话")
     before = signature(sources.values())
-    catalogs = {h: _catalog(root / h / "conversation_summaries.db") for h in HOSTS}
+    if catalogs is None:
+        catalogs = {h: _catalog(root / h / "conversation_summaries.db") for h in HOSTS}
     for (host, key), path in sources.items():
         cid = host + ":" + key
-        meta = catalogs[host].get(key, {})
+        meta = (catalogs.get(host) or {}).get(key, {})
         names, basis, paths = _classify(cid, meta, folders, manual)
         stats["with_workspace"] += int(bool(paths))
         stats["no_metadata"] += int(not meta)

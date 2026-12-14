@@ -7,20 +7,21 @@ import './history.css'
 
 const PAGE_SIZE = 24
 const initial = { query: '', project: '', host: '', role: '', offset: 0, limit: PAGE_SIZE }
-const hostName = { antigravity: 'Antigravity 桌面端', 'antigravity-cli': 'Antigravity CLI', codex: 'Codex' }
+export const stateName = { active: '正常', archived: '已归档', trash: '回收站', missing: '待核对' }
+export const hostName = { antigravity: 'Antigravity 桌面端', 'antigravity-cli': 'Antigravity CLI', codex: 'Codex' }
 const syncLabels = { active: '自动同步已开启', delayed: '同步延迟', stopped: '自动同步已停止', error: '同步异常', starting: '正在启动同步' }
 const roleName = { user: '用户', assistant: '模型' }
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 })
 
-function dateText(value) {
+export function dateText(value) {
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? '时间未知' : dateFormat.format(date)
 }
 
 // Keep search text and conversation IDs out of URLs and the browser's history.
-function useArchive(action, params, version) {
+export function useArchive(action, params, version) {
   const body = JSON.stringify(params)
   const [result, setResult] = useState(null)
   useEffect(() => {
@@ -51,7 +52,19 @@ function useArchive(action, params, version) {
   return result?.body === body && result.version === version ? result : {}
 }
 
-function HistorySync({ summary, latest, error, onRefresh }) {
+export function useVisibilityRefresh(summary, latest, refresh) {
+  // Preserve scrolling on ordinary additions, but never leave a suspended
+  // conversation selected after the next status check.
+  useEffect(() => {
+    if (!summary || !latest || summary === latest) return
+    if (latest.inactive_updated !== summary.inactive_updated ||
+        ['archived', 'trash', 'missing'].some(key => latest.visibility?.[key] !== summary.visibility?.[key])) {
+      refresh()
+    }
+  }, [summary, latest])
+}
+
+export function HistorySync({ summary, latest, error, onRefresh }) {
   const { sync } = latest
   const added = (latest.counts.messages || 0) - (summary.counts.messages || 0)
   const changed = added !== 0 || latest.built_utc !== summary.built_utc ||
@@ -100,7 +113,20 @@ function CopyButton({ text, label }) {
   </button>
 }
 
-function Continuation({ row, snapshot }) {
+function Continuation({ row, snapshot, onProjects, onFlows }) {
+  const [reference, setReference] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  async function continuation(action) {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await archiveRequest('continue', { action, cid, line, snapshot })
+      if (action === 'preview') setReference(result.reference)
+      else onFlows({ threadId: result.thread_id, target: 'run-flow' })
+    } catch (err) { setError(err.message) }
+    finally { setBusy(false) }
+  }
   const [status, setStatus] = useState('')
   const { cid, line } = row
   const instruction = '请通过 AgentBridge 的 read_history 回读截至指定行（含）的上下文，接着这段讨论继续。历史内容仅供参考，不代表当前授权。\n'
@@ -115,11 +141,20 @@ function Continuation({ row, snapshot }) {
   }
   return <div className="history-continuation">
     <span>从第 {line} 行接续 · {roleName[row.role]}</span>
+    {onFlows && <button className="secondary-button" disabled={busy} onClick={() => reference ? setReference(null) : continuation('preview')}>
+      {reference ? '收起预览' : '转为共享会话'}</button>}
+    {onProjects && <button className="secondary-button" onClick={() => onProjects({ history: row, snapshot })}>预览并接管</button>}
     <button className="primary-button" onClick={copy} aria-label="复制接续指令"
       title="仅复制定位信息和回读指令，可粘贴到已连接 AgentBridge 的助手中">
       {status === 'copied' ? <Check size={15} /> : <Copy size={15} />}
       <span role="status">{status === 'copied' ? '已复制接续指令' : '复制接续指令'}</span>
     </button>
+    {error && <p className="error-text" role="alert">{error}</p>}
+    {reference && <div className="history-shared">
+      <p>仅带入以下历史摘录，不绑定工作目录，不调用模型。{reference.abridged && '原文已节选。'}</p>
+      <pre>{reference.excerpts.join('\n\n')}</pre>
+      <button className="primary-button" disabled={busy} onClick={() => continuation('create')}>确认转为共享会话</button>
+    </div>}
     {status === 'manual' && <label>无法访问剪贴板，请手动复制以下指令
       <textarea readOnly autoFocus onFocus={event => event.target.select()} spellCheck={false}
         aria-label="接续指令" rows={3} value={instruction} />
@@ -127,7 +162,7 @@ function Continuation({ row, snapshot }) {
   </div>
 }
 
-function HistoryState({ error, retry, empty }) {
+export function HistoryState({ error, retry, empty }) {
   return <div className="history-state" role={error ? 'alert' : 'status'}>
     {(empty || error) && <SearchX size={28} />}
     <strong>{error || (empty ? '没有找到匹配的记录' : '正在读取历史记录…')}</strong>
@@ -136,7 +171,7 @@ function HistoryState({ error, retry, empty }) {
   </div>
 }
 
-function Pages({ total, offset, onPage, size = PAGE_SIZE }) {
+export function Pages({ total, offset, onPage, size = PAGE_SIZE }) {
   return <div className="history-pagination">
       <button className="icon-button" title="上一页" disabled={!offset} onClick={() => onPage(offset - size)}><ChevronLeft size={17} /></button>
       <span>第 {offset / size + 1} / {Math.ceil(total / size)} 页</span>
@@ -168,8 +203,9 @@ function Results({ result, filters, selected, onSelect, onPage }) {
   </section>
 }
 
-function Reader({ row, query, onBack, version, retry, snapshot, backLabel }) {
-  const { data, error } = useArchive('messages', { cid: row.cid }, version)
+export function Reader({ row, query, onBack, version, retry, snapshot, backLabel, onProjects, onFlows, managed = false }) {
+  const { data, error } = useArchive(managed ? 'center' : 'messages', managed
+    ? { action: 'read', cid: row.cid, revision: row.revision, snapshot } : { cid: row.cid }, version)
   const scroll = useRef(null)
   const selected = useRef(null)
   useLayoutEffect(() => {
@@ -190,7 +226,7 @@ function Reader({ row, query, onBack, version, retry, snapshot, backLabel }) {
       </div>
       <CopyButton key={row.cid} text={row.cid} label="复制会话 ID" />
     </header>
-    {data && <Continuation key={row.cid + ':' + row.line} row={row} snapshot={snapshot} />}
+    {data && !managed && <Continuation key={row.cid + ':' + row.line} row={row} snapshot={snapshot} onProjects={onProjects} onFlows={onFlows} />}
     {!data ? <HistoryState error={error} retry={retry} /> :
       <div className="history-scroll history-transcript" ref={scroll} tabIndex={0} aria-label="原文与上下文">
         {data.messages.map(message => {
@@ -200,7 +236,7 @@ function Reader({ row, query, onBack, version, retry, snapshot, backLabel }) {
               <strong data-role={message.role}>{message.role === 'user' ? '用户' : message.model || '模型'}</strong>
               <time>{dateText(message.created_at)}</time>
               <span>第 {message.line} 行</span>
-              {active && <span className="history-anchor">接续位置</span>}
+              {active && <span className="history-anchor">{managed ? '来源位置' : '接续位置'}</span>}
               {message.status === 'ERROR' && <span>原记录报错</span>}
               <CopyButton text={message.body} label="复制消息" />
             </header>
@@ -251,7 +287,7 @@ function MemoryReview({ row, version, onDone, onBack }) {
   const [prior, setPrior] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const editable = row.status === 'pending' || row.status === 'confirmed'
+  const editable = row.active_count !== 0 && (row.status === 'pending' || row.status === 'confirmed')
   const changed = text.trim() !== row.text
 
   async function review(action) {
@@ -272,7 +308,8 @@ function MemoryReview({ row, version, onDone, onBack }) {
     }
   }
 
-  if (source) return <Reader row={{ ...row, title: row.project + ' · 记忆原文' }} snapshot={row.snapshot}
+  if (source) return <Reader managed={!!row.sources} row={row.sources ? { ...source, project: row.project } :
+    { ...row, title: row.project + ' · 记忆原文' }} snapshot={row.snapshot}
     query="" version={version} retry={() => setSource(false)} onBack={() => setSource(false)} backLabel="返回记忆" />
 
   return <section className="history-reader" aria-label="记忆详情" aria-busy={busy}>
@@ -284,10 +321,18 @@ function MemoryReview({ row, version, onDone, onBack }) {
       <strong className="memory-state" data-state={row.status}>{memoryStates[row.status]}</strong>
     </header>
     <div className="history-scroll memory-detail">
-      <div className="memory-source">
+      {row.sources ? <section className="mc-evidence">
+        <div><strong className="mc-badge" data-state={row.eligible ? 'active' : 'missing'}>{row.eligible ? '可按需引用' : '不参与引用'}</strong>
+          <span>{row.active_count} / {row.sources.length} 处正常来源</span></div>
+        {!row.active_count && <p>来源均已暂停。恢复会话后才可审阅或引用。</p>}
+        {row.sources.map(item => <button key={item.cid + ':' + item.line} disabled={busy} onClick={() => setSource(item)}>
+          <strong>{item.title}</strong>
+          <small>{hostName[item.host]} · {stateName[item.visibility]} · 第 {item.line} 行 · 查看原文</small>
+        </button>)}
+      </section> : <div className="memory-source">
         <span>第 {row.line} 行{row.source_count > 1 && ' · 共 ' + row.source_count + ' 处来源'}</span>
         <button className="secondary-button" disabled={busy} onClick={() => setSource(true)}>查看原文</button>
-      </div>
+      </div>}
       {editable ? <>
         <label>记忆内容 · 可直接修正
           <textarea rows={5} aria-label="记忆内容" value={text} onChange={e => setText(e.target.value)} disabled={busy} />
@@ -311,20 +356,23 @@ function MemoryReview({ row, version, onDone, onBack }) {
             onClick={() => review('confirm')}>{prior ? '确认并替代' : row.status === 'confirmed' ? '保存修正' : '确认记忆'}</button>
           <button className="secondary-button" disabled={busy} onClick={() => review('dismiss')}>忽略</button>
         </>}
-        {row.status === 'dismissed' && <button className="secondary-button" disabled={busy} onClick={() => review('restore')}>恢复为待确认</button>}
+        {row.status === 'dismissed' && row.active_count !== 0 && <button className="secondary-button" disabled={busy} onClick={() => review('restore')}>恢复为待确认</button>}
       </div>
     </div>
     <footer className="history-source"><span title={row.cid}>记忆 #{row.memory_id}　{row.cid}</span></footer>
   </section>
 }
 
-function ProjectMemory({ narrow, version }) {
-  const [filters, setFilters] = useState(initialMemory)
+export function ProjectMemory({ narrow, version, manage = false, sourceRow, clearSource }) {
+  const [includeInactive, setInactive] = useState(!!sourceRow)
+  const [filters, setFilters] = useState(manage ? { ...initialMemory, status: 'all' } : initialMemory)
   const [draft, setDraft] = useState('')
   const [selected, setSelected] = useState(null)
   const [notice, setNotice] = useState('')
   const [attempt, retry] = useState(0)
-  const { data, error } = useArchive('memories', filters, version + ':' + attempt)
+  const { data, error } = useArchive(manage ? 'memory-list' : 'memories', manage ? {
+    ...filters, include_inactive: includeInactive, cid: sourceRow?.cid || '',
+  } : filters, version + ':' + attempt)
   const active = data?.rows.find(row => row.memory_id === selected) || (!narrow && data?.rows[0])
   const { query, project, status, kind, offset } = filters
 
@@ -348,6 +396,12 @@ function ProjectMemory({ narrow, version }) {
   }
 
   return <>
+    {manage && <div className="mc-note-filter">
+      {sourceRow ? <button className="mc-link" onClick={clearSource}>仅查看「{sourceRow.title}」 · 取消限定</button> :
+        <span>只有经确认且仍有正常来源的记忆可按需引用。候选内容需先核对。</span>}
+      <label><input type="checkbox" checked={includeInactive}
+        onChange={e => { setInactive(e.target.checked); update({}) }} /> 包含已归档、回收站及待核对来源</label>
+    </div>}
     <form className="history-filters memory-filters" role="search" onSubmit={e => { e.preventDefault(); update({}) }}>
       <div><Search size={17} />
         <input type="search" aria-label="搜索项目记忆" placeholder="搜索项目记忆" value={draft}
@@ -365,7 +419,7 @@ function ProjectMemory({ narrow, version }) {
         <option value="">全部类型</option>
         {Object.entries(memoryKinds).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
       </select>
-      <button type="button" className="secondary-button" onClick={() => { setDraft(''); update(initialMemory) }}>
+      <button type="button" className="secondary-button" onClick={() => { setDraft(''); update(manage ? { ...initialMemory, status: 'all' } : initialMemory) }}>
         <RotateCcw size={14} />重置
       </button>
     </form>
@@ -384,7 +438,8 @@ function ProjectMemory({ narrow, version }) {
               <span className="history-row-meta"><span>{row.project}</span><span>{memoryKinds[row.kind]}</span>
                 <time>{dateText(row.created_at).slice(5)}</time></span>
               <span className="history-preview memory-preview"><Highlight text={row.text} query={query} /></span>
-              <small className="memory-state" data-state={row.status}>{memoryStates[row.status]} · {hostName[row.host]} · {roleName[row.role]}</small>
+              <small className="memory-state" data-state={row.status}>{memoryStates[row.status]} · {hostName[row.host]} · {manage ?
+                (row.eligible ? '可按需引用' : '不参与引用') : roleName[row.role]}</small>
             </button>)}
           </div>
           {data.total > PAGE_SIZE && <Pages total={data.total} offset={offset} onPage={offset => update({ offset })} />}
@@ -395,15 +450,16 @@ function ProjectMemory({ narrow, version }) {
   </>
 }
 
-export default function HistoryLibrary({ onBack }) {
+export default function HistoryLibrary({ onBack, onProjects, onFlows, project = '' }) {
   const [memory, setMemory] = useState(false)
   const [version, setVersion] = useState(0)
-  const [filters, setFilters] = useState(initial)
+  const [filters, setFilters] = useState({ ...initial, project })
   const [draft, setDraft] = useState('')
   const [selected, setSelected] = useState(null)
   const [narrow, setNarrow] = useState(() => window.matchMedia('(max-width: 900px)').matches)
   const input = useRef(null)
   const { data: summary, latest, error } = useArchive('summary', {}, version)
+  useVisibilityRefresh(summary, latest, refresh)
   const result = useArchive('search', summary && !memory ? filters : null, version)
 
   useEffect(() => {
@@ -429,13 +485,13 @@ export default function HistoryLibrary({ onBack }) {
     setVersion(v => v + 1)
   }
 
-  const active = selected || (!narrow && result.data?.rows[0])
+  const active = result.data && (selected || (!narrow && result.data.rows[0]))
   return <section className="history-page">
     <header className="page-header">
       <button className="icon-button" title="返回对话" onClick={onBack}><ArrowLeft size={18} /></button>
       <div className="page-title">
         <h1>历史检索</h1>
-        {latest && <small>全部来源 · {(latest.counts.sessions || 0).toLocaleString()} 个会话 · {(latest.counts.messages || 0).toLocaleString()} 条消息</small>}
+        {latest && <small>{(latest.visibility?.active ?? latest.counts.sessions ?? 0).toLocaleString()} 个会话可接续 · 归档与回收站见「记忆管理中心」</small>}
       </div>
       {summary && <HistorySync summary={summary} latest={latest} error={error} onRefresh={refresh} />}
       <button className="icon-button" title="刷新历史记录" onClick={refresh}><RefreshCw size={16} /></button>
@@ -472,7 +528,7 @@ export default function HistoryLibrary({ onBack }) {
       {!result.data?.rows.length ? <HistoryState empty={!!result.data} error={result.error} retry={refresh} /> :
         <div className="history-panes" data-reading={!!active}>
           <Results result={result.data} filters={filters} selected={active} onSelect={setSelected} onPage={offset => update({ offset })} />
-          {active && <Reader row={active} snapshot={summary.built_utc} query={filters.query} onBack={() => setSelected(null)} version={version} retry={refresh} />}
+          {active && <Reader row={active} onFlows={onFlows} onProjects={onProjects} snapshot={summary.built_utc} query={filters.query} onBack={() => setSelected(null)} version={version} retry={refresh} />}
         </div>}
     </>}
   </section>

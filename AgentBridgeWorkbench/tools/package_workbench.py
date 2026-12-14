@@ -40,7 +40,7 @@ redline_review/README.md redline_review/__init__.py redline_review/diff_engine.p
 redline_review/formatter.py redline_review/paper_bridge.py redline_review/parser.py
 redline_review/store.py
 scripts/audit_antigravity_transcripts.py scripts/history_antigravity.py
-scripts/history_codex.py scripts/history_store.py scripts/history_sync.py
+scripts/history_codex.py scripts/history_store.py scripts/history_sync.py scripts/history_sources.py
 scripts/history_watch.py scripts/paper_revision_tx.py scripts/register_paper_flow.py
 templates/engineering_build_astra_first_flow.json templates/neon_understand_dispatch_flow.json
 templates/paper_iterative_revision_flow.json templates/paper_style_profile_flow.json
@@ -48,9 +48,12 @@ templates/research_project_dual_audit_flow.json
 workbench/__init__.py workbench/adapters.py workbench/background.py workbench/codex_panel.py
 workbench/executor.py workbench/graph.py workbench/history_api.py workbench/history_bridge.py
 workbench/history_queries.py workbench/history_reader.py workbench/manuscript_preview.py
+workbench/history_links.py workbench/history_center.py workbench/history_state.py
 workbench/memory_context.py workbench/models.py workbench/network_recovery.py
 workbench/paper_style_profile.py workbench/paper_style_sources.py workbench/project_memory.py
 workbench/proxy_route.py workbench/registry_sync.py workbench/server.py workbench/session_runtime.py
+workbench/projects.py workbench/project_api.py workbench/project_handoff.py workbench/project_resume.py
+workbench/workspace_git.py workbench/workspace_guard.py workbench/context_notes.py workbench/context_rank.py
 workbench/setup_api.py workbench/storage.py workbench/task_control.py workbench/telemetry.py
 workbench/tool_plugins.py workbench/worker.py workbench/workflow_requests.py workbench/workflow_v3.py
 """.split()
@@ -63,9 +66,11 @@ frontend/public/favicon.ico frontend/public/favicon.svg
 frontend/src/api.js frontend/src/App.jsx frontend/src/BrandMark.jsx frontend/src/FlowEditor.jsx
 frontend/src/FlowLibrary.jsx frontend/src/FlowMonitorPanel.jsx frontend/src/GuidePanel.jsx
 frontend/src/history.css frontend/src/HistoryLibrary.jsx frontend/src/main.jsx
+frontend/src/MemoryCenter.jsx frontend/src/memory-center.css
 frontend/src/ModelLibrary.jsx frontend/src/RegistryPanel.jsx frontend/src/RunFlowPicker.jsx
 frontend/src/runtimeDisplay.jsx frontend/src/SessionHandoff.jsx frontend/src/styles.css
 frontend/src/SetupWizard.jsx frontend/src/setup.css
+frontend/src/ProjectCenter.jsx frontend/src/ProjectHandoff.jsx frontend/src/ProjectContext.jsx frontend/src/ProjectWorkspace.jsx frontend/src/projects.css
 frontend/src/task-center.css frontend/src/TaskCenter.jsx frontend/src/ThemeToggle.jsx
 frontend/src/UsageMonitor.jsx frontend/src/V3Controls.jsx frontend/src/v3Options.jsx
 frontend/src/V3Sessions.jsx frontend/src/WorkflowTransfer.jsx
@@ -184,7 +189,7 @@ def write_package(path: Path, files: dict[str, bytes]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="e.g. 0.7.0-rc.1")
+    parser.add_argument("--version", required=True, help="e.g. 0.8.0-rc.1")
     parser.add_argument("--target", choices=("all", "source", "windows"), default="all")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
     parser.add_argument("--python-archive", type=Path, default=CACHE)
@@ -192,7 +197,7 @@ def main() -> None:
     parser.add_argument("--download-timeout", type=float, default=120, help="socket timeout in seconds (120)")
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?", args.version, re.ASCII):
-        parser.error("Use a version such as 0.7.0 or 0.7.0-rc.1")
+        parser.error("Use a version such as 0.8.0 or 0.8.0-rc.1")
     for target in ("source", "windows"):
         if args.target in (target, "all"):
             suffix = "windows-x64" if target == "windows" else target

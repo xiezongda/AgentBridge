@@ -360,7 +360,7 @@ class ToolPluginRegistry:
                     raise ValueError("paper_style_write requires the workspace_write capability")
                 return redact(self._run_paper_style(name, payload, workdir, approved_gates, deadline=deadline))
             settings = self.store.get_tool_settings()
-            mode = settings["zotero_mode"]
+            mode = settings.get("verification_mode", "demo") if name == "run_verifier" else settings["zotero_mode"]
             if name == "run_verifier" and mode in ("live", "demo"):
                 commands = (["unittest"] if verification_commands is None
                             else validate_verification_commands(verification_commands))

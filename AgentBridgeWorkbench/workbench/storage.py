@@ -40,6 +40,7 @@ _NODE_METRIC_RECOVERY_COLUMNS = {
 _TOOL_SETTING_ENV = {
     "zotero_lib_dir": "ZOTERO_INTRO_LIB_DIR",
     "zotero_mode": "AGENTBRIDGE_ZOTERO_MODE",
+    "verification_mode": "AGENTBRIDGE_VERIFICATION_MODE",
 }
 _ZOTERO_MODES = ("demo", "live")
 _DEFAULT_FLOW_GROUPS = {
@@ -185,6 +186,17 @@ class WorkbenchStore:
                 flow_id TEXT NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS project_profiles (
+                id TEXT PRIMARY KEY,
+                record TEXT NOT NULL,
+                root TEXT UNIQUE NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS project_handoffs (
+                id TEXT PRIMARY KEY REFERENCES shared_threads(thread_id) ON DELETE CASCADE,
+                project_id TEXT NOT NULL REFERENCES project_profiles(id),
+                target TEXT NOT NULL, created_at TEXT NOT NULL, record TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS handoff_project ON project_handoffs(project_id,created_at);
             CREATE TABLE IF NOT EXISTS model_cards (
                 id TEXT PRIMARY KEY,
                 record TEXT NOT NULL
@@ -392,20 +404,23 @@ class WorkbenchStore:
         with self._lock:
             saved = {row["key"]: row["value"] for row in self._conn.execute("SELECT * FROM tool_settings")}
         env_mode = os.environ.get(_TOOL_SETTING_ENV["zotero_mode"])
+        verification = os.environ.get(_TOOL_SETTING_ENV["verification_mode"])
         return {
             "zotero_lib_dir": saved.get("zotero_lib_dir", os.environ.get(_TOOL_SETTING_ENV["zotero_lib_dir"], "")),
             "zotero_mode": saved.get("zotero_mode", env_mode if env_mode in _ZOTERO_MODES else "demo"),
+            "verification_mode": saved.get("verification_mode", verification if verification in _ZOTERO_MODES else "demo"),
         }
 
     def update_tool_settings(self, settings):
         if not isinstance(settings, dict) or settings.keys() - _TOOL_SETTING_ENV.keys():
-            raise ValueError("Tool settings accept zotero_lib_dir and zotero_mode")
+            raise ValueError("Tool settings accept zotero_lib_dir, zotero_mode and verification_mode")
         if "zotero_lib_dir" in settings and (
             not isinstance(settings["zotero_lib_dir"], str) or "\0" in settings["zotero_lib_dir"]
         ):
             raise ValueError("zotero_lib_dir must be a path string")
-        if "zotero_mode" in settings and settings["zotero_mode"] not in _ZOTERO_MODES:
-            raise ValueError("zotero_mode must be demo or live")
+        for field in ("zotero_mode", "verification_mode"):
+            if field in settings and settings[field] not in ("demo", "live"):
+                raise ValueError(f"{field} must be demo or live")
         with self._lock, self._conn:
             self._conn.executemany(
                 "INSERT INTO tool_settings (key, value) VALUES (?, ?) "
@@ -441,6 +456,11 @@ class WorkbenchStore:
                 "ON CONFLICT(project_id) DO UPDATE SET flow_id=excluded.flow_id, updated_at=excluded.updated_at",
                 (project_id, flow_id, updated_at),
             )
+            profile = self._conn.execute("SELECT record FROM project_profiles WHERE id=?", (project_id,)).fetchone()
+            if profile:
+                current = json.loads(profile["record"])
+                current.update(revision=current["revision"] + 1, updated_at=updated_at)
+                self._conn.execute("UPDATE project_profiles SET record=? WHERE id=?", (_encode(current), project_id))
             result = {"project_id": project_id, "flow_id": flow_id, "updated_at": updated_at}
             if update_roles is not None:
                 result["role_overrides"] = update_roles(project_id)
@@ -981,11 +1001,17 @@ class WorkbenchStore:
                 return None
             thread = dict(row)
             if include_entries:
+                packet = self._conn.execute("SELECT record FROM project_handoffs WHERE id=?", (thread_id,)).fetchone()
+                if packet:
+                    thread["handoff"] = json.loads(packet["record"])
                 source = self._conn.execute(
                     "SELECT reference FROM shared_thread_history WHERE thread_id=?", (thread_id,),
                 ).fetchone()
                 if source is not None:
                     thread["history_reference"] = json.loads(source["reference"])
+                if packet or source:
+                    from .history_links import filter_thread
+                    filter_thread(self, thread)
                 rows = self._conn.execute(
                     "SELECT * FROM shared_thread_entries WHERE thread_id = ? "
                     "ORDER BY created_at DESC, rowid DESC LIMIT ?",
@@ -1013,6 +1039,7 @@ class WorkbenchStore:
             if not result.rowcount:
                 raise KeyError(thread_id)
             self._conn.execute("DELETE FROM shared_thread_history WHERE thread_id = ?", (thread_id,))
+            self._conn.execute("DELETE FROM project_handoffs WHERE id = ?", (thread_id,))
             return self._conn.execute("DELETE FROM shared_thread_entries WHERE thread_id = ?", (thread_id,)).rowcount
 
     def delete_thread(self, thread_id):

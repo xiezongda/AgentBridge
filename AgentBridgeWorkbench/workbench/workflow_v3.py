@@ -830,8 +830,14 @@ def _verification_outcome(receipt, expected_commands):
 
 
 def _node_workdir(workflow, config, state):
-    return (state["workdir"] or config.get("workdir") or (config.get("workspace") or {}).get("workdir")
-            or (workflow.get("workspace") or {}).get("workdir") or workflow.get("workdir"))
+    value = (state["workdir"] or config.get("workdir") or (config.get("workspace") or {}).get("workdir")
+             or (workflow.get("workspace") or {}).get("workdir") or workflow.get("workdir"))
+    if value and str(value).startswith("~"):
+        try:
+            return str(Path(value).expanduser().resolve())
+        except (RuntimeError, OSError) as exc:
+            raise ValueError("无法解析节点工作目录。") from exc
+    return value
 
 
 def _resolve_existing_dir(workdir):

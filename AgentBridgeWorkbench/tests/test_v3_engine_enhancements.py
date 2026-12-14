@@ -563,7 +563,7 @@ class V3EngineEnhancementTests(unittest.TestCase):
 
     def test_live_engineering_flow_empty_workdir_keeps_checkpoint_on_approval(self):
         store, registry = self._session_services()
-        store.update_tool_settings({"zotero_mode": "live"})
+        store.update_tool_settings({"verification_mode": "live"})
         calls = []
 
         def runner(node, _resolved, _prompt, _context):

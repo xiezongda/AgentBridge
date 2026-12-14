@@ -56,7 +56,7 @@ class DualAuditResearchFlowTests(unittest.TestCase):
         self.store = WorkbenchStore(self.directory / "workbench.sqlite3")
         self.addCleanup(self.store.close)
         self.registry = SharedRegistryBridge(self.directory / "registry.json")
-        self.store.update_tool_settings({"zotero_mode": "demo"})
+        self.store.update_tool_settings({"verification_mode": "demo"})
         self.model_outputs = _default_outputs()
         self.model_launches = []
         self.verifier_launches = []
@@ -91,7 +91,7 @@ class DualAuditResearchFlowTests(unittest.TestCase):
         self.assertIs(flows[FLOW_ID]["workflow"]["schedule"]["fail_on_compaction"], True)
 
     def test_full_dual_audit_happy_path_with_live_verifier(self):
-        self.store.update_tool_settings({"zotero_mode": "live"})
+        self.store.update_tool_settings({"verification_mode": "live"})
         self._create_verifier_test(passing=True)
 
         request = "Design and verify Y surface segregation benchmark in 3YSZ."
@@ -142,7 +142,7 @@ class DualAuditResearchFlowTests(unittest.TestCase):
         self.assertIs(done["output"]["demo_only"], False)
 
     def test_neon_cross_check_dissent_blocks_release_even_if_astra_ok(self):
-        self.store.update_tool_settings({"zotero_mode": "live"})
+        self.store.update_tool_settings({"verification_mode": "live"})
         self._create_verifier_test(passing=True)
         self.model_outputs["neon_cross_check_audit"] = json.dumps({
             "ok": False,
@@ -161,7 +161,7 @@ class DualAuditResearchFlowTests(unittest.TestCase):
         self.assertIn("dipole mismatch", json.dumps(result["output"], ensure_ascii=False))
 
     def test_failed_live_verifier_blocks_release_even_if_both_models_ok(self):
-        self.store.update_tool_settings({"zotero_mode": "live"})
+        self.store.update_tool_settings({"verification_mode": "live"})
         self._create_verifier_test(passing=False)
 
         pending_lock = self.runtime.start_session(FLOW_ID, "Failed verifier test.", workdir=self.project)

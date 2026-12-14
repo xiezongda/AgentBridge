@@ -9,6 +9,8 @@ import sqlite3
 from . import history_antigravity as agy
 from . import history_codex as codex
 from .history_store import APP_ID, SCHEMA
+from .history_sources import SourceMonitor
+from workbench.history_state import ensure_state, next_id
 
 
 def now():
@@ -37,6 +39,7 @@ def _connect(db):
         if conn.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
             raise ValueError("指定文件不是工作台历史库")
         conn.execute("BEGIN IMMEDIATE")
+        ensure_state(conn)
         conn.execute("""CREATE TABLE IF NOT EXISTS history_cursors (
             cid TEXT PRIMARY KEY, file_id TEXT NOT NULL, pos INTEGER NOT NULL,
             line INTEGER NOT NULL, mtime INTEGER NOT NULL, source_kind TEXT NOT NULL
@@ -47,7 +50,7 @@ def _connect(db):
         raise
 
 
-def _inputs(gemini, home, cutoff, include_exec, errors, excluded):
+def _inputs(gemini, home, cutoff, include_exec, errors, excluded, tracked):
     """Discover visible conversation streams, including archived rollouts moved by Codex."""
     sources = {}
     for host in (agy.HOSTS if gemini else ()):
@@ -80,14 +83,15 @@ def _inputs(gemini, home, cutoff, include_exec, errors, excluded):
                         errors.append("codex:unsafe_path")
                         continue
                     # Do not open historical rollouts that have never changed since opt-in.
-                    if path.stat().st_mtime < cutoff.timestamp():
+                    if path.stat().st_mtime < cutoff.timestamp() and path.name not in tracked:
                         excluded.add(str(path.relative_to(home)))
                         continue
                     header = codex.session_header(path, include_exec=include_exec)
                     if header:
                         cid = "codex:" + header["id"]
                         if cid in sources:
-                            errors.append("codex:duplicate_source")
+                            errors.append(cid + ":duplicate_source")
+                            sources[cid] = None
                             continue
                         sources[cid] = (path, home, header)
                 except (ValueError, OSError, RuntimeError):
@@ -189,11 +193,14 @@ def _save_session(conn, cid, source, meta, rules, prior, rows):
 
 
 def _save_rows(conn, cid, rows):
-    for row in rows:
+    if not rows:
+        return
+    start = next_id(conn)
+    for mid, row in enumerate(rows, start):
         msg = conn.execute("""INSERT INTO messages
-            (cid,line,step,created_at,role,status,model,body,media_count,clipped)
-            VALUES (:cid,:line,:step,:created_at,:role,:status,:model,:body,:media_count,:clipped)""",
-            {**row, "cid": cid})
+            (mid,cid,line,step,created_at,role,status,model,body,media_count,clipped)
+            VALUES (:mid,:cid,:line,:step,:created_at,:role,:status,:model,:body,:media_count,:clipped)""",
+            {**row, "cid": cid, "mid": mid})
         conn.execute("INSERT INTO message_fts(rowid,body) VALUES(?,?)", (msg.lastrowid, row["body"]))
 
 
@@ -212,11 +219,23 @@ def _totals(conn, previous):
         coalesce(sum(clipped),0) clipped, count(*) FILTER(WHERE role='user') user,
         count(*) FILTER(WHERE role='assistant') assistant FROM messages""").fetchone())
     counts["projects"] = conn.execute("SELECT count(DISTINCT project) FROM projects").fetchone()[0]
-    counts["events"] = conn.execute("SELECT coalesce(sum(line),0) FROM history_cursors").fetchone()[0]
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='history_cursors'").fetchone():
+        counts["events"] = conn.execute("SELECT coalesce(sum(line),0) FROM history_cursors").fetchone()[0]
+    else:
+        counts.pop("events", None)
     counts["no_visible"] = conn.execute(
         "SELECT count(*) FROM sessions s WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.cid=s.cid)"
     ).fetchone()[0]
     return counts
+
+
+def refresh_summary(conn, *, recount):
+    stats = json.loads(conn.execute("SELECT stats FROM snapshot").fetchone()[0])
+    if recount:
+        stats = _totals(conn, stats)
+    if "sync" in stats:
+        stats["sync"]["updated_utc"] = now()
+    conn.execute("UPDATE snapshot SET stats=?", (json.dumps(stats),))
 
 
 def sync_once(db, *, gemini_root, codex_root, codex_since, interval_s=30, include_exec=False, config=None,
@@ -236,14 +255,21 @@ def sync_once(db, *, gemini_root, codex_root, codex_since, interval_s=30, includ
     rules = agy._rules(config or adjacent) if config or adjacent.is_file() else None
     errors = []
     excluded = set()
-    sources = _inputs(gemini, home, cutoff, include_exec, errors, excluded)
+    tracked = set()
+    if home and db.is_file():
+        from workbench.history_reader import History
+        with closing(History(db)) as index:
+            tracked = {Path(r[0]).name for r in index.conn.execute("SELECT source FROM sessions WHERE host='codex'")}
+    sources = _inputs(gemini, home, cutoff, include_exec, errors, excluded, tracked)
     catalogs = {}
     for host in (agy.HOSTS if gemini else ()):
         try:
-            catalogs[host] = agy._catalog(gemini / host / "conversation_summaries.db")
+            path = gemini / host / "conversation_summaries.db"
+            catalogs[host] = agy._catalog(path) if path.is_file() else None
         except (sqlite3.Error, ValueError, OSError):
             errors.append(host + ":metadata_busy")
-            catalogs[host] = {}
+            catalogs[host] = None
+    monitor = SourceMonitor(gemini, home, catalogs, errors)
     added = created = pending = 0
     changed = progressed = False
     with closing(_connect(db)) as conn, conn:
@@ -252,6 +278,8 @@ def sync_once(db, *, gemini_root, codex_root, codex_since, interval_s=30, includ
         previous = stats.pop("sync", {})
         known = {r["cid"]: r for r in conn.execute("SELECT * FROM sessions")}
         cursors = {r["cid"]: r for r in conn.execute("SELECT * FROM history_cursors")}
+        states = {r["cid"]: r for r in conn.execute("SELECT * FROM history_state")}
+        purged = {r[0] for r in conn.execute("SELECT cid FROM history_purged")}
         for cid in known.keys() - sources.keys():
             if not (import_codex if cid.startswith("codex:") else import_antigravity):
                 continue
@@ -259,23 +287,41 @@ def sync_once(db, *, gemini_root, codex_root, codex_since, interval_s=30, includ
                 continue
             if not include_exec and cid in cursors and cursors[cid]["source_kind"] == "exec":
                 continue
-            errors.append(cid + ":missing_source")
-        for cid, (path, root, header) in sources.items():
+            changed |= monitor.update(conn, cid, states.get(cid))
+        for cid, source in sources.items():
+            if cid in purged:
+                continue
+            if not source:
+                if cid in known:
+                    old = states.get(cid)
+                    result = ("missing", "duplicate_source", old["root"] if old else "", old["observed"] if old else 0)
+                    changed |= monitor.update(conn, cid, old, result=result)
+                continue
+            path, root, header = source
+            result = monitor.probe(cid, states.get(cid), path)
+            if result[0] == "deleted":
+                if cid in known:
+                    changed |= monitor.update(conn, cid, states.get(cid), result=result)
+                continue
             host, key = cid.split(":", 1)
             prior = known.get(cid)
             conn.execute("SAVEPOINT transcript")
             try:
                 meta = ({"workspace_uris": json.dumps([header["cwd"]] if header["cwd"] else [])}
-                        if header else catalogs[host].get(key, {}))
+                        if header else (catalogs[host] or {}).get(key, {}))
                 rows, cursor, partial = _read_stream(conn, cid, path, cursors.get(cid), cutoff,
                                                      header["source"] if header else host)
                 modified = _save_session(conn, cid, str(path.relative_to(root)), meta, rules, prior, rows)
                 _save_rows(conn, cid, rows)
+                if prior or modified:
+                    modified |= monitor.update(conn, cid, states.get(cid), updated=modified or bool(rows), result=result)
                 if cursor:
                     conn.execute("INSERT OR REPLACE INTO history_cursors VALUES(?,?,?,?,?,?)", cursor)
             except (OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError, sqlite3.IntegrityError):
                 conn.execute("ROLLBACK TO transcript")
                 errors.append(cid + ":check_source")
+                if prior:
+                    changed |= monitor.update(conn, cid, states.get(cid), result=result)
                 continue
             finally:
                 conn.execute("RELEASE transcript")

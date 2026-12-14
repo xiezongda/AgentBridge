@@ -106,7 +106,8 @@ class HistoryAPITests(unittest.TestCase):
 
     def test_history_requires_local_same_origin_requests_with_explicit_header(self):
         self.build_fixture()
-        for path, data in [("summary", {}), ("search", {}), ("messages", {"cid": CID})]:
+        for path, data in [("summary", {}), ("search", {}), ("messages", {"cid": CID}),
+                           ("center", {"action": "trash", "cid": CID}), ("memory-list", {})]:
             for headers in ({"Origin": "https://foreign.invalid"}, {"Sec-Fetch-Site": "cross-site"},
                             {"Host": "foreign.invalid", "Origin": "http://foreign.invalid"},
                             {"X-AgentBridge-History": None}, {"X-AgentBridge-History": "0"}):
@@ -122,6 +123,25 @@ class HistoryAPITests(unittest.TestCase):
         self.request("unknown", status=404)
         self.request("messages", {"cid": CID[:-1] + "2"}, status=404)
         self.request("messages", {"cid": CID, "db": "unexpected.sqlite3"}, status=400)
+
+    def test_management_scopes_are_distinct_from_normal_queries(self):
+        self.build_fixture()
+        page = self.request("center", {"action": "list", "query": "中文"})
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(page["rows"][0]["line"], 1)
+        self.assertEqual(self.request("center", {"action": "list", "query": "first answer",
+                         "project": "Example", "host": "antigravity"})["rows"][0]["line"], 3)
+        key = dict(cid=CID, revision=page["rows"][0]["revision"], snapshot=page["snapshot"])
+        self.request("center", dict(key, action="archive", db="elsewhere"), status=400)
+        self.request("center", dict(key, action="archive"))
+        self.request("center", dict(key, action="trash"), status=400)
+        self.request("messages", {"cid": CID}, status=404)
+        self.assertEqual(self.request("search")["total"], 0)
+        self.assertEqual(self.request("summary")["visibility"]["archived"], 1)
+        self.assertEqual(self.request("center", {"action": "list", "state": "archived"})["total"], 1)
+        self.request("memories", {"include_inactive": True}, status=400)
+        self.request("memory-list", {"include_inactive": "true"}, status=400)
+        self.request("center", {"action": "purge", "cid": CID}, status=400)
 
     def test_invalid_filters_and_page_bounds_return_bad_request(self):
         self.build_fixture()

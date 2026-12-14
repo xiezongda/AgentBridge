@@ -50,7 +50,6 @@ const reviewCore = {
   review_notes: ['保留审阅意见'], final_text: '完整定稿末尾',
 }
 const fullCoreReview = { ...reviewCore, final_text: '终'.repeat(4200) + reviewCore.final_text }
-const gateProof = '5'.repeat(64)
 let coreCheckpoint = 'core-checkpoint-initial'
 const gateDecisions = []
 
@@ -137,6 +136,7 @@ const server = createServer(async (request, response) => {
     case '/api/models': case '/api/templates': case '/api/v3/groups':
     case '/api/v3/threads': payload = []; break
     case '/api/v3/project-flows': payload = pickerOnly ? [{ flow_id: flow.id, project_id: 'picker-project' }] : []; break
+    case '/api/projects': payload = { projects: [], bindings: [] }; break
     case '/api/tools': payload = { tools: [] }; break
     case '/api/registry': payload = { ...registry, workbench_cards: registry.cards }; break
     case '/api/conversations': payload = [room]; break
@@ -175,7 +175,7 @@ const server = createServer(async (request, response) => {
     case '/mock-snapshot': payload = snapshot(url.searchParams.get('tab')); break
     case '/mock-gate': {
       const session = sessions().find((item) => item.session_id === url.searchParams.get('session_id'))
-      payload = { ...session, preview: fullCoreReview, full_preview_sha256: gateProof }
+      payload = { ...session, preview: fullCoreReview, preview_core_truncated: false }
       break
     }
     case '/mock-approval': {
@@ -561,9 +561,9 @@ async function checkRuntimeStatus({ dom, text, click, evaluate }) {
   await waitFor(async () => await disabled(coreApprove) === false, 'MCP approval after full preview')
   assert.match(await preview('core-review', '完整审批预览'), /完整定稿末尾/)
   await mcpClick(coreApprove)
-  await waitFor(() => gateDecisions.length === 2, 'MCP approval with full preview digest')
+  await waitFor(() => gateDecisions.length === 2, 'MCP approval with the current checkpoint after full preview')
   assert.equal(gateDecisions[1].checkpoint_id, coreCheckpoint)
-  assert.equal(gateDecisions[1].full_preview_sha256, gateProof)
+  assert.equal(gateDecisions[1].full_preview_sha256, undefined)
   console.log('Production React and MCP App status, timing and model setting checks passed.')
 }
 

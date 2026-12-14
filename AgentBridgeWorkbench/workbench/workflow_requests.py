@@ -3,13 +3,17 @@
 from .models import require_text
 
 
-def submit(runtime, operation, data, *, session_id=None):
+def submit(runtime, operation, data, *, session_id=None, preview=False):
     background = data.get("background", False)
     if type(background) is not bool:
         raise ValueError("background must be a boolean")
     kwargs = {"model_overrides": data.get("model_overrides")}
     if "harness" in data:
         kwargs["harness"] = data["harness"]
+    if "context_selection" in data:
+        if operation not in {"start", "continue"} or "memory_project" in data or not isinstance(data["context_selection"], dict):
+            raise ValueError("本轮上下文需单独选择，仅支持新建和继续。")
+        kwargs["context_selection"] = data["context_selection"]
     if "memory_project" in data:
         if operation not in {"start", "continue"}:
             raise ValueError("仅在新的一轮可以选择项目记忆。")
@@ -31,6 +35,10 @@ def submit(runtime, operation, data, *, session_id=None):
         kwargs.update(user_input=data.get("user_input", data.get("input")))
     else:
         raise ValueError("Unknown workflow operation")
+    if preview:
+        if operation not in ("start", "continue"):
+            raise ValueError("预览只支持新建和继续。")
+        return getattr(runtime, operation + "_session")(**kwargs, _preview=True)
     if "expected_revision" in data:
         if not background or operation == "start":
             raise ValueError("expected_revision applies to existing background sessions only")

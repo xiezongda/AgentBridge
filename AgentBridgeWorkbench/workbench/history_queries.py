@@ -11,13 +11,16 @@ def _integer(args, name, default, minimum, maximum=None):
     return value
 
 
-def session_info(index, cid):
+def session_info(index, cid, scope="active"):
     """Return the public session metadata, without filesystem or importer details."""
     if not _valid_text(cid) or not cid.strip():
         raise ValueError("请提供有效的历史会话 ID。")
+    if scope not in ("active", "archived"):
+        raise ValueError("无效的历史范围。")
     try:
         session = index.conn.execute(
-            "SELECT cid,title,project,host,parent FROM sessions WHERE cid=?", (cid,)
+            "SELECT cid,title,project,host,parent,v.state AS visibility FROM sessions JOIN history_visibility v USING(cid) "
+            "WHERE cid=? AND v.state=?", (cid, scope)
         ).fetchone()
     except UnicodeError:
         raise ValueError("历史会话 ID 无效。") from None
@@ -35,11 +38,11 @@ def search_history(index, args, redact):
     if error:
         raise ValueError(error)
     try:
-        total, hits = index.search(**{**args, "limit": limit}, redact=redact)
+        total, hits = index.search(**{"scope": "active", **args, "limit": limit}, redact=redact)
     except UnicodeError:
         raise ValueError("历史搜索文字无效。") from None
 
-    fields = ("cid", "line", "host", "project", "parent", "snippet", "model", "role",
+    fields = ("cid", "line", "host", "visibility", "project", "parent", "snippet", "model", "role",
               "created_at", "status", "media_count", "clipped", "match_offset", "body_chars")
     rows = [{**{key: hit[key] for key in fields}, "title": redact(hit["title"])} for hit in hits]
     return {"total": total, "rows": rows}
@@ -53,7 +56,7 @@ def read_history(index, args, redact):
     after = _integer(args, "after", 0, 0, 20)
     char_offset = _integer(args, "char_offset", 0, 0)
     max_chars = _integer(args, "max_chars", 4000, 1)
-    session = session_info(index, args.get("cid"))
+    session = session_info(index, args.get("cid"), args.get("scope", "active"))
     cid = session["cid"]
 
     # Tool and system events create gaps in source line numbers. Only fetch message

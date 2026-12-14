@@ -2,6 +2,12 @@
 
 在浏览器里编排本机工具和多个模型，用同一个工作台在 Codex、Antigravity 和网页之间接续任务。工作台保存流程、执行记录与人工审批位置。连接外部模型、导入聊天、提取项目记忆和代理保护均可按需配置。
 
+## 用项目接续工作
+
+只想换客户端继续聊，无需登记每个项目。历史已同步、两端已连接同一个 AgentBridge MCP 时，在 Codex 打开原项目目录，说「接续之前在 Antigravity 的工作」。反向也可以。多个可能的聊天会先让你选择。
+
+要保存进度、绑定流程或管理工具权限，再打开「项目中心」，把常用目录与原来的历史分类关联起来。可在同一处查看项目进度、决策、任务、成果和 Git 状态。选择历史消息后可预览交接给 Codex、Antigravity 或工作台。模型请求前可核对本轮引用、目录权限和工具模式。详细步骤见[项目中心与跨客户端接管](./USER_GUIDE.md#十二项目中心与跨客户端接管)。
+
 ## 第一次使用
 
 | 安装包 | 启动方法 | 需要准备 |
@@ -31,6 +37,7 @@
 - 在向导的「连接客户端」页选择 Codex 或 Antigravity，复制 TOML 或 JSON 条目，合并进各自的 MCP 配置，再重新加载连接。两端应指向同一份数据库、同一份注册表。迁移目录后重新生成配置。向导不会改写客户端文件。
 - 如需检索旧聊天，在「数据与网络」授权来源。Antigravity 包括已有可读记录。Codex 按填写的 UTC 起点导入可见消息。默认每 30 秒检查一次，随工作台服务运行。只启用其中一端也可以使用。历史、记忆和备份包含未加密的可读内容，请存放在私人目录。
 - 通过「历史检索」找原文、复制接续指令。通过「后台任务中心」查看运行状态、暂停或终止受管任务。历史搜索结果可返回发起查询的客户端，引用的记忆可能随提示词发送给模型。切换客户端后保留原有审批要求。
+- 在「记忆管理中心」按来源和项目查看会话、关联记忆及引用状态。客户端归档会暂停接续，确认已删除的会话进入可恢复的回收站，原目录暂不可用时先标为待核对。本地清理不改动客户端原始聊天。详见[归档、删除与恢复](./USER_GUIDE.md#记忆管理中心)。
 - Windows 上可选择启用 Clash Verge Rev 系统代理检查。默认等待 120 秒。工作台检测到代理关闭或节点改变时会停止受保护的调用。应用内检查无法保证固定出口 IP，不修改防火墙。
 
 更多用法见[中文使用手册](./USER_GUIDE.md)，包括工作目录、权限、流程导入、命令行和[配套 Skill](./integrations/agentbridge-workbench-skill/SKILL.md)。
@@ -47,8 +54,8 @@ python -B -m pytest -p no:cacheprovider -q tests
 在 Windows x64 上构建并验证两种安装包。下例使用本地版本标识，文件只写到 `data/release/`。首次构建 Windows 包需要从 python.org 获取官方嵌入式 Python，脚本核对归档摘要。已有对应缓存时加 `--offline`。仅打源码包可用 `--target source --offline`。
 
 ```sh
-python -I -B tools/package_workbench.py --version 0.7.0-rc.1
-python -I -B tools/check_release.py data/release/AgentBridgeWorkbench-0.7.0-rc.1-source.zip data/release/AgentBridgeWorkbench-0.7.0-rc.1-windows-x64.zip
+python -I -B tools/package_workbench.py --version 0.8.0-rc.1
+python -I -B tools/check_release.py data/release/AgentBridgeWorkbench-0.8.0-rc.1-source.zip data/release/AgentBridgeWorkbench-0.8.0-rc.1-windows-x64.zip
 ```
 
 打包脚本只选取清单内的程序、模板、静态资源和文档。请勿分享运行过的整个目录。第三方组件声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)，便携包另含 `runtime/LICENSE.txt`。本项目暂未添加项目许可证。

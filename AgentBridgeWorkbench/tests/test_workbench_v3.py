@@ -814,7 +814,7 @@ console.log(JSON.stringify({binding, legacyIds, v3Ids}));
             ROOT / name for name in ("mcp_server.py", "run_workbench.py", "run_flow.py")
         ]
         # The optional local watcher shares the importers with the standalone CLI.
-        history_scripts = {"history_watch", "history_sync", "history_store", "history_codex",
+        history_scripts = {"history_watch", "history_sync", "history_store", "history_sources", "history_codex",
                            "history_antigravity", "audit_antigravity_transcripts"}
         modules.extend(ROOT / "scripts" / (name + ".py") for name in history_scripts)
         for path in modules:

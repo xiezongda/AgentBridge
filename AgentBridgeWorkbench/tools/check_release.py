@@ -8,6 +8,7 @@ configuration changes or installed third-party packages are needed.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import http.client
 import json
 import os
@@ -95,21 +96,26 @@ def probe_mcp(command, root, tmp, run) -> None:
     db = tmp / "MCP 独立.sqlite3"
     messages = [
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
-         "clientInfo": {"name": "local-release-check", "version": "1"}, "capabilities": {}}},
+         "clientInfo": {"name": "Codex local-release-check", "version": "1"}, "capabilities": {}}},
         {"method": "notifications/initialized"},
         {"id": 2, "method": "tools/list"},
         {"id": 3, "method": "tools/call", "params": {"name": "list_flows", "arguments": {}}},
+        {"id": 4, "method": "tools/call", "params": {"name": "get_project_context", "arguments": {"workdir": str(tmp)}}},
     ]
     request = "".join(json.dumps({"jsonrpc": "2.0", **m}) + "\n" for m in messages)
     result = run([*command, root / "mcp_server.py", "--db", db, "--registry", tmp / "registry.json"],
                  input=request.encode())
     responses = [json.loads(line) for line in result.stdout.splitlines()]
-    require([m.get("id") for m in responses] == [1, 2, 3] and all("result" in m for m in responses),
+    require([m.get("id") for m in responses] == [1, 2, 3, 4] and all("result" in m for m in responses),
             "MCP initialization or JSON-RPC failed")
     require(any(t["name"] == "list_flows" for t in responses[1]["result"]["tools"]), "MCP tool missing")
     content = responses[2]["result"]
     require(not content.get("isError") and isinstance(content["structuredContent"]["flows"], list),
             "MCP list_flows failed")
+    context = responses[3]["result"]["structuredContent"]
+    require(any(t["name"] == "get_project_context" for t in responses[1]["result"]["tools"])
+            and context.get("status") == "no_index" and context.get("source") == "antigravity",
+            "MCP project context must use only the supplied workbench")
     require(db.is_file() and db.stat().st_size > 0, "MCP did not use the requested --db")
 
 
@@ -168,7 +174,40 @@ def probe_server(command, root, tmp, timeout, options) -> None:
             require(json.loads(get("/api/health")).get("ok"), "Health check failed")
             check_setup(json.loads(get("/api/setup")), command[0], root, db,
                         options["env"]["AGENTBRIDGE_REGISTRY"])
+            catalog = json.loads(get("/api/projects"))
+            require(not catalog["projects"] and catalog["flows"], "Invalid first-run project catalog")
+            require(json.loads(get("/api/tools"))["settings"]["verification_mode"] == "demo",
+                    "Fresh installation must not run local tests automatically")
+
+            def project_post(route, data):
+                with closing(http.client.HTTPConnection("127.0.0.1", int(match[1]), timeout=timeout)) as client:
+                    client.request("POST", "/api/projects" + route, json.dumps(data), {"Content-Type": "application/json"})
+                    reply = client.getresponse()
+                    body = json.load(reply)
+                    require(reply.status == 200, f"Project smoke probe {route} failed: {body}")
+                    return body
+
+            project = project_post("", dict(id="empty", name="Offline test", workdir=str(tmp), goal="Offline goal"))
+            require(project["project"]["mode"] == "read", "New projects should default to read-only")
+            context = project_post("/empty/context", dict(action="preview", query="Offline"))
+            request = dict(target="Workbench", context_selection=context["selection"])
+            preview = project_post("/empty/handoff", dict(request, action="preview"))
+            packet = project_post("/empty/handoff", dict(request, action="create", preview_id=preview["preview_id"]))
+            require(packet["thread_id"] == json.loads(get("/api/projects/empty"))["threads"][0]["thread_id"],
+                    "Shared handoff unavailable")
+            for action, status in (("list", 404), ("notes", 200)):
+                port = int(match[1])
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as client:
+                    client.request("POST", "/api/history/center", json.dumps(dict(action=action)), {
+                        "Content-Type": "application/json", "X-AgentBridge-History": "1",
+                        "Origin": f"http://127.0.0.1:{port}"})
+                    reply = client.getresponse()
+                    body = json.load(reply)
+                    require(reply.status == status, f"Unexpected memory center status: {reply.status}")
+                    if action == "notes":
+                        require(body["items"][0]["text"] == "Offline goal", "Missing local project memory")
             dist = root / "frontend" / "dist"
+            require(any((dist / "assets").glob("MemoryCenter-*.js")), "Missing memory center assets")
             require(get("/") == (dist / "index.html").read_bytes(), "Wrong frontend")
             for asset in (dist / "assets").iterdir():
                 require(get("/assets/" + asset.name) == asset.read_bytes(), "Broken frontend asset")
@@ -215,7 +254,7 @@ def smoke_test(root: Path, windows: bool, timeout: float) -> None:
     probe_worker(python, root, tmp, run)
     probe_server(command, root, tmp, timeout, options)
     require(not (root / "workbench.sqlite3").exists(), "Unexpected default database")
-    print("  launcher, worker, run_flow, setup defaults + snippets, MCP stdio, explicit --db, HTTP loopback and frontend assets OK")
+    print("  launcher, worker, run_flow, setup defaults + snippets, MCP stdio, explicit --db, projects, context, handoff, HTTP loopback and frontend assets OK")
 
 
 def main() -> None:
