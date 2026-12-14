@@ -68,9 +68,25 @@ class CodexPanelTests(unittest.TestCase):
         init = rpc("initialize", protocolVersion="2024-11-05", clientInfo={"name": "Codex Desktop"})
         self.assertIn("open_in_codex", init["instructions"])
         tools = {tool["name"]: tool for tool in rpc("tools/list")["tools"]}
-        for name in ("open_redline_review", "open_manuscript_preview"):
-            self.assertEqual(tools[name]["inputSchema"]["properties"]["codex_panel"]["type"], "boolean")
-            self.assertNotIn("panel_url", self.call(name, codex_panel=False))
+        for name, title, key in (
+            ("open_redline_review", "修订审阅", "session"),
+            ("open_manuscript_preview", "定稿合并", "preview"),
+        ):
+            with self.subTest(name=name):
+                tool = tools[name]
+                self.assertEqual(tool["title"], title)
+                self.assertEqual(tool["_meta"]["openai/ui"]["entrypoints"], [{"type": "thread"}])
+                uri = tool["_meta"]["ui"]["resourceUri"]
+                app, = rpc("resources/read", uri=uri)["contents"]
+                self.assertIn(f"<title>{title}</title>", app["text"])
+                self.assertEqual(tool["inputSchema"]["required"], [])
+                # Opening from the native tab menu sends {} and needs no browser server.
+                payload = self.call(name)
+                self.assertIn(key, payload)
+                self.assertNotIn("panel_url", payload)
+                self.assertEqual(tool["inputSchema"]["properties"]["codex_panel"]["type"], "boolean")
+                self.assertNotIn("panel_url", self.call(name, codex_panel=False))
+        self.assertIsNone(self.server._panels)
 
     def test_opt_in_serves_both_apps_without_embedding_token(self):
         for name in ("open_redline_review", "open_manuscript_preview"):

@@ -189,7 +189,7 @@ def write_package(path: Path, files: dict[str, bytes]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="e.g. 0.8.0-rc.1")
+    parser.add_argument("--version", required=True, help="e.g. 0.8.0-rc.2")
     parser.add_argument("--target", choices=("all", "source", "windows"), default="all")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
     parser.add_argument("--python-archive", type=Path, default=CACHE)
@@ -197,7 +197,7 @@ def main() -> None:
     parser.add_argument("--download-timeout", type=float, default=120, help="socket timeout in seconds (120)")
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?", args.version, re.ASCII):
-        parser.error("Use a version such as 0.8.0 or 0.8.0-rc.1")
+        parser.error("Use a version such as 0.8.0 or 0.8.0-rc.2")
     for target in ("source", "windows"):
         if args.target in (target, "all"):
             suffix = "windows-x64" if target == "windows" else target

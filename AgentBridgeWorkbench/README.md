@@ -54,8 +54,8 @@ python -B -m pytest -p no:cacheprovider -q tests
 在 Windows x64 上构建并验证两种安装包。下例使用本地版本标识，文件只写到 `data/release/`。首次构建 Windows 包需要从 python.org 获取官方嵌入式 Python，脚本核对归档摘要。已有对应缓存时加 `--offline`。仅打源码包可用 `--target source --offline`。
 
 ```sh
-python -I -B tools/package_workbench.py --version 0.8.0-rc.1
-python -I -B tools/check_release.py data/release/AgentBridgeWorkbench-0.8.0-rc.1-source.zip data/release/AgentBridgeWorkbench-0.8.0-rc.1-windows-x64.zip
+python -I -B tools/package_workbench.py --version 0.8.0-rc.2
+python -I -B tools/check_release.py data/release/AgentBridgeWorkbench-0.8.0-rc.2-source.zip data/release/AgentBridgeWorkbench-0.8.0-rc.2-windows-x64.zip
 ```
 
 打包脚本只选取清单内的程序、模板、静态资源和文档。请勿分享运行过的整个目录。第三方组件声明见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)，便携包另含 `runtime/LICENSE.txt`。本项目暂未添加项目许可证。

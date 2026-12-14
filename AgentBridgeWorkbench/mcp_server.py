@@ -66,6 +66,7 @@ _APP_ONLY = {"ui": {"visibility": ["app"]}}
 _APP_AND_MODEL = {"ui": {"visibility": ["app", "model"]}}
 _REDLINE_ENTRYPOINTS = {
     "ui": {"resourceUri": REDLINE_APP_URI, "visibility": ["app", "model"]},
+    "openai/ui": {"entrypoints": [{"type": "thread"}]},
     "com.google.antigravity/ui": {
         "entrypoints": [
             {"type": "aux_pane", "title": "修订审阅"},
@@ -75,6 +76,7 @@ _REDLINE_ENTRYPOINTS = {
 }
 _MANUSCRIPT_ENTRYPOINTS = {
     "ui": {"resourceUri": MANUSCRIPT_APP_URI, "visibility": ["app", "model"]},
+    "openai/ui": {"entrypoints": [{"type": "thread"}]},
     "com.google.antigravity/ui": {
         "entrypoints": [
             {"type": "aux_pane", "title": "定稿合并"},

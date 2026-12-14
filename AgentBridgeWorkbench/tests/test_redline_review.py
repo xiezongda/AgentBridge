@@ -221,6 +221,28 @@ const window = {addEventListener() {}};
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_manual_launch_lists_reviews_without_opening_the_latest_draft(self):
+        result = self.run_redline_javascript("""
+          const opened = [], listed = [];
+          const latest = {session_id: 'recent'};
+          post = reportSize = syncResponsiveLayout = () => {};
+          rpc = async (method, params) => {
+            if (method === 'ui/initialize') return {hostCapabilities: {}};
+            if (method !== 'tools/call' || params.name !== 'app_read_redline_review') throw Error(method);
+            const session = params.arguments.session_id ? {session_id: params.arguments.session_id} : latest;
+            return {structuredContent: {session, sessions: [latest]}};
+          };
+          setSessions = items => listed.push(...items.map(item => item.session_id));
+          openPayload = async payload => opened.push(payload.session.session_id);
+          void (async () => {
+            await boot();
+            requestedId = 'selected';
+            await boot();
+            console.log(JSON.stringify({opened, listed}));
+          })();
+        """)
+        self.assertEqual(result, {"opened": ["selected"], "listed": ["recent"]})
+
     def test_tool_discovery_reopen_and_export(self):
         self.rpc("initialize", {"protocolVersion": "2025-11-25"})
         tools = {tool["name"]: tool for tool in self.rpc("tools/list")["tools"]}

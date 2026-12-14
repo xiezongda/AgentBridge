@@ -2719,8 +2719,12 @@
           reportSize();
           if (state.active) return;
           const version = pushVersion;
-          const payload = await callTool('app_read_redline_review', requestedId ? { session_id: requestedId } : {});
-          if (version === pushVersion && !state.active) await openPayload(payload);
+          const initialId = requestedId;
+          const payload = await callTool('app_read_redline_review', initialId ? { session_id: initialId } : {});
+          if (version !== pushVersion || state.active) return;
+          // A read without an ID also returns the latest draft. Only a selected draft may replay its journal.
+          if (initialId) await openPayload(payload);
+          else setSessions(payload.sessions);
           if (!state.active) $('save-status').textContent = '已连接';
         } catch (error) {
           notice(error.message, true);
