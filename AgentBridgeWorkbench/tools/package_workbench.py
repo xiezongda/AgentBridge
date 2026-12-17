@@ -46,7 +46,7 @@ templates/engineering_build_astra_first_flow.json templates/neon_understand_disp
 templates/paper_iterative_revision_flow.json templates/paper_style_profile_flow.json
 templates/research_project_dual_audit_flow.json
 workbench/__init__.py workbench/adapters.py workbench/background.py workbench/codex_panel.py
-workbench/executor.py workbench/graph.py workbench/history_api.py workbench/history_bridge.py
+workbench/delegation.py workbench/executor.py workbench/graph.py workbench/history_api.py workbench/history_bridge.py
 workbench/history_queries.py workbench/history_reader.py workbench/manuscript_preview.py
 workbench/history_links.py workbench/history_center.py workbench/history_state.py
 workbench/memory_context.py workbench/models.py workbench/network_recovery.py
@@ -64,16 +64,21 @@ tools/package_workbench.py tools/check_release.py
 frontend/index.html frontend/package.json frontend/package-lock.json frontend/vite.config.js
 frontend/public/favicon.ico frontend/public/favicon.svg
 frontend/src/api.js frontend/src/App.jsx frontend/src/BrandMark.jsx frontend/src/FlowEditor.jsx
+frontend/src/editorDraft.js frontend/src/useLiveRefresh.js
+frontend/src/navigation.css frontend/src/panels.css frontend/src/models.css
+frontend/src/chat.css frontend/src/motion.css frontend/src/canvas.css
 frontend/src/FlowLibrary.jsx frontend/src/FlowMonitorPanel.jsx frontend/src/GuidePanel.jsx
+frontend/src/GuideDemo.jsx frontend/src/guideTopics.js frontend/src/guide.css
 frontend/src/history.css frontend/src/HistoryLibrary.jsx frontend/src/main.jsx
 frontend/src/MemoryCenter.jsx frontend/src/memory-center.css
 frontend/src/ModelLibrary.jsx frontend/src/RegistryPanel.jsx frontend/src/RunFlowPicker.jsx
+frontend/src/RunSafety.jsx frontend/src/run-safety.css
 frontend/src/runtimeDisplay.jsx frontend/src/SessionHandoff.jsx frontend/src/styles.css
 frontend/src/SetupWizard.jsx frontend/src/setup.css
 frontend/src/ProjectCenter.jsx frontend/src/ProjectHandoff.jsx frontend/src/ProjectContext.jsx frontend/src/ProjectWorkspace.jsx frontend/src/projects.css
 frontend/src/task-center.css frontend/src/TaskCenter.jsx frontend/src/ThemeToggle.jsx
 frontend/src/UsageMonitor.jsx frontend/src/V3Controls.jsx frontend/src/v3Options.jsx
-frontend/src/V3Sessions.jsx frontend/src/WorkflowTransfer.jsx
+frontend/src/V3Sessions.jsx frontend/src/TaskReuse.jsx frontend/src/WorkflowTransfer.jsx
 """.split()
 
 
@@ -189,7 +194,7 @@ def write_package(path: Path, files: dict[str, bytes]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="e.g. 0.8.0-rc.2")
+    parser.add_argument("--version", required=True, help="e.g. 0.8.0-rc.3")
     parser.add_argument("--target", choices=("all", "source", "windows"), default="all")
     parser.add_argument("--output-dir", type=Path, default=OUTPUT)
     parser.add_argument("--python-archive", type=Path, default=CACHE)
@@ -197,7 +202,7 @@ def main() -> None:
     parser.add_argument("--download-timeout", type=float, default=120, help="socket timeout in seconds (120)")
     args = parser.parse_args()
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?", args.version, re.ASCII):
-        parser.error("Use a version such as 0.8.0 or 0.8.0-rc.2")
+        parser.error("Use a version such as 0.8.0 or 0.8.0-rc.3")
     for target in ("source", "windows"):
         if args.target in (target, "all"):
             suffix = "windows-x64" if target == "windows" else target

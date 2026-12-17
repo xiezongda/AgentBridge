@@ -1,20 +1,22 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Background, BackgroundVariant, Controls, Handle, MiniMap, Position, ReactFlow,
-  ReactFlowProvider, useReactFlow,
+  ReactFlowProvider, useReactFlow, useStore,
 } from '@xyflow/react'
 import {
   ArrowDown, ArrowLeft, ArrowUp, Box, Check, CircleAlert, Copy, Download, FileText, FolderCog, GitBranch, LibraryBig,
   MessageSquare, Play, Plus, Save, ShieldCheck, Sparkles, Terminal, Trash2, Wrench,
-  Upload,
+  Upload, Activity, ChevronDown, ChevronRight, Maximize2, Minimize2, SlidersHorizontal,
 } from 'lucide-react'
 import '@xyflow/react/dist/style.css'
+import './canvas.css'
 import { api } from './api.js'
 import { FlowGroupChoices } from './FlowLibrary.jsx'
 import { ExportDialog, ImportDialog } from './WorkflowTransfer.jsx'
 import { DEFAULT_TURN_TIMEOUT_S, IntentDialog, resolveNodeModel, turnTimeoutDescription, V3NodeFields } from './V3Controls.jsx'
 import FlowMonitorPanel from './FlowMonitorPanel.jsx'
-import { isV3 } from './v3Options.jsx'
+import { editorDraft, makeId } from './editorDraft.js'
+import { isV3, registryCards } from './v3Options.jsx'
 
 const cardMime = 'application/x-agentbridge-model'
 const efforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
@@ -57,8 +59,8 @@ function WorkbenchNode({ id, data, selected }) {
       {!['user_input', 'context_input'].includes(data.nodeType) && <Handle className="flow-handle" type="target" position={Position.Left} />}
       <div className="flow-node-head"><Icon size={15} aria-hidden="true" /><span>{meta.label}</span></div>
       <div className="flow-node-content">
-        <strong>{data.title}</strong>
-        {data.subtitle && <small>{data.subtitle}</small>}
+        <strong title={data.title}>{data.title}</strong>
+        {data.subtitle && <small title={data.subtitle}>{data.subtitle}</small>}
         {badges.length > 0 && <div className="flow-node-badges">
           {badges.map(([key, label, value, detail]) => (
             <span className="flow-node-badge" data-badge={key} key={key}
@@ -72,53 +74,6 @@ function WorkbenchNode({ id, data, selected }) {
 }
 
 const flowTypes = { workbench: WorkbenchNode }
-const makeId = (prefix) => `${prefix}_${globalThis.crypto?.randomUUID?.() ?? `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`}`
-
-export function editorDraft(workflow) {
-  const draft = structuredClone(workflow)
-  draft.edges.forEach((edge) => { if (!edge.id) edge.id = makeId('edge') })
-  if (isV3(draft)) {
-    const graph = new Map(draft.nodes.map((node) => [node.id, { incoming: 0, level: 0, targets: [] }]))
-    for (const { source, target } of draft.edges) {
-      graph.get(source).targets.push(target)
-      graph.get(target).incoming += 1
-    }
-    const queue = draft.nodes.filter((node) => graph.get(node.id).incoming === 0)
-    const columns = new Map()
-    const nodes = new Map(draft.nodes.map((node) => [node.id, node]))
-    for (const { id } of queue) {
-      const { level, targets } = graph.get(id)
-      const node = nodes.get(id)
-      const row = columns.get(level) ?? 0
-      if (!node.position) node.position = { x: 55 + level * 218, y: 100 + row * 125 }
-      columns.set(level, row + 1)
-      for (const target of targets) {
-        const entry = graph.get(target)
-        entry.level = Math.max(entry.level, level + 1)
-        entry.incoming -= 1
-        if (entry.incoming === 0) queue.push(nodes.get(target))
-      }
-    }
-    return draft
-  }
-  if (draft.workspace) {
-    const { sandbox_mode_override, ...workspace } = draft.workspace
-    if (sandbox_mode_override != null) workspace.sandbox_mode = sandbox_mode_override
-    draft.workspace = workspace
-  }
-  for (const node of draft.nodes) {
-    if (node.type !== 'model') continue
-    const config = node.config ?? (node.config = {})
-    const settings = { ...node, ...config }
-    const sandbox = settings.sandbox_mode_override ?? settings.sandbox_mode
-    delete node.sandbox_mode_override
-    delete node.sandbox_mode
-    delete config.sandbox_mode
-    if (sandbox != null) config.sandbox_mode_override = sandbox
-  }
-  return draft
-}
-
 function RoundTimeoutField({ value, onChange, explain }) {
   const invalid = value != null && (!Number.isSafeInteger(value) || value < 1)
   return <label title={turnTimeoutDescription}>单轮总超时 (s)
@@ -246,7 +201,7 @@ function WorkspaceDialog({ workspace, close, apply }) {
   }
 
   return (
-    <div className="dialog-backdrop" onClick={close}>
+    <div className="dialog-backdrop" onClick={close} onKeyDown={e => { if (e.key === 'Escape') close() }}>
       <form className="dialog workspace-dialog" role="dialog" aria-modal="true" aria-label="Workspace & Plugins"
         onClick={(event) => event.stopPropagation()} onSubmit={(event) => { event.preventDefault(); apply(settings); close() }}>
         <h2>工作区与插件</h2>
@@ -261,10 +216,17 @@ function WorkspaceDialog({ workspace, close, apply }) {
   )
 }
 
-function NodeInspector({ node, workflow, models, registry, update, remove, rename, preview }) {
-  if (!node) return <aside className="inspector"><div className="panel-heading"><h2>节点设置</h2></div><p className="panel-empty">选择画布上的节点以编辑设置。</p></aside>
+function InspectorHeading({ node, remove, back }) {
+  return <div className="panel-heading">
+    <button type="button" className="icon-button" title="返回节点列表" onClick={back}><ArrowLeft size={16} /></button>
+    <h2>{nodeMeta[node.type]?.label ?? node.type}</h2>
+    <button type="button" className="icon-button danger" title="删除节点" onClick={remove}><Trash2 size={16} /></button>
+  </div>
+}
+
+function NodeInspector({ node, workflow, models, registry, update, remove, rename, preview, back }) {
   if (isV3(workflow)) return <aside className="inspector">
-    <div className="panel-heading"><h2>{nodeMeta[node.type]?.label ?? node.type}</h2><button className="icon-button danger" title="删除节点" onClick={remove}><Trash2 size={16} /></button></div>
+    <InspectorHeading node={node} remove={remove} back={back} />
     <V3NodeFields key={node.id} node={node} workflow={workflow} models={models} registry={registry} update={update} rename={rename} />
     {node.type === 'model' && <div className="inspector-fields">
       <OptionalFlag label="跨轮上下文" field="include_thread_context"
@@ -285,13 +247,14 @@ function NodeInspector({ node, workflow, models, registry, update, remove, renam
   }
   return (
     <aside className="inspector">
-      <div className="panel-heading"><h2>{nodeMeta[node.type]?.label ?? node.type}</h2><button className="icon-button danger" title="删除节点" onClick={remove}><Trash2 size={16} /></button></div>
+      <InspectorHeading node={node} remove={remove} back={back} />
       {node.type === 'context_input' && <div className="inspector-fields"><label>上下文内容<textarea rows="9" value={config.text ?? ''} onChange={(event) => update('text', event.target.value)} /></label></div>}
       {node.type === 'user_input' && <p className="panel-empty">读取本轮发送的用户消息。</p>}
       {node.type === 'final_output' && <p className="panel-empty">汇集上游结果并发送到对话。</p>}
       {node.type === 'model' && (
         <>
           <div className="inspector-fields">
+            <h3 className="setting-caption"><Sparkles size={15} />模型与上下文</h3>
             <label>模型卡片
               <select value={config.model_card_id ?? ''} onChange={(event) => update('model_card_id', event.target.value)}>
                 <option value="" disabled>选择模型</option>
@@ -301,8 +264,10 @@ function NodeInspector({ node, workflow, models, registry, update, remove, renam
             </label>
             <label>系统提示词<textarea rows="4" value={config.system_prompt ?? ''} onChange={(event) => update('system_prompt', event.target.value)} /></label>
             <div className="form-pair">
-              <label className="check-label"><input type="checkbox" checked={Boolean(config.include_history)} onChange={(event) => update('include_history', event.target.checked)} />包含历史</label>
-              <label>历史轮数<input type="number" min="0" step="1" disabled={!config.include_history} value={config.history_turns ?? 0} onChange={(event) => update('history_turns', Number(event.target.value))} /></label>
+              <label className="check-label history-toggle"><input type="checkbox" checked={Boolean(config.include_history)} onChange={(event) => update('include_history', event.target.checked)} />包含历史</label>
+              <div className="history-count" inert={!config.include_history}>
+                <label>历史轮数<input type="number" min="0" step="1" disabled={!config.include_history} value={config.history_turns ?? 0} onChange={(event) => update('history_turns', Number(event.target.value))} /></label>
+              </div>
             </div>
             {currentOrder.length > 0 && <fieldset className="input-order"><legend>上游顺序</legend>{currentOrder.map((id, index) => (
               <div key={id}><span>{workflow.nodes.find((item) => item.id === id)?.label ?? id}</span>
@@ -310,6 +275,7 @@ function NodeInspector({ node, workflow, models, registry, update, remove, renam
                 <button className="icon-button" disabled={index === currentOrder.length - 1} title="下移" onClick={() => reorder(index, 1)}><ArrowDown size={13} /></button>
               </div>
             ))}</fieldset>}
+            <h3 className="setting-caption"><SlidersHorizontal size={15} />调用设置</h3>
             <div className="form-pair">
               <label>推理等级<select value={config.effort_override ?? ''} onChange={(event) => update('effort_override', event.target.value || undefined)}><option value="">继承模型卡（模型库）{modelCard ? ` · ${modelCard.effort ?? modelCard.default_effort}` : ''}</option>{efforts.map((effort) => <option key={effort}>{effort}</option>)}</select></label>
               <OptionalSelect label="沙箱模式" field="sandbox_mode_override" options={sandboxes} value={config.sandbox_mode_override} onChange={(value) => update('sandbox_mode_override', value)} />
@@ -444,8 +410,96 @@ function SaveAsV3Dialog({ workflow, groups, groupIds: initialGroupIds, groupErro
   )
 }
 
+// Keep the same world coordinate under the center through resizing, side panel
+// toggles and device rotation. Do not reset a user's zoom/pan to the initial fit.
+function CanvasViewport({ target, setTarget }) {
+  const width = useStore(state => state.width)
+  const height = useStore(state => state.height)
+  const nodeHeight = useStore(state => state.nodeLookup.get(target)?.measured.height)
+  const previous = useRef(null)
+  const { getViewport, setViewport, fitView } = useReactFlow()
+  useLayoutEffect(() => {
+    if (!width || !height) return
+    const prior = previous.current
+    previous.current = { width, height }
+    if (target) {
+      // Opening the inspector on a phone also resizes the graph. Wait for the
+      // new bounds and restart only if node measurements change during the fit.
+      if (!nodeHeight) return
+      let cancelled = false
+      const frame = requestAnimationFrame(async () => {
+        const animate = document.documentElement.dataset.motion === 'slide'
+          && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        await fitView({ nodes: [{ id: target }], maxZoom: 1, padding: .35, duration: animate ? 240 : 0 })
+        if (!cancelled) setTarget(null)
+      })
+      return () => { cancelled = true; cancelAnimationFrame(frame) }
+    }
+    if (!prior || (width === prior.width && height === prior.height)) return
+    const { x, y, zoom } = getViewport()
+    setViewport({ x: x + (width - prior.width) / 2, y: y + (height - prior.height) / 2, zoom })
+  }, [width, height, getViewport, setViewport, fitView, target, nodeHeight, setTarget])
+  return null
+}
+const deleteKeys = ['Backspace', 'Delete']
+function allowDrop(event) {
+  event.preventDefault()
+  event.dataTransfer.dropEffect = 'copy'
+}
+
+// React Flow emits a final position with dragging=false. Keep pointer frames local
+// so they never restart validation, re-render the inspector or replace the draft.
+function InteractiveGraph({ nodes, onNodesChange, ...props }) {
+  // Start at a readable scale on long horizontal pipelines. The fit control
+  // always frames the complete graph, including nodes outside this first view.
+  const [viewOptions] = useState(() => {
+    const ordered = [...nodes].sort((a, b) => a.position.x - b.position.x || a.position.y - b.position.y)
+    const wide = ordered.length && ordered.at(-1).position.x - ordered[0].position.x > 550
+    return { padding: .12, maxZoom: 1.12, nodes: wide ? ordered.slice(0, window.innerWidth < 600 ? 2 : 3) : undefined }
+  })
+  const [moving, setMoving] = useState(null)
+  const display = useMemo(() => moving
+    ? nodes.map(node => moving.has(node.id) ? { ...node, position: moving.get(node.id), dragging: true } : node)
+    : nodes, [nodes, moving])
+  const change = useCallback(changes => {
+    const positions = changes.filter(item => item.type === 'position')
+    if (positions.length) {
+      const active = positions.filter(item => item.dragging && item.position)
+      setMoving(active.length ? new Map(active.map(item => [item.id, item.position])) : null)
+    }
+    const committed = changes.filter(item => item.type !== 'position' || !item.dragging)
+    if (committed.length) onNodesChange(committed)
+  }, [onNodesChange])
+  return <ReactFlow {...props} nodes={display} onNodesChange={change} nodeTypes={flowTypes}
+    fitView fitViewOptions={viewOptions} minZoom={0.12} deleteKeyCode={deleteKeys} onDragOver={allowDrop} />
+}
+
+function NodeIndex({ nodes, select }) {
+  return <aside className="inspector">
+    <div className="panel-heading"><h2>节点设置</h2><small>{nodes.length} 个节点</small></div>
+    <p className="panel-empty">选择节点，定位并编辑设置。</p>
+    <div className="node-index">
+      {nodes.map(({ id, data }) => {
+        const { icon: Icon, label, kind } = getNodeMeta(data.nodeType)
+        return <button key={id} type="button" data-node-kind={kind} title={data.title} onClick={() => select(id)}>
+          <Icon size={17} /><span><strong>{data.title}</strong><small>{[label, data.cardName, data.effort].filter(Boolean).join(' · ')}</small></span>
+          <ChevronRight size={15} />
+        </button>
+      })}
+    </div>
+  </aside>
+}
+
 function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCards, templates, refreshTemplates, onSave, onSaveAs, saving, onBack, onLibrary, openV3, onRun, onError, groupIds, onGroupsChange, colorMode = 'dark' }) {
   const { screenToFlowPosition } = useReactFlow()
+  const [panel, setPanel] = useState(null)
+  const [focus, setFocus] = useState(false)
+  const [target, setTarget] = useState(null)
+  function selectNode(id, center = false) {
+    setSelectedNode(id)
+    setTarget(center ? id : null)
+    setFocus(false)
+  }
   const [selectedNode, setSelectedNode] = useState(null)
   const [selectedEdges, setSelectedEdges] = useState([])
   const [nodeMeasurements, setNodeMeasurements] = useState(() => new Map())
@@ -456,7 +510,7 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
   const [groupError, setGroupError] = useState('')
   const [registry, setRegistry] = useState(null)
   const v3 = isV3(workflow)
-  const models = v3 ? registry?.workbench_cards ?? modelCards : modelCards
+  const models = useMemo(() => v3 ? registry?.workbench_cards ?? registryCards(registry) : modelCards, [v3, registry, modelCards])
   const turnTimeout = workflow.schedule?.turn_timeout_s
   const invalidTurnTimeout = turnTimeout != null && (!Number.isSafeInteger(turnTimeout) || turnTimeout < 1)
   const selected = workflow.nodes.find((node) => node.id === selectedNode)
@@ -486,7 +540,7 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
     return () => { clearTimeout(timer); controller.abort() }
   }, [workflow, v3])
 
-  const flowNodes = workflow.nodes.map((node) => {
+  const flowNodes = useMemo(() => workflow.nodes.map((node) => {
     const config = { ...node, ...node.config }
     const { cardId, card, effort } = v3
       ? resolveNodeModel(config, workflow, registry, models)
@@ -505,11 +559,11 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
         effort,
       },
     }
-  })
-  const flowEdges = workflow.edges.map((edge) => ({
+  }), [workflow.nodes, workflow.project_id, workflow.profile, v3, registry, models, cards, selectedNode, nodeMeasurements])
+  const flowEdges = useMemo(() => workflow.edges.map((edge) => ({
     ...edge, selected: selectedEdges.includes(edge.id), type: 'smoothstep',
     className: ['flow-edge', edge.className].filter(Boolean).join(' '),
-  }))
+  })), [workflow.edges, selectedEdges])
 
   function isValidConnection({ source, target }) {
     if (!source || !target || source === target || workflow.edges.some((edge) => edge.source === source && edge.target === target)) return false
@@ -551,7 +605,7 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
         position: position ?? { x: 100 + current.nodes.length * 30, y: 120 + current.nodes.length * 27 },
       }],
     }))
-    setSelectedNode(id)
+    selectNode(id)
   }
 
   function removeGraphParts(current, nodeIds, edgeIds) {
@@ -606,7 +660,7 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
       setWorkflow((current) => ({ ...current, nodes: current.nodes.map((node) => node.id === targetId ? {
         ...node, label: v3 ? node.label : card.name, config: { ...node.config, [v3 ? 'card_id' : 'model_card_id']: card.id },
       } : node) }))
-      setSelectedNode(targetId)
+      selectNode(targetId)
     } else if (!target) {
       addNode('model', card.id, screenToFlowPosition({ x: event.clientX, y: event.clientY }))
     }
@@ -668,7 +722,7 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
 
   const messages = [...(validation?.errors ?? []), ...(validation?.warnings ?? [])]
   return (
-    <section className="editor-page">
+    <section className="editor-page" data-focus={focus} data-selected={Boolean(selected)}>
       <header className="page-header editor-header">
         <button className="icon-button" title={v3 ? '返回流程库' : '返回对话'} onClick={onBack}><ArrowLeft size={20} /></button>
         <div className="page-title"><h1>{v3 ? '编辑流程 v3' : '编辑流程'}</h1>
@@ -689,6 +743,18 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
           <button className="primary-button" disabled={saving || invalidTurnTimeout || (v3 && validation?.valid === false)} onClick={onSave}><Save size={16} />{saving ? '保存中' : v3 ? '保存模板' : '保存流程'}</button>
         </div>
       </header>
+      <div className="canvas-tools">
+        {[[ 'settings', v3 ? '流程设置' : '调度设置', SlidersHorizontal ], ...(v3 ? [['monitor', '模型监控', Activity]] : [])].map(([id, label, Icon]) =>
+          <button key={id} type="button" aria-expanded={panel === id} aria-controls={'editor-' + id}
+            className={id === 'settings' && invalidTurnTimeout ? 'error-text' : undefined}
+            onClick={() => setPanel(panel === id ? null : id)}>
+            <Icon size={15} />{label}<ChevronDown size={14} />
+          </button>)}
+        <button className="focus-graph" type="button" aria-pressed={focus} onClick={() => { setFocus(!focus); setPanel(null) }}>
+          {focus ? <Minimize2 size={15} /> : <Maximize2 size={15} />}{focus ? '退出专注' : '专注画布'}
+        </button>
+      </div>
+      <div className="editor-settings" id="editor-settings" hidden={panel !== 'settings'}>
       {v3 ? <div className="v3-flow-settings">
         <label>流程名称<input value={workflow.name ?? ''} onChange={(event) => {
           const name = event.target.value
@@ -709,36 +775,38 @@ function Editor({ conversation, flowId, workflow, setWorkflow, models: modelCard
           <RoundTimeoutField value={turnTimeout} onChange={(value) => updateSchedule('turn_timeout_s', value)} explain />
         </div>
       </div> : <ScheduleBar schedule={workflow.schedule ?? {}} onChange={updateSchedule} />}
-      {v3 && (
+      </div>
+      {v3 && <div className="editor-settings" id="editor-monitor" hidden={panel !== 'monitor'}>
         <FlowMonitorPanel
+          suspended={panel !== 'monitor'}
           flowId={flowId || ''}
           flowName={workflow.name || flowId || ''}
           workflow={workflow}
           compact
         />
-      )}
+      </div>}
       <div className="editor-workspace">
         <ModelPalette models={models} addModel={addNode} onLibrary={onLibrary} v3={v3} />
         <div className="canvas">
-          <ReactFlow nodes={flowNodes} edges={flowEdges} nodeTypes={flowTypes} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange}
-            onNodeClick={(_, node) => setSelectedNode(node.id)} onPaneClick={() => setSelectedNode(null)}
-            onConnect={onConnect} isValidConnection={isValidConnection} onDrop={onDrop}
-            onDragOver={(event) => { event.preventDefault(); event.dataTransfer.dropEffect = 'copy' }}
-            colorMode={colorMode} fitView fitViewOptions={{ padding: 0.24, maxZoom: 1.25 }} deleteKeyCode={['Backspace', 'Delete']}>
+          <InteractiveGraph nodes={flowNodes} edges={flowEdges} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange}
+            onNodeClick={(_, node) => selectNode(node.id)} onPaneClick={() => setSelectedNode(null)}
+            onConnect={onConnect} isValidConnection={isValidConnection} onDrop={onDrop} colorMode={colorMode}>
+            <CanvasViewport target={selected?.id === target ? target : null} setTarget={setTarget} />
             <Background variant={BackgroundVariant.Dots} gap={24} size={1.4} color="var(--ab-canvas-dot, var(--xy-background-pattern-dots-color-default))" />
             <MiniMap nodeClassName={minimapNodeClass}
               bgColor="var(--ab-canvas-minimap-bg, var(--xy-minimap-background-color-default))"
               maskColor="var(--ab-canvas-minimap-mask, var(--xy-minimap-mask-background-color-default))" pannable zoomable />
             <Controls />
-          </ReactFlow>
+          </InteractiveGraph>
         </div>
-        <NodeInspector node={selected} workflow={workflow} models={models} registry={registry} update={updateConfig} rename={renameNode}
+        {!selected ? <NodeIndex nodes={flowNodes} select={id => selectNode(id, true)} /> :
+        <NodeInspector key={selected.id} back={() => setSelectedNode(null)} node={selected} workflow={workflow} models={models} registry={registry} update={updateConfig} rename={renameNode}
           remove={() => { onNodesChange([{ id: selectedNode, type: 'remove' }]); setSelectedNode(null) }}
-          preview={!v3 && selected?.type === 'model' && <PromptPreview key={`preview:${selected.id}`} conversationId={conversation.id} workflow={workflow} nodeId={selected.id} />} />
+          preview={!v3 && selected?.type === 'model' && <PromptPreview key={`preview:${selected.id}`} conversationId={conversation.id} workflow={workflow} nodeId={selected.id} />} />}
       </div>
       <footer className="canvas-status">
         <span><GitBranch size={14} />{workflow.nodes.length} 个节点 · {workflow.edges.length} 条连线</span>
-        {validation && <span className={validation.valid ? 'pass-text' : 'error-text'} title={messages.join('\n')}>
+        {invalidTurnTimeout ? <button type="button" className="error-text" onClick={() => setPanel('settings')}>请检查单轮总超时</button> : validation && <span className={validation.valid ? 'pass-text' : 'error-text'} title={messages.join('\n')}>
           {validation.valid ? <Check size={14} /> : <CircleAlert size={14} />}{messages[0] ?? '流程结构有效'}
         </span>}
       </footer>

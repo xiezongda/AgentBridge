@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from http.client import HTTPException, HTTPSConnection
 import json
 import os
+import socket
 import ssl
 import threading
 import time
@@ -61,7 +62,7 @@ def describe_settings(store):
     return {**data, "route": status}
 
 
-def probe(route, provider, timeout):
+def probe(route, provider, timeout, *, watch=None):
     """TLS handshake over the original loopback proxy, with no direct fallback."""
     proxy = urlsplit(route.proxy_url)
     if proxy.scheme != "http" or proxy.hostname != "127.0.0.1" or not proxy.port:
@@ -69,12 +70,54 @@ def probe(route, provider, timeout):
     connection = HTTPSConnection(proxy.hostname, proxy.port, timeout=timeout, context=ssl.create_default_context())
     try:
         connection.set_tunnel(SERVICE_HOSTS[provider], 443)
+        if watch is not None:
+            watch.connection = connection
+            remaining = watch.deadline - time.monotonic()
+            if watch.cancelled.is_set() or remaining <= 0:
+                return False
+            connection.timeout = min(timeout, remaining)
         connection.connect()
         return True
     except (OSError, HTTPException):
         return False
     finally:
         connection.close()
+
+
+class _LiveProbe(threading.Thread):
+    """One cancellable, proxy-only TLS check. The CLI monitor owns all state transitions."""
+
+    def __init__(self, route, provider, timeout):
+        super().__init__(daemon=True, name="workbench-service-probe")
+        self.route = route
+        self.provider = provider
+        self.deadline = time.monotonic() + timeout
+        self.cancelled = threading.Event()
+        self.connection = None
+        self.reachable = False
+        self.error = None
+
+    def run(self):
+        try:
+            remaining = self.deadline - time.monotonic()
+            if remaining > 0 and not self.cancelled.is_set():
+                ok = probe(self.route, self.provider, remaining, watch=self)
+                self.reachable = ok and time.monotonic() <= self.deadline
+        except Exception as exc:
+            self.error = exc
+
+    def cancel(self):
+        self.cancelled.set()
+        sock = getattr(self.connection, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class NetworkRecoveryTimeout(RuntimeError):
+    """The original service could not be confirmed within the configured grace period."""
 
 
 class _Segment:
@@ -124,6 +167,9 @@ class RouteGuard:
         self.wait_s = segment.config["wait_s"]
         self.next_check = 0
         self.gap_start = None
+        self.live_probe = None
+        self.next_probe = 0
+        self.probe_count = 0
 
     def _remaining(self):
         task_control.check()
@@ -131,8 +177,8 @@ class RouteGuard:
         if self.gap_start is not None:
             left = self.gap_start + self.wait_s - time.monotonic()
             if left <= 0:
-                reason = (f"网络中断达到重连等待上限 {self.wait_s} 秒" if self.wait_s else "已设置网络中断不等待")
-                raise RuntimeError(reason + "，已停止自动恢复。请核对代理和执行记录后再手动重试。")
+                reason = (f"达到重连等待上限 {self.wait_s} 秒，仍未确认连接恢复" if self.wait_s else "已设置网络中断不等待")
+                raise NetworkRecoveryTimeout(reason + "，已停止自动恢复。请核对代理和执行记录后再手动重试。")
             return min(left, remaining)
         return remaining
 
@@ -174,26 +220,71 @@ class RouteGuard:
         return env
 
     def disconnected(self):
-        if self.gap_start is None:
-            self.gap_start = time.monotonic()
-            self.invocation.recovering = True
-            task_control.network_wait(True)
-            self.invocation.emit("reconnect_wait", reason="network", wait_s=self.wait_s)
-            self.check(force=True)
+        if self.gap_start is not None:
+            # A fresh CLI error may arrive between a handshake and the next poll.
+            # An older success cannot clear that error or extend the grace period.
+            if self.live_probe is not None and self.live_probe.reachable:
+                self.cancel_probe()
+            return
+        self.gap_start = time.monotonic()
+        self.invocation.recovering = True
+        self.probe_count = 0
+        self.next_probe = self.gap_start
+        task_control.network_state(self, "network_wait")
+        self.invocation.emit("reconnect_wait", reason="network", wait_s=self.wait_s)
+        self.check(force=True)
+
+    def cancel_probe(self):
+        if self.live_probe is not None:
+            self.live_probe.cancel()
+            self.live_probe = None
+
+    def close(self):
+        self.cancel_probe()
+        self.gap_start = None
+        task_control.network_state(self, None)
 
     def launching(self):
-        # Called under the launch lock after callbacks and budget accounting.
-        if self.gap_start is not None:
-            task_control.network_wait(False)
+        # Keep the original grace deadline until the guarded launch is authorized.
         current = self.check(force=True)
-        self.gap_start = None
+        self.close()
         return current
 
-    def progressed(self):
+    def progressed(self, *, via_probe=False):
         if self.gap_start is not None:
-            task_control.network_wait(False)
+            self.cancel_probe()
             self.check(force=True)
+            elapsed = time.monotonic() - self.gap_start
             self.gap_start = None
+            self.invocation.emit("network_restored", reason="tls_probe" if via_probe else "model_progress",
+                                 waited_s=round(elapsed, 3), probes=self.probe_count)
+        task_control.network_state(self, "model_wait" if via_probe else None)
+
+    def poll_live_recovery(self):
+        """Only for a still-running Codex process. Never replay or extend a model deadline."""
+        if self.gap_start is None:
+            return
+        if self.live_probe is None:
+            if time.monotonic() < self.next_probe:
+                return
+            route = self.check(force=True)
+            task_control.check(force=True)
+            timeout = min(PROBE_TIMEOUT_S, self._remaining())
+            self.live_probe = _LiveProbe(route, self.invocation.provider, timeout)
+            self.probe_count += 1
+            self.live_probe.start()
+        pending = self.live_probe
+        if pending.is_alive():
+            if time.monotonic() >= pending.deadline:
+                pending.cancel()
+            return
+        self.live_probe = None
+        if pending.error is not None:
+            raise RuntimeError("无法完成原代理的连通性检查，已停止自动恢复。") from pending.error
+        if pending.reachable and not pending.cancelled.is_set():
+            self.progressed(via_probe=True)
+        else:
+            self.next_probe = time.monotonic() + ROUTE_CHECK_S
 
     def wait_until_ready(self):
         """Share a single grace clock with any preceding in-process reconnect."""

@@ -57,8 +57,14 @@ class ManagedProcessTests(unittest.TestCase):
                 return runtime.start_session(flow, "fixture", workdir=str(self.root))
 
         with (patch("workbench.proxy_route.snapshot", return_value=self.route),
-              patch("workbench.network_recovery.probe", side_effect=AssertionError("Unexpected probe")),
+              patch("workbench.network_recovery.HTTPSConnection") as tunnel,
               ThreadPoolExecutor(max_workers=1) as executor):
+            # Hold the handshake open. Losing the owner must stop the CLI without
+            # blocking on the probe's socket timeout or scheduling a replay.
+            started, cancelled = Event(), Event()
+            connection = tunnel.return_value
+            connection.connect.side_effect = lambda: (started.set(), cancelled.wait(15))
+            connection.sock.shutdown.side_effect = lambda _: cancelled.set()
             result = executor.submit(run)
             try:
                 end = time.monotonic() + 10
@@ -68,15 +74,62 @@ class ManagedProcessTests(unittest.TestCase):
                     if time.monotonic() >= end:
                         self.fail("No reconnect event received")
                     time.sleep(0.04)
+                self.assertTrue(started.wait(8))
             finally:
                 lost.set()
             session = result.result(timeout=8)
+            self.assertTrue(cancelled.is_set())
+            connection.set_tunnel.assert_called_once_with("chatgpt.com", 443)
+            connection.request.assert_not_called()
         self.assertEqual(session["status"], "interrupted")
         self.assertTrue(session["can_retry"])
         pid, = (self.root / "calls.txt").read_text().splitlines()
         self.assertFalse(process_identity(int(pid))[0])
         self.assertFalse(runtime.adapter_registry._active_cli_processes)
         self.assertFalse(task_control.directory(runtime)["tasks"][0]["can_stop"])
+
+    def test_live_recovery_keeps_child_and_exposes_original_model_wait(self):
+        self.registry.upsert_card(dict(id="local", name="test", model_id="offline", provider="codex_cli",
+                                      executable=sys.executable))
+        flow = compile_intent_to_v3({"name": "reconnect", "goal": "offline",
+                                     "steps": [{"kind": "model", "card_id": "local"}]})
+        (self.root / "exec").write_text(
+            "import json,os,sys,time,pathlib\n"
+            "sys.stdin.read()\n"
+            "with open('calls.txt','a') as f: print(os.getpid(),file=f)\n"
+            "print('Reconnecting... 1/5 (stream disconnected)',file=sys.stderr,flush=True)\n"
+            "while not pathlib.Path('finish').exists(): time.sleep(.03)\n"
+            "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'answer'}}))\n"
+            "print(json.dumps({'type':'turn.completed'}))\n", encoding="utf-8")
+        runtime = SessionRuntime(self.store, self.registry)
+        with (patch("workbench.proxy_route.snapshot", return_value=self.route),
+              patch("workbench.network_recovery.HTTPSConnection") as tunnel,
+              ThreadPoolExecutor(max_workers=1) as executor):
+            result = executor.submit(runtime.start_session, flow, "fixture", workdir=str(self.root))
+            try:
+                end = time.monotonic() + 15
+                while True:
+                    rows = task_control.directory(runtime)["tasks"]
+                    if rows and rows[0]["state"] == "model_wait":
+                        break
+                    if result.done():
+                        self.fail(str(result.result().get("error_message")))
+                    if time.monotonic() >= end:
+                        self.fail("Missing model_wait state after TLS recovery")
+                    time.sleep(.04)
+                self.assertEqual(rows[0]["status"], "running")
+                self.assertTrue(rows[0]["can_stop"] and rows[0]["can_pause"])
+                self.assertEqual(tunnel.call_args.args, ("127.0.0.1", 7890))
+                tunnel.return_value.set_tunnel.assert_called_once_with("chatgpt.com", 443)
+                tunnel.return_value.request.assert_not_called()
+            finally:
+                (self.root / "finish").touch()
+            session = result.result(timeout=10)
+        self.assertEqual(session["status"], "completed")
+        self.assertEqual(task_control.directory(runtime)["tasks"][0]["state"], "completed")
+        self.assertEqual(len((self.root / "calls.txt").read_text().splitlines()), 1)
+        recovery = [row["recovery"]["event"] for row in session["trace"] if "recovery" in row]
+        self.assertEqual(recovery, ["attempt_started", "reconnect_wait", "network_restored", "recovered"])
 
     def test_protected_http_does_not_bypass_local_proxy(self):
         paths = []

@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
-import { ArrowLeft, Check, FlaskConical, Plus, RefreshCw, Save, Shield, Sparkles, Trash2 } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { ArrowLeft, Check, FlaskConical, Plus, RefreshCw, Save, Sparkles, Trash2, Plug, SlidersHorizontal } from 'lucide-react'
+import { SafetyButton } from './RunSafety.jsx'
 import { api } from './api.js'
 
 const defaults = {
@@ -12,21 +13,68 @@ const isCliProvider = (provider) => provider === 'agy_cli' || provider === 'code
 const effortOptions = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const sandboxOptions = ['read-only', 'workspace-write', 'danger-full-access']
 
-function EnvironmentStatus() {
+function cardDraft(card) {
+  const probe = card?.cli_path
+  const executable = probe?.mode === 'auto' ? '' : probe?.path ?? card?.executable ?? ''
+  return { ...defaults, ...card, executable, api_key: '' }
+}
+
+function cliPathHint(info) {
+  if (!info) return '留空保存后，每次启动前自动查找。'
+  if (info.mode === 'desktop') {
+    if (!info.available) return '请等待客户端更新完成，再重新检测。不会切换到其他安装。'
+    const directory = info.path.split(/[\\/]/).at(-2)
+    return <>版本目录 <code>{directory}</code> · {info.relocated
+      ? '已找到新版程序，无需重新保存。'
+      : '目录失效时自动查找同一桌面客户端的新版程序。'}</>
+  }
+  if (info.mode === 'fixed') {
+    return info.available === false
+      ? '指定程序不可用。请修正路径，或清空后保存以启用自动查找。'
+      : '保留指定程序。清空后保存可恢复自动查找。'
+  }
+  return info.available === false ? '请检查本机安装或指定可执行文件。' : info.path
+}
+
+function CliPath({ draft, change, busy, detect }) {
+  const info = draft.cli_path
+  const status = info?.available === null ? '未检测网络位置' : info?.available ? '已找到' : '未找到'
+  const source = { auto: '自动查找', desktop: '跟随 Codex 桌面端更新', fixed: '指定程序' }
+  return <div className="library-cli-path">
+    <label>CLI 可执行文件<input className="tech-input" value={draft.executable ?? ''} title={draft.executable || undefined} disabled={busy === 'detect'}
+      onChange={event => change('executable', event.target.value)} placeholder="留空时每次启动前自动查找" /></label>
+    {info && <div className="library-cli-line">
+      <small className={info.available === false ? 'error-text' : 'muted'} role="status">
+        {source[info.mode]} · {status}
+      </small>
+      <button type="button" disabled={Boolean(busy)} className="secondary-button" onClick={detect}
+        title="只检查本机文件，不调用模型">
+        <RefreshCw size={14} aria-hidden="true" />{busy === 'detect' ? '检测中…' : '重新检测'}
+      </button>
+    </div>}
+    <small className="muted">{cliPathHint(info)}</small>
+  </div>
+}
+
+function EnvironmentStatus({ models }) {
   const [environment, setEnvironment] = useState(null)
   const [error, setError] = useState('')
 
   useEffect(() => {
     const controller = new AbortController()
-    api.environment(controller.signal).then(setEnvironment).catch((err) => {
+    api.environment(controller.signal).then(data => {
+      setError('')
+      setEnvironment(data)
+    }).catch((err) => {
       if (!controller.signal.aborted) setError(err.message)
     })
     return () => controller.abort()
-  }, [])
+  }, [models])
 
   return (
     <section className="environment-status" aria-label="运行环境">
       <h2>运行环境</h2>
+      <small className="muted">以下是自动查找结果。指定程序的卡片以卡片上方的路径为准。</small>
       {error ? <p className="error-text" role="alert">环境检测失败 · {error}</p> : environment ? (
         <>
           <p className="muted">{environment.platform} · Python {environment.python_version}</p>
@@ -46,124 +94,38 @@ function EnvironmentStatus() {
   )
 }
 
-function NetworkRecovery({ close }) {
-  const dialog = useRef(null)
-  const [settings, setSettings] = useState(null)
-  const [draft, setDraft] = useState(null)
-  const [error, setError] = useState('')
-  const [saving, setSaving] = useState(false)
-  const [loading, setLoading] = useState(true)
-  const [saved, setSaved] = useState(false)
-  const [refresh, setRefresh] = useState(0)
-
-  useEffect(() => {
-    const element = dialog.current
-    element.showModal()
-    return () => element.close()
-  }, [])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    setLoading(true)
-    setError('')
-    setSaved(false)
-    api.networkRecovery(controller.signal).then(data => {
-      if (!controller.signal.aborted) setSettings(data)
-    }).catch(err => {
-      if (!controller.signal.aborted) setError(err.message)
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoading(false)
-    })
-    return () => controller.abort()
-  }, [refresh])
-
-  const values = draft ?? settings
-  const route = settings?.route
-  const busy = saving || loading
-  const seconds = Number(values?.wait_s)
-  const valid = values?.wait_s !== '' && Number.isInteger(seconds) && seconds >= 0 && seconds <= 2147483647
-  const dirty = draft && (draft.enabled !== settings.enabled || seconds !== settings.wait_s || !valid)
-
-  function change(field, value) {
-    setDraft({ ...values, [field]: value })
-    setSaved(false)
-    setError('')
-  }
-
-  async function save(event) {
-    event.preventDefault()
-    if (!valid || !dirty || busy) return
-    setSaving(true)
-    setError('')
-    try {
-      const data = await api.saveNetworkRecovery({ enabled: values.enabled, wait_s: seconds })
-      setSettings(data)
-      setDraft(null)
-      setSaved(true)
-    } catch (err) { setError(err.message) }
-    finally { setSaving(false) }
-  }
-
-  return (
-    <dialog ref={dialog} className="dialog recovery-dialog" aria-labelledby="recovery-title"
-      onCancel={event => { event.preventDefault(); if (!saving) close() }}>
-      <form onSubmit={save} aria-busy={busy}>
-        <h2 id="recovery-title">代理重连</h2>
-        <p className="muted">适用于 Windows 上使用 Clash Verge 的工作台。启用后，新发起的 Codex CLI、Antigravity CLI 和远程 HTTP 模型调用都会核对代理。本机地址 127.0.0.1、localhost 和 ::1 仍直连。</p>
-        <div className="recovery-route" data-warning={!!route && (!route.available || route.automatic)}>
-          <div role="status">
-            {loading ? '正在核对代理和节点…' : route ? <>
-              <strong>{route.available ? '可核对本机代理和节点' : '无法核对本机代理或节点'}</strong>
-              {route.message && <p>{route.message}</p>}
-              {route.automatic && <p>当前启用了自动选路，超时后可能切换节点。</p>}
-            </> : '未取得代理状态'}
-          </div>
-          <button type="button" className="secondary-button" disabled={busy} onClick={() => setRefresh(n => n + 1)}>
-            <RefreshCw size={14} aria-hidden="true" />重新检测
-          </button>
-        </div>
-        {values && <>
-          <label className="recovery-enable">
-            <input name="enabled" type="checkbox" checked={values.enabled} disabled={busy}
-              onChange={e => change('enabled', e.target.checked)} />启用代理重连保护
-          </label>
-          <label>重连等待时间（秒）
-            <input type="number" name="wait_s" required min="0" max="2147483647" step="1" value={values.wait_s}
-              disabled={busy} onChange={e => change('wait_s', e.target.value)} aria-describedby="recovery-budget" />
-          </label>
-          <p id="recovery-budget" className={valid ? 'muted' : 'error-text'}>
-            {valid ? '填 0 表示不等待。等待时间计入节点和整轮总限时。' : '请填写 0 到 2147483647 之间的整数。'}
-          </p>
-          <p className="muted">开启后，短暂掉线可在等待期内通过原代理探测服务，探测不发送正文或密钥。系统代理关闭或节点变化时停止自动恢复。同一节点的公网 IP 仍可能变化。</p>
-        </>}
-        {error && <p role="alert" className="error-text">{error}</p>}
-        {saved && <p role="status" className="pass-text">代理重连设置已保存</p>}
-        <div className="dialog-actions">
-          <button type="button" className="secondary-button" disabled={saving} onClick={close}>{dirty ? '取消' : '关闭'}</button>
-          <button className="primary-button" disabled={!dirty || !valid || busy}>{saving ? '保存中…' : '保存设置'}</button>
-        </div>
-      </form>
-    </dialog>
-  )
-}
-
 export default function ModelLibrary({ models, refresh, onBack }) {
-  const [recoveryOpen, setRecoveryOpen] = useState(false)
   const [id, setId] = useState(models[0]?.id ?? '')
-  const [draft, setDraft] = useState({ ...defaults, ...models[0], api_key: '' })
+  const [draft, setDraft] = useState(() => cardDraft(models[0]))
   const [busy, setBusy] = useState('')
   const [message, setMessage] = useState(null)
   const isCli = isCliProvider(draft.provider)
 
   function select(card) {
     setId(card?.id ?? '')
-    setDraft({ ...defaults, ...card, api_key: '' })
+    setDraft(cardDraft(card))
     setMessage(null)
   }
 
   function change(field, value) {
-    setDraft((current) => ({ ...current, [field]: value }))
+    setDraft((current) => ({ ...current, [field]: value, ...(field === 'executable' ? { cli_path: null } : {}) }))
     setMessage(null)
+  }
+
+  async function detect() {
+    setBusy('detect')
+    setMessage(null)
+    try {
+      const card = (await refresh()).find(row => row.id === id)
+      if (!card || card.provider !== draft.provider) throw new Error('卡片已变化，请重新选择。')
+      const { executable, cli_path } = cardDraft(card)
+      setDraft(current => current.provider === card.provider ? { ...current, executable, cli_path } : current)
+      setMessage(cli_path?.available === false
+        ? { ok: false, text: '未找到可执行文件。本次只检查了本机路径，未调用模型。' }
+        : { ok: true, text: '已检查本机路径，未调用模型。' })
+    } catch (err) {
+      setMessage({ ok: false, text: err.message })
+    } finally { setBusy('') }
   }
 
   async function save(event) {
@@ -223,12 +185,9 @@ export default function ModelLibrary({ models, refresh, onBack }) {
       <header className="page-header">
         <button className="icon-button" title="返回" onClick={onBack}><ArrowLeft size={20} /></button>
         <div className="page-title"><h1>模型库</h1><small>{models.length} 张模型卡片</small></div>
-        <button className="secondary-button recovery-open" aria-haspopup="dialog" onClick={() => setRecoveryOpen(true)}>
-          <Shield size={16} aria-hidden="true" />代理重连
-        </button>
+        <SafetyButton className="secondary-button recovery-open" title="代理重连">代理重连</SafetyButton>
         <button className="primary-button" disabled={Boolean(busy)} onClick={() => select()}><Plus size={17} />添加模型</button>
       </header>
-      {recoveryOpen && <NetworkRecovery close={() => setRecoveryOpen(false)} />}
       <div className="library-layout">
         <aside className="library-list" aria-label="模型卡片">
           {models.map((card) => (
@@ -241,18 +200,20 @@ export default function ModelLibrary({ models, refresh, onBack }) {
           {models.length === 0 && <p className="muted panel-status panel-empty">暂无模型卡片。</p>}
         </aside>
         <form className="library-form" aria-busy={Boolean(busy)} onSubmit={save}>
-          <div className="library-form-title"><span className={`provider-icon ${draft.provider}`}><Sparkles size={21} aria-hidden="true" /></span><h2>{id ? draft.name : '新模型卡片'}</h2></div>
+          <div className="library-form-title" key={id}><span className={`provider-icon ${draft.provider}`}><Sparkles size={21} aria-hidden="true" /></span><h2>{id ? draft.name : '新模型卡片'}</h2></div>
           <div className="form-pair">
             <label>显示名称<input required value={draft.name} onChange={(event) => change('name', event.target.value)} /></label>
             <label>提供方<select value={draft.provider} onChange={(event) => {
               const provider = event.target.value
-              setDraft((current) => ({ ...current, provider, executable: '', api_key: '' }))
+              setDraft((current) => ({ ...current, provider, executable: '', cli_path: null, api_key: '' }))
               setMessage(null)
             }}>{Object.entries(providers).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
           </div>
           <label>模型 ID<input required className="tech-input" value={draft.model_id} onChange={(event) => change('model_id', event.target.value)} /></label>
+          <section className="model-section">
+            <h3><Plug size={16} />{isCli ? '本地连接' : '服务连接'}</h3>
           {isCli ? <>
-            <label>CLI 可执行文件<input className="tech-input" value={draft.executable ?? ''} onChange={(event) => change('executable', event.target.value)} placeholder="留空自动从 PATH 查找" /></label>
+            <CliPath draft={draft} change={change} busy={busy} detect={detect} />
             <label>工作目录<input className="tech-input" value={draft.workdir ?? ''} onChange={(event) => change('workdir', event.target.value)} placeholder="默认工作目录" /></label>
           </> : <>
             <label>API 基础地址<input required type="url" name="base_url" className="tech-input" value={draft.base_url ?? ''} onChange={(event) => change('base_url', event.target.value)} placeholder={draft.provider === 'ollama' ? 'http://127.0.0.1:11434' : 'https://api.openai.com/v1'} /></label>
@@ -261,6 +222,9 @@ export default function ModelLibrary({ models, refresh, onBack }) {
               <label>API 密钥<input type="password" name="api_key" autoComplete="new-password" value={draft.api_key} onChange={(event) => change('api_key', event.target.value)} placeholder={draft.has_api_key ? '留空保留已有密钥' : '可选'} />{draft.has_api_key && <small className="pass-text">已保存本地密钥</small>}</label>
             </div>
           </>}
+          </section>
+          <section className="model-section">
+            <h3><SlidersHorizontal size={16} />调用设置</h3>
           <div className="form-pair form-triple">
             <label>单次模型超时 (s)<input required type="number" min="1" step="1" value={draft.timeout_s} onChange={(event) => change('timeout_s', event.target.value)} /></label>
             <label>默认推理等级<select value={draft.effort} onChange={(event) => change('effort', event.target.value)}>{effortOptions.map((effort) => <option key={effort}>{effort}</option>)}</select></label>
@@ -272,12 +236,13 @@ export default function ModelLibrary({ models, refresh, onBack }) {
             </>}
           </div>
           <small className="muted">节点未指定单次超时时使用卡片超时，调用仍受单轮总超时约束。推理等级按本轮临时覆盖、画布节点自设、有效角色绑定、模型卡默认值的顺序取值。</small>
+          </section>
           {message && <p role={message.ok ? 'status' : 'alert'} className={`message-inline ${message.ok ? 'pass-text' : 'error-text'}`}>{message.ok && <Check size={15} aria-hidden="true" />}{message.text}</p>}
           <div className="library-actions">
             {id && <><button className="icon-button danger" type="button" disabled={Boolean(busy)} onClick={remove} title="删除模型"><Trash2 size={17} /></button><button className="secondary-button" type="button" disabled={Boolean(busy)} onClick={test}><FlaskConical size={16} />{busy === 'test' ? '测试中' : '测试连接'}</button></>}
             <button className="primary-button" disabled={Boolean(busy) || !draft.name.trim() || !draft.model_id.trim()}><Save size={16} />{busy === 'save' ? '保存中' : '保存卡片'}</button>
           </div>
-          <EnvironmentStatus />
+          <EnvironmentStatus models={models} />
         </form>
       </div>
     </section>

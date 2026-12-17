@@ -18,6 +18,7 @@ if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
 from workbench.adapters import AdapterRegistry
+from workbench.delegation import compact_result
 from workbench.executor import WorkflowExecutor
 from workbench.registry_sync import SafeArgumentParser, SharedRegistryBridge, mcp_config_snippet
 from workbench import task_control
@@ -157,6 +158,11 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
     parser.add_argument("--v3-continue", metavar="SESSION_ID", help="Send a new turn to a finished workflow session")
     parser.add_argument("--v3-cleanup", action="store_true", help="Close workflow sessions with exited or stale workers")
     parser.add_argument("--v3-cancel", metavar="SESSION_ID", help="Cancel a paused session or one without a live worker")
+    parser.add_argument("--reuse-from", metavar="SESSION_ID:REVISION",
+                        help="Link a completed task when switching V3 flows. Keep its project and directory.")
+    parser.add_argument("--project-id", help="Existing project for --v3-start")
+    parser.add_argument("--compact-result", action="store_true",
+                        help="Keep completed output but omit repeated history, workflow and trace for persistent sessions")
     parser.add_argument("--thread", metavar="THREAD_ID", help="Attach a new run to an existing shared Workbench thread")
     parser.add_argument("--harness", help="Source label for a new turn, such as Codex or Antigravity")
     parser.add_argument("--decision", choices=("approve", "reject", "revise"), default="approve")
@@ -173,7 +179,7 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
         bool(args.conversation_id), bool(args.save_title), args.prompt is not None,
         args.prompt_file is not None, args.harness is not None, bool(args.model_override),
         bool(args.checkpoint_id), args.decision != "approve", bool(args.mappings),
-        args.workdir is not None,
+        args.workdir is not None, args.reuse_from is not None, args.project_id is not None, args.compact_result,
     ))
 
     if sum(bool(flag) for flag in info_actions) > 1 or (any(info_actions) and has_execution_args):
@@ -208,6 +214,8 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
             else:
                 print_json({"interrupted_sessions": runtime.cleanup_stale_sessions()})
             return 0
+        if not args.v3_start and (args.reuse_from is not None or args.project_id is not None):
+            raise ValueError("--reuse-from and --project-id require --v3-start")
         if any(session_actions) or args.thread is not None:
             if sum(bool(action) for action in session_actions) > 1:
                 raise ValueError("Specify only one of --v3-start, --v3-resume, --v3-retry, or --v3-continue")
@@ -225,9 +233,16 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
             overrides = _parse_model_overrides(args.model_override)
             harness = args.harness if args.harness is not None else "CLI"
             if args.v3_start:
+                prior = None
+                if args.reuse_from is not None:
+                    sid, sep, revision = args.reuse_from.rpartition(":")
+                    if not sep or not sid or not revision.isdecimal() or args.thread is not None:
+                        raise ValueError("Use --reuse-from SESSION_ID:REVISION without --thread.")
+                    prior = {"session_id": sid, "revision": int(revision)}
                 result = runtime.start_session(
                     args.v3_start, _read_prompt(args), model_overrides=overrides, workdir=args.workdir,
-                    thread_id=args.thread, harness=harness if args.thread is not None else args.harness,
+                    thread_id=args.thread, harness=harness if args.thread is not None or prior else args.harness,
+                    reuse_from=prior, project_id=args.project_id,
                 )
             elif args.v3_continue:
                 result = runtime.continue_session(
@@ -254,10 +269,10 @@ def run_cli(argv: list[str] | None = None, *, adapter_registry: AdapterRegistry 
                     {"id": flow_id, "name": flow_name, "workflow": workflow}, user_input, model_overrides=overrides,
                     workdir=args.workdir, thread_id=args.thread, harness=harness,
                 )
-            print_json(result)
+            print_json(compact_result(result) if args.compact_result else result)
             return 1 if result["status"] in {"failed", "cancelled", "interrupted"} else 0
-        if args.harness is not None:
-            raise ValueError("--harness requires a persistent session")
+        if args.compact_result or args.harness is not None:
+            raise ValueError("--compact-result and --harness require a persistent session")
         if args.model_override or args.checkpoint_id or args.decision != "approve":
             raise ValueError("Model overrides and checkpoint decisions require a V3 session")
         if args.list_threads:

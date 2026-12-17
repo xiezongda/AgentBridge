@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/xiezongda/AgentBridge/releases/download/v0.8.0-rc.2/AgentBridgeWorkbench-0.8.0-rc.2-windows-x64.zip"><strong>下载 Windows x64 便携包</strong></a>
-  · <a href="https://github.com/xiezongda/AgentBridge/releases/tag/v0.8.0-rc.2">v0.8.0-rc.2 预发布说明</a>
+  <a href="https://github.com/xiezongda/AgentBridge/releases/download/v0.8.0-rc.3/AgentBridgeWorkbench-0.8.0-rc.3-windows-x64.zip"><strong>下载 Windows x64 便携包</strong></a>
+  · <a href="https://github.com/xiezongda/AgentBridge/releases/tag/v0.8.0-rc.3">v0.8.0-rc.3 预发布说明</a>
   · <a href="./AgentBridgeWorkbench/USER_GUIDE.md">中文手册</a>
   · <a href="#项目验收命令行">项目验收 CLI</a>
 </p>
@@ -26,13 +26,13 @@
 
 **不需要模型账号、API 密钥或 Zotero。** 先用模拟数据体验一次文献摘录，看看工作台如何在关键步骤等你确认。
 
-1. **启动工作台**　将 [Windows x64 便携包](https://github.com/xiezongda/AgentBridge/releases/download/v0.8.0-rc.2/AgentBridgeWorkbench-0.8.0-rc.2-windows-x64.zip) 完整解压到可写目录，双击 `Start-AgentBridge.cmd`。保留终端窗口，打开它显示的本机地址，默认是 `http://127.0.0.1:8765/`。
-2. **选演示流程**　首次打开时点「保留现状并完成」。在左侧「流程库」选内置的 **Zotero 审批演示**，在「用户输入」填入 `城市绿地与夏季气温`，点「启动会话」。
+1. **启动工作台**　将 [Windows x64 便携包](https://github.com/xiezongda/AgentBridge/releases/download/v0.8.0-rc.3/AgentBridgeWorkbench-0.8.0-rc.3-windows-x64.zip) 完整解压到可写目录，双击 `Start-AgentBridge.cmd`。保留终端窗口，打开它显示的本机地址，默认是 `http://127.0.0.1:8765/`。
+2. **选演示流程**　首次打开时点「保留现状并完成」。在左侧「快速上手 & 案例」选 **跑通第一次离线演示**，点「打开离线演示」，确认已填好的主题后点「启动会话」。
 3. **核对两次预览**　在「人工审批」里先看候选文献 `Synthetic PDF`，再看第 1 页的摘录 `Synthetic excerpt.`。每次核对后点「批准并继续」。
 
 看到 **已完成** 就跑通了。输出中的 `"offline_demo": true` 表示使用了模拟数据，`"applied": false` 表示没有写入真实笔记。
 
-> 只有未经修改的内置演示使用这套模拟模型和数据。请直接启动它，别选旁边的「Zotero → Obsidian 文献素材库流」。
+> 从「快速上手 & 案例」进入会使用内置原版，演示记录保存在本机。「Zotero → Obsidian 文献素材库流」用于连接实际工具，请另行配置。
 
 <details>
 <summary>查看流程库截图，找到「Zotero 审批演示」</summary>
@@ -48,7 +48,7 @@ Windows 便携包内含 Python 和已构建的前端。以下两种源码启动�
 
 | 你下载的是 | 如何启动工作台 |
 | --- | --- |
-| [工作台源码包](https://github.com/xiezongda/AgentBridge/releases/download/v0.8.0-rc.2/AgentBridgeWorkbench-0.8.0-rc.2-source.zip) | 解压后，Windows 双击 `Start-AgentBridge.cmd`，macOS / Linux 运行 `sh ./start_workbench.sh`。后两个系统尚未实机验证。 |
+| [工作台源码包](https://github.com/xiezongda/AgentBridge/releases/download/v0.8.0-rc.3/AgentBridgeWorkbench-0.8.0-rc.3-source.zip) | 解压后，Windows 双击 `Start-AgentBridge.cmd`，macOS / Linux 运行 `sh ./start_workbench.sh`。后两个系统尚未实机验证。 |
 | 完整仓库（Git 克隆或 Download ZIP） | Windows 可双击 [启动工作台.bat](./AgentBridgeWorkbench/启动工作台.bat)。也可以从仓库根目录执行下面两行。 |
 
 ```sh

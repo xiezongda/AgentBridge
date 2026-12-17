@@ -1,13 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
+import { useLiveRefresh } from './useLiveRefresh.js'
 import { ArrowLeft, ChevronRight, Pause, Play, RefreshCw, Square } from 'lucide-react'
 import { api } from './api.js'
 import { RuntimeStatus } from './runtimeDisplay.jsx'
 import SessionHandoff from './SessionHandoff.jsx'
+import { NetworkButton, SafetyButton } from './RunSafety.jsx'
 import './task-center.css'
 
 const filters = { active: '活动任务', human: '等待人工', ended: '已结束' }
 const modes = { safe: '安全模式', independent: '独立后台', legacy: '旧版会话' }
-const activity = { pausing: '等待暂停', paused: '已暂停', stopping: '终止中', network_wait: '等待网络恢复' }
+const activity = { pausing: '等待暂停', paused: '已暂停', stopping: '终止中', network_wait: '网络重连中', model_wait: '等待模型响应' }
 const actions = { pause: '暂停', resume: '继续', stop: '终止', stop_all: '紧急停止' }
 const refreshInterval = 3000
 
@@ -61,7 +63,12 @@ function TaskDetail({ task, timeout, locked, onControl, onFlows, onBack }) {
     </p>}
     {active && task.mode === 'independent' && <p className="task-hint attention">关闭客户端后仍会运行。需要停止时，请在这里终止任务。</p>}
     {task.state === 'pausing' && <p className="task-hint">已请求暂停。当前操作可能仍在执行，到达安全位置后才会暂停。</p>}
-    {task.state === 'network_wait' && <p className="task-hint">正在等待网络恢复，仍受本轮和当前节点的剩余时间限制。</p>}
+    {task.state === 'network_wait' && <p className="task-hint attention" role="status">
+      正在通过原代理确认连接。重连等待计入节点和本轮时限，关闭代理或换节点会停止调用。
+    </p>}
+    {task.state === 'model_wait' && <p className="task-hint" role="status">
+      网络已恢复。已通过原代理连通服务，正在等待模型响应。工作台没有重发请求，模型和本轮时限继续生效。
+    </p>}
     {task.status === 'awaiting_human' && <p className="task-hint attention">流程已停在审批节点。请先在流程库核对预览，再决定是否继续。</p>}
     {task.status === 'revision_requested' && <p className="task-hint attention">上一轮已要求修改。请在流程库补充修改要求并开始下一轮。</p>}
     {task.error_message && <p className="task-failure">{task.error_message}</p>}
@@ -88,34 +95,20 @@ export default function TaskCenter({ onFlows, onBack }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState(null)
 
-  useEffect(() => {
-    if (busy) return
-    const controller = new AbortController()
-    const { signal } = controller
-    let timer
-    async function read() {
-      try {
-        const result = await api.tasks(signal)
-        if (signal.aborted) return
-        if (!Array.isArray(result?.tasks)) throw new Error('无法读取任务列表。')
-        setData(result)
-        setFilter(current => current || Object.keys(filters).find(key => result.tasks.some(task => category(task) === key)) || 'active')
-        setError('')
-      } catch (err) {
-        if (!signal.aborted) setError(err.message)
-      } finally {
-        if (!signal.aborted) {
-          setLoading(false)
-          timer = window.setTimeout(read, refreshInterval)
-        }
-      }
+  useLiveRefresh(async signal => {
+    try {
+      const result = await api.tasks(signal)
+      if (signal.aborted) return
+      if (!Array.isArray(result?.tasks)) throw new Error('无法读取任务列表。')
+      setData(result)
+      setFilter(current => current || Object.keys(filters).find(key => result.tasks.some(task => category(task) === key)) || 'active')
+      setError('')
+    } catch (err) {
+      if (!signal.aborted) setError(err.message)
+    } finally {
+      if (!signal.aborted) setLoading(false)
     }
-    read()
-    return () => {
-      controller.abort()
-      window.clearTimeout(timer)
-    }
-  }, [busy, reload])
+  }, refreshInterval, !busy, true, reload)
 
   function refresh() {
     setLoading(true)
@@ -139,6 +132,7 @@ export default function TaskCenter({ onFlows, onBack }) {
 
   const groups = { active: [], human: [], ended: [] }
   for (const task of data?.tasks ?? []) groups[category(task)].push(task)
+  const independent = groups.active.filter(task => task.mode === 'independent').length
   const tasks = groups[filter] ?? []
   const focused = tasks.find(task => task.session_id === selection)
   const selected = focused || tasks[0]
@@ -153,6 +147,14 @@ export default function TaskCenter({ onFlows, onBack }) {
         onClick={() => control('stop_all')}><Square size={14} />紧急停止</button>
     </header>
     <div className="task-body">
+      <div className="task-safety">
+        <SafetyButton className="task-settings" />
+        {independent > 0 && <button type="button" className="independent-alert"
+          onClick={() => { setFilter('active'); setSelection(groups.active.find(task => task.mode === 'independent').session_id) }}>
+          {independent} 个独立后台任务，关闭客户端后仍会运行 <ChevronRight size={14} aria-hidden="true" />
+        </button>}
+        <NetworkButton />
+      </div>
       <div className="task-filters" role="group" aria-label="筛选任务">
         {Object.entries(filters).map(([key, label]) => <button key={key} data-filter={key} aria-pressed={filter === key}
           onClick={() => { setFilter(key); setSelection(''); setNotice(null) }}>

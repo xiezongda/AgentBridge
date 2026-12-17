@@ -2935,6 +2935,7 @@ class WorkflowV3Executor:
             "output_chars": meta["output_chars"],
             **({"prompt_compacted": meta["prompt_compacted"]} if "prompt_compacted" in meta else {}),
             **({"reference_entries_omitted": meta["reference_entries_omitted"]} if "reference_entries_omitted" in meta else {}),
+            **({"reference_entries_sent": meta["reference_entries_sent"]} if "reference_entries_sent" in meta else {}),
             **({_JOURNAL_STYLE: meta[_JOURNAL_STYLE]} if _JOURNAL_STYLE in meta else {}),
             "model_launched": launched[0],
         }
@@ -3242,6 +3243,23 @@ class WorkflowV3Executor:
             prompt = rendered["prompt"]
             if rendered["truncated"] and not strict:
                 meta["prompt_compacted"] = True
+        for key in ("thread_context", "continuation_context"):
+            if context.get(key):
+                entries = context[key]
+                if "legacy_v2" in workflow:
+                    sent = rendered.get("reference_entries_sent", 0)
+                    if sent < len(entries):
+                        meta["reference_entries_omitted"] = len(entries) - sent
+                else:
+                    sent = len(entries) - meta.get("reference_entries_omitted", 0)
+                meta["reference_entries_sent"] = sent
+                # Custom runners receive the same optional references that fit
+                # in the rendered prompt, including a completely omitted packet.
+                if not sent:
+                    context.pop(key)
+                    context.pop("reference_scope", None)
+                else:
+                    context[key] = entries[:sent]
         meta["prompt_chars"] = len(prompt)
         return prompt
 

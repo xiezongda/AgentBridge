@@ -329,9 +329,10 @@ def build_node_prompt(
         sections.append("[Current conversation history]\n" + "\n\n".join(map(_history_text, history)))
     limit = min(max_context_chars, 14000) if provider == "agy_cli" else max_context_chars
     reference = thread_context or continuation_context
+    sent = 0
     if any((reference, human_feedback, retry_note, continuation_feedback, write_approval, strict_compaction)) or fits is not None:
         label = "Shared thread history" if thread_context else "Same-session continuation"
-        prompt, truncated = _fit_node_prompt(
+        prompt, truncated, sent = _fit_node_prompt(
             system, sections, reference, label, human_feedback, retry_note, limit, fits,
             continuation_feedback=continuation_feedback, write_approval=write_approval,
             strict_compaction=strict_compaction,
@@ -342,6 +343,7 @@ def build_node_prompt(
         "prompt": prompt,
         "upstream_inputs": upstream_inputs,
         "history_included": len(history),
+        **({"reference_entries_sent": sent} if reference else {}),
         "truncated": truncated,
     }
 
@@ -375,7 +377,7 @@ def _fit_node_prompt(
     reference_text = reference_label + "\n\n".join(reference) if reference else ""
     prompt = join(active, reference_text, tail)
     if within_budget(prompt):
-        return prompt, False
+        return prompt, False, len(reference or ())
 
     if strict_compaction:
         required = join(active, tail)
@@ -384,8 +386,8 @@ def _fit_node_prompt(
         for count in range(len(reference or ()) - 1, 0, -1):
             candidate = join(active, reference_label + "\n\n".join(reference[:count]), tail)
             if within_budget(candidate):
-                return candidate, True
-        return required, True
+                return candidate, True, count
+        return required, True, 0
 
     required = join(system, tail)
     if not within_budget(required):
@@ -408,5 +410,5 @@ def _fit_node_prompt(
         for count in range(len(reference), 0, -1):
             candidate = join(active, reference_label + "\n\n".join(reference[:count]), tail)
             if within_budget(candidate):
-                return candidate, True
-    return best, True
+                return candidate, True, count
+    return best, True, 0

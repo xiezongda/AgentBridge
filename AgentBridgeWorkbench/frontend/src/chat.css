@@ -1,0 +1,56 @@
+/* Conversation surfaces */
+.chat-flow { margin: 0 22px; padding: 9px 14px; border: 0; border-radius: 16px; background: var(--ab-panel); }
+.chat-flow > span { font-size: .85rem; }
+.flow-chips { gap: 6px; }
+.flow-chip { border: 0; border-radius: 10px; background: var(--ab-field); font-size: .82rem; padding: 5px 10px; }
+.timeline { overscroll-behavior: contain; }
+.turn { gap: 20px; grid-template-columns: minmax(0,1fr); }
+.user-message > div { border: none; border-radius: 20px 20px 6px 20px; padding: 12px 18px; }
+.user-message > div, .assistant-text { font-size: 1.05rem; line-height: 1.78; }
+.assistant-icon { border: 0; border-radius: 12px; color: var(--ab-on-accent); background: var(--ab-accent-solid); }
+.turn-trace { border-radius: 16px; border-color: var(--ab-line-soft); background: var(--ab-panel); }
+.turn-trace > summary { padding: 10px 13px; color: var(--ab-muted); }
+.composer-shell { padding-bottom: 16px; }
+.composer { border-radius: 24px; box-shadow: var(--ab-shadow-md); padding: 9px 10px 9px 14px; border-color: var(--ab-line-soft); transition: border-color .15s,box-shadow .18s; }
+.composer:focus-within { box-shadow: 0 0 0 3px var(--ab-accent-glow); }
+.composer textarea { padding-inline: 4px; font-size: 1.05rem; line-height: 1.55; }
+.composer textarea:focus-visible { outline: none; }
+.composer .send-button { width: 39px; height: 39px; flex: none; padding: 0; border-radius: 50%; }
+.composer-hint { margin-top: 11px; font-size: .79rem; }
+.composer-hint kbd { background: var(--ab-panel); border-radius: 5px; padding: 1px 5px; font: inherit; }
+.welcome-content { justify-content: safe center; }
+.welcome-content h2, .empty-chat h2 { font-weight: 650; letter-spacing: -.03em; }
+.welcome-content p { font-size: 1.05rem; }
+.bridge-art { display: block; flex-shrink: 0; width: min(100%,272px); height: auto; margin-bottom: 12px; color: var(--ab-accent); }
+.empty-chat .bridge-art { width: min(85%,210px); }
+.bridge-art .bridge-glyph { color: var(--ab-on-accent); }
+.starter-grid { width: min(100%,765px); gap: 14px; margin-top: 30px; }
+.starter-card { --starter: var(--ab-accent); min-width: 0; padding: 19px; gap: 7px; border-radius: 21px; border-color: var(--ab-line-soft); box-shadow: var(--ab-shadow-sm); transition: translate .19s var(--ab-ease), scale .16s, border-color .16s; }
+.starter-card[data-template=draft_review] { --starter: var(--ab-node-tool-accent); }
+.starter-card[data-template=parallel_synth] { --starter: var(--ab-node-user-input-accent); }
+.starter-card:hover { background: var(--ab-panel); border-color: var(--starter); }
+.starter-card > div { align-items: center; color: var(--starter); margin-bottom: 10px; }
+.starter-card > div svg:first-child { width: 39px; height: 39px; padding: 10px; border-radius: 14px; background: color-mix(in srgb,var(--starter) 12%,var(--ab-panel)); }
+.starter-card > div svg:last-child { transition: translate .18s var(--ab-ease); }
+.starter-card:hover > div svg:last-child { translate: var(--ab-nudge, 3px) 0; color: var(--starter); }
+.starter-card strong { font-size: 1.1rem; }
+.starter-card small { font-size: .9rem; line-height: 1.6; }
+.welcome-content > button.primary-button { min-height: 44px; padding-inline: 26px; font-size: 1rem; }
+@media (max-width: 920px) {
+  .starter-grid { max-width: 445px; grid-template-columns: minmax(0,1fr); gap: 9px; }
+  .starter-card { grid-template-columns: 43px minmax(0,1fr); gap: 2px 10px; padding: 12px 16px; }
+  .starter-card > div { margin: 0; grid-row: span 2; }
+  .starter-card > div svg:last-child { display: none; }
+}
+@media (max-width: 760px) {
+  .chat-flow { padding: 8px; margin: 0 10px; }
+  .chat-flow > span svg { display: none; }
+  .assistant-message { grid-template-columns: 26px minmax(0,1fr); gap: 8px; }
+  .assistant-icon { height: 26px; border-radius: 9px; }
+  .timeline-inner { padding: 20px 12px; }
+  .composer-hint { display: none; }
+  .composer-shell { padding-bottom: max(10px,env(safe-area-inset-bottom)); }
+  .bridge-art { width: 202px; }
+  .starter-grid { margin-top: 20px; }
+}
+@media (forced-colors: active) { .composer:focus-within { outline: 2px solid Highlight; } }

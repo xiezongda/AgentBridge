@@ -1,6 +1,6 @@
 """Run python -B tests/network_recovery_browser.py after building the frontend.
 
-Use the existing temporary Edge profile and mock only the proxy-settings endpoint.
+Use a temporary Edge profile and a disposable workbench. Mock the local proxy.
 This never contacts a proxy, calls a model, or writes real settings.
 """
 
@@ -9,8 +9,11 @@ from base64 import b64decode
 import json
 from pathlib import Path
 import threading
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from history_browser import EDGE, ROOT, browser, create_server, disposable_profile
+from workbench.network_recovery import load_settings, save_settings
 
 
 OPEN = ".library-page .recovery-open"
@@ -30,11 +33,74 @@ def fill(tab, selector, text):
 
 def capture(tab, name):
     tab.js("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))")
-    assert tab.js("""[document.querySelector('.recovery-dialog'), document.querySelector('.library-page .page-header')]
-                  .every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1)""")
+    assert tab.js("""[...document.querySelectorAll('.recovery-dialog, .safety-content, .task-safety, .page-header, .v3-background, .mode-options')]
+                  .every(e => e.scrollWidth <= e.clientWidth + 1 && e.getBoundingClientRect().right <= innerWidth + 1)"""), name
     if tab.args.screenshots:
         image = tab.call("Page.captureScreenshot", format="png", fromSurface=True)
         (tab.args.screenshots / f"recovery-{name}.png").write_bytes(b64decode(image["data"]))
+
+
+def safety_entry(tab, server):
+    # A direct link and the permanent navigation item open the same dialog.
+    tab.size(1280, 830)
+    tab.until("document.querySelector('.recovery-dialog[open] input[name=wait_s]')?.value === '120'")
+    tab.until("document.querySelector('.rail-safety')?.textContent === '安全模式与网络'")
+    assert tab.js("document.querySelector('.safety-explain').innerText.includes('安全模式')")
+    assert tab.js("document.querySelector('.safety-explain').innerText.includes('独立后台')")
+    assert str(server.clients.timeout) + " 秒" in tab.js("document.querySelector('.safety-explain').innerText")
+    assert tab.js("document.querySelector('.recovery-enable input').checked")
+    tab.click(CLOSE)
+    tab.until("!location.hash && !document.querySelector('dialog[open]')")
+    tab.click('.rail-navigation [title="后台任务中心"]')
+    tab.until("document.querySelector('.task-safety .safety-network')?.innerText.includes('120 秒')")
+    assert not tab.js("!!document.querySelector('.independent-alert')")
+    capture(tab, 'safety-entry')
+    tab.click(".rail-safety")
+    tab.until("document.querySelector('.recovery-dialog input[name=enabled]')?.checked")
+    capture(tab, 'safety-panel')
+    tab.click(".mode-link")
+    tab.until("document.querySelector('#run-mode input[value=safe]')?.checked && document.activeElement.name === 'run-mode'")
+    tab.until("document.querySelector('#run-mode .safety-network').innerText.includes('120 秒')")
+    assert tab.js("document.querySelector('#run-mode input[value=independent]').checked === false")
+    tab.click(".mode-jump")
+    tab.until("document.querySelector('#run-mode').getBoundingClientRect().bottom < innerHeight")
+    capture(tab, 'run-safe')
+    tab.click("#run-mode label:last-child")
+    tab.until("document.querySelector('#run-mode input[value=independent]').checked")
+    assert tab.js("document.querySelector('#run-mode .mode-hint').innerText.includes('仅本次')")
+    tab.click("#run-mode .safety-network")
+    tab.until("document.querySelector('.recovery-dialog input[name=wait_s]')?.value === '120'")
+    fill(tab, WAIT, "0")
+    assert tab.js("document.querySelector('.recovery-dialog .mode-link').disabled")
+    tab.click(SAVE)
+    tab.until("document.querySelector('.recovery-dialog .pass-text')")
+    tab.click(CLOSE)
+    tab.until("document.querySelector('#run-mode .safety-network').innerText.includes('断线即停')")
+    assert tab.js("document.querySelector('#run-mode input[value=independent]').checked")
+    assert load_settings(server.store) == {"enabled": True, "wait_s": 0}
+    tab.click("#run-mode .safety-network")
+    tab.until("document.querySelector('.recovery-dialog input[name=wait_s]')?.value === '0'")
+    fill(tab, WAIT, "120")
+    tab.click(SAVE)
+    tab.until("document.querySelector('.recovery-dialog .pass-text')")
+    tab.click(".mode-link")
+    tab.until("document.activeElement.value === 'independent'")
+    assert not server.store.list_v3_sessions()
+    tab.size(390, 844)
+    tab.click(".mode-jump")
+    capture(tab, 'run-independent-mobile')
+    tab.click("#run-mode label:first-child")
+    tab.until("document.querySelector('#run-mode input[value=safe]').checked")
+    tab.size(1024, 480)
+    tab.click(".rail-safety")
+    tab.until("document.querySelector('.recovery-dialog input[name=wait_s]')?.value === '120'")
+    tab.click(".safety-content summary")
+    capture(tab, "safety-short")
+    assert tab.js("document.querySelector('.recovery-dialog .primary-button').getBoundingClientRect().bottom <= innerHeight")
+    tab.click(CLOSE)
+    tab.size(1280, 830)
+    assert load_settings(server.store) == {"enabled": True, "wait_s": 120}
+    assert not server.store.list_v3_sessions()
 
 
 def exercise(tab):
@@ -121,12 +187,15 @@ def main():
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                with browser(folder, f"http://127.0.0.1:{server.server_port}/", args) as tab:
+                save_settings(server.store, {"enabled": True, "wait_s": 120})
+                with patch("workbench.proxy_route.snapshot", return_value=SimpleNamespace(automatic=False)), \
+                        browser(folder, f"http://127.0.0.1:{server.server_port}/#safety", args) as tab:
+                    safety_entry(tab, server)
                     exercise(tab)
             finally:
                 server.shutdown()
                 thread.join()
-    print("Recovery UI passed: toggle, 120s, invalid inputs, 0s, refresh, failure, cancel, draft and layouts.")
+    print("Safety UI passed: sidebar, direct link, tasks, per-run choices, 120s, 0s, validation, failure, cancel, drafts and layouts.")
 
 
 if __name__ == "__main__":

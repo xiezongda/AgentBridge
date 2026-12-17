@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .adapters import AdapterRegistry
 from .network_recovery import route_scope
-from . import task_control, workspace_guard
+from . import delegation, task_control, workspace_guard
 from .executor import WorkflowExecutor
 from .graph import REFERENCE_SCOPE, validate_workflow
 from .memory_context import project_references
@@ -266,7 +266,7 @@ class SessionRuntime:
 
     def list_flows(self):
         templates, groups = self.store.snapshot_templates_and_groups()
-        return self._safe([
+        flows = self._safe([
             {
                 **record,
                 "flow_id": record["id"],
@@ -275,6 +275,10 @@ class SessionRuntime:
             }
             for record in templates
         ])
+        for flow in flows:
+            if flow["id"] == ZOTERO_V3_TEMPLATE["id"]:
+                flow["offline_demo"] = flow["workflow"] == ZOTERO_V3_TEMPLATE["workflow"]
+        return flows
 
     def clone_flow(
         self, source_flow_id, *, name=None, description=None, category=None, group_ids=None, template_id=None,
@@ -447,6 +451,10 @@ class SessionRuntime:
         return self._safe({
             **{key: value for key, value in record.items() if key != "metadata"},
             "background": metadata.get("background", False),
+            **({"reuse_ref": ref, "reuse_workdir": metadata["workdir"]}
+               if (ref := delegation.reference(record)) else {}),
+            **({"context_reuse": delegation.delivery(metadata["reuse"], record["trace"])}
+               if metadata.get("reuse") else {}),
             **{key: metadata[key] for key in ("memory_project", "memory_count", "memory_total", "memory_sources")
                if key in metadata},
             "format_version": workflow.get("format_version", 2),
@@ -619,6 +627,12 @@ class SessionRuntime:
     def _run_claimed(self, record, execute, *, rejecting=False):
         # Scope and lease checks precede the durable claim so conflicts never consume a gate.
         with workspace_guard.run_scope(self.store, record, rejecting=rejecting):
+            meta = record["metadata"]
+            if meta.get("reuse") and not rejecting:
+                self._check_reference_sources(record)
+            if (not rejecting and record["workflow_snapshot"].get("format_version") == 3
+                    and meta.get("workdir") and "task_start_files" not in meta):
+                meta["task_start_files"] = delegation.snapshot(meta, None)
             claimed = self._claim(record)
             return self._finish(claimed, lambda: execute(claimed))
 
@@ -651,13 +665,15 @@ class SessionRuntime:
         if ctx and ctx["references"]:
             self._require_sources(ctx["references"])
 
-    def _thread_context(self, thread_id, *, allow_deleted=False, citations=None):
+    def _thread_context(self, thread_id, *, allow_deleted=False, citations=None, recent=None):
         thread = self.store.get_thread(thread_id, limit=_CONTEXT_TURNS)
         if thread is None:
             if allow_deleted:
                 return None
             raise KeyError(f"Unknown thread: {self._safe(thread_id)}")
         entries = self._safe(thread["entries"])
+        if recent is not None:
+            recent.extend(entries[:1])
         excerpts = [
             _reference_excerpt(entry["user_message"], entry["summary"], entry["deliverables"])
             for entry in entries
@@ -674,18 +690,53 @@ class SessionRuntime:
             excerpts.extend(self._safe(thread["handoff"]["excerpts"])[:_CONTEXT_TURNS - len(excerpts)])
         return _bounded_reference(excerpts)
 
+    def _attach_task(self, source, target, kind):
+        # Only task evidence is transferred. A source checkpoint, tool receipt
+        # or old gate decision must never become an input or authorization.
+        from .history_links import run_links
+        links = run_links(self.store, source["metadata"])
+        self._require_sources(links)
+        output = delegation.evidence(self._safe(source["output"]))
+        summary, _ = _output_details(output)
+        packet, info, digest = delegation.packet(source, kind, output, summary, _excerpt)
+        key = "thread_context" if kind == "thread" else "continuation_context"
+        original = target.get(key, [])
+        previous = original[1:]
+        prior = source["metadata"].get("reuse_prior")
+        if not target.get("workdir") and original:
+            # Unbound turns keep their existing excerpts and deliverables.
+            packet = original[:1]
+        elif kind != "thread" and prior:
+            # The preceding turn is also in local history on continuations.
+            previous = [prior]
+        # Retain the most recent result once, rather than recursively nesting
+        # every handoff. Current inputs always take priority at render time.
+        entries = self._safe([*packet, *previous])
+        result = _bounded_reference(entries[:_CONTEXT_TURNS])
+        info["limited"] = result != entries
+        info["entries"] = len(result)
+        target.update({key: result, "reuse": self._safe(info), "reuse_sources": links,
+                       "reuse_prior": self._safe("更早一轮的结果，请核对是否已解决：" + digest)})
+
+    def _attach_thread_task(self, recent, target):
+        if not recent or not target.get("thread_context"):
+            return
+        entry = recent[0]
+        source = self.store.get_v3_session(entry["session_id"])
+        if (source and source["status"] == "completed" and source["metadata"]["turn"] == entry["turn"]
+                and source["workflow_snapshot"].get("format_version") == 3
+                and delegation.matching_scope(source, target, allow_unbound=True)):
+            self._attach_task(source, target, "thread")
+
     def _harness(self, harness):
         return self._safe(require_text(harness, "harness"))[:64]
 
     def _thread_entry(self, record):
         metadata = record["metadata"]
-        output = record["output"]
-        if isinstance(output, str) and output.lstrip().startswith(("{", "[")):
-            try:
-                output = self._safe(json.loads(output))
-            except ValueError:
-                pass
+        output = self._safe(delegation.evidence(record["output"]))
         summary, deliverables = _output_details(output)
+        if record["workflow_snapshot"].get("format_version") == 3:
+            summary = delegation.summarize(output, summary, _excerpt)
         return {
             "thread_id": metadata["thread_id"], "harness": metadata["harness"],
             "session_id": record["session_id"], "flow_id": record["flow_id"],
@@ -761,6 +812,10 @@ class SessionRuntime:
         if terminal:
             record["metadata"]["history"][-1]["final_response"] = record["output"]
         record = self._safe(record)
+        if record["status"] == "completed" and record["workflow_snapshot"].get("format_version") == 3:
+            if snapshot := delegation.snapshot(record["metadata"], delegation.evidence(record["output"])):
+                record["metadata"]["task_files"] = snapshot
+            record["metadata"].pop("task_start_files", None)
         if terminal and record["metadata"].get("thread_id"):
             updates["thread_entry"] = self._thread_entry(record)
         try:
@@ -795,8 +850,14 @@ class SessionRuntime:
         return self._run_legacy(record, user_input, overrides)
 
     def start_session(self, flow_ref, user_input, *, model_overrides=None, workdir=None, project_id=None,
-                      thread_id=None, harness=None, memory_project=None, context_selection=None, _preview=False):
+                      thread_id=None, harness=None, memory_project=None, context_selection=None,
+                      require_offline_demo=False, reuse_from=None, _preview=False):
+        # The guided exercise uses a snapshot of the bundled example. Never
+        # save it over the user's template or inherit a project binding.
+        if require_offline_demo and flow_ref is None:
+            flow_ref = ZOTERO_V3_TEMPLATE
         thread_metadata = {}
+        recent = []
         if harness is not None or thread_id is not None:
             thread_metadata["harness"] = self._harness("Workbench" if harness is None else harness)
         if thread_id is not None:
@@ -804,7 +865,7 @@ class SessionRuntime:
             sources = []
             thread_metadata.update({
                 "thread_id": thread_id,
-                "thread_context": self._thread_context(thread_id, citations=sources),
+                "thread_context": self._thread_context(thread_id, citations=sources, recent=recent),
             })
             thread_metadata["thread_sources"] = sources
         if project_id is not None:
@@ -834,6 +895,13 @@ class SessionRuntime:
             if not validation["valid"]:
                 raise ValueError("\n".join(validation["errors"]))
             workflow = normalize_workflow(workflow)
+        # A saved template can be edited after the guide has opened. Check the
+        # actual snapshot the executor will use before creating a session.
+        if require_offline_demo and (
+            flow_id != ZOTERO_V3_TEMPLATE["id"] or workflow != ZOTERO_V3_TEMPLATE["workflow"]
+            or self.executor.model_runner is not None or self.executor.tool_runner is not None
+        ):
+            raise ValueError("无法保证离线运行，本次未启动。请检查演示模板及自定义执行器。")
         overrides = self._model_overrides(workflow, model_overrides)
         user_input = self._safe(user_input)
         if workflow.get("format_version") != 3 and (not isinstance(user_input, str) or not user_input.strip()):
@@ -849,20 +917,31 @@ class SessionRuntime:
         if memory_project is not None or context_selection is not None:
             thread_metadata.update(self._safe(project_references(
                 self.store, workflow, memory_project, user_input, selection=context_selection, project_id=project_id)))
+        target = {**thread_metadata, "project_id": project_id, "workdir": workdir}
+        if reuse_from is not None:
+            if (workflow.get("format_version") != 3 or require_offline_demo
+                    or workflow == ZOTERO_V3_TEMPLATE["workflow"]):
+                raise ValueError("跨流程复用需要普通 V3 流程，不能发送给离线示例。")
+            from .projects import validate_scope
+            validate_scope(self.store, project, workflow, target)
+            source = delegation.linked_source(self.store, reuse_from, target)
+            self._attach_task(source, target, "linked")
+        elif recent and workflow.get("format_version") == 3:
+            self._attach_thread_task(recent, target)
         if _preview:
             from .projects import preview_run
-            return preview_run(self, project, workflow, overrides, {
-                **thread_metadata, "project_id": project_id, "workdir": workdir})
+            return preview_run(self, project, workflow, overrides, target)
         self._recover_sessions()
         record = {
             "session_id": uuid4().hex, "workflow_snapshot": workflow, "flow_id": flow_id,
             "status": "running", "metadata": {
                 "created_at": datetime.now(UTC).isoformat(timespec="milliseconds"), "turn": 1,
-                "workdir": workdir, "history": [{"user_message": user_input}], **thread_metadata,
+                **target, "history": [{"user_message": user_input}],
                 **({"flow_name": flow_name} if thread_metadata and isinstance(flow_name, str) and flow_name else {}),
-                **({"project_id": project_id} if project_id is not None else {}),
             },
         }
+        if project_id is None:
+            record["metadata"].pop("project_id", None)
         return self._run_claimed(record, lambda claimed: self._run(claimed, user_input, overrides))
 
     def _check_reference_sources(self, record):
@@ -975,6 +1054,9 @@ class SessionRuntime:
             bound = metadata.get("workdir")
             if bind_engineering_workdir(workflow, bound) != bound:
                 raise ConflictError("The session workdir no longer resolves to the bound directory.")
+        source = {**record, "metadata": dict(metadata)}
+        for key in ("task_start_files", "task_files", "reuse", "reuse_prior", "reuse_sources"):
+            metadata.pop(key, None)
         metadata.pop("continuation_feedback", None)
         if record["status"] == "revision_requested":
             feedback = self._revision_feedback(record)
@@ -985,20 +1067,30 @@ class SessionRuntime:
             metadata["harness"] = self._harness(harness)
         thread_id = metadata.get("thread_id")
         sources = []
-        thread_context = self._thread_context(thread_id, allow_deleted=True, citations=sources) if thread_id else None
+        recent = []
+        thread_context = self._thread_context(
+            thread_id, allow_deleted=True, citations=sources, recent=recent) if thread_id else None
         metadata.pop("thread_sources", None)
         if thread_context is not None:
             metadata["thread_sources"] = sources
             metadata["thread_context"] = thread_context
+            if workflow.get("format_version") == 3:
+                self._attach_thread_task(recent, metadata)
         elif thread_id or not legacy_resume:
             for key in ("thread_id", "thread_context"):
                 metadata.pop(key, None)
             history = [turn for turn in metadata["history"] if "final_response" in turn]
             excerpts = []
             for turn in reversed(history[-_CONTEXT_TURNS:]):
-                summary, deliverables = _output_details(turn["final_response"])
-                excerpts.append(_reference_excerpt(turn["user_message"], summary, deliverables))
+                output = delegation.evidence(turn["final_response"])
+                summary, deliverables = _output_details(output)
+                if workflow.get("format_version") == 3:
+                    summary = delegation.summarize(output, summary, _excerpt)
+                excerpts.append(_reference_excerpt(delegation.evidence(turn["user_message"]), summary, deliverables))
             metadata["continuation_context"] = _bounded_reference(excerpts)
+            if (not thread_id and record["status"] == "completed" and workflow.get("format_version") == 3
+                    and workflow != ZOTERO_V3_TEMPLATE["workflow"]):
+                self._attach_task(source, metadata, "turn")
         for key in ("memory_project", "memory_count", "memory_total", "memory_sources", "memory_references"):
             metadata.pop(key, None)
         if memory_project is not None or context_selection is not None:

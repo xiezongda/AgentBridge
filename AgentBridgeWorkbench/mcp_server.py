@@ -18,6 +18,7 @@ if str(PROJECT_DIR) not in sys.path:
 from workbench.history_api import memory_query
 from workbench.history_bridge import history_tool
 from workbench.project_resume import get_project_context
+from workbench.delegation import compact_result
 from workbench.workflow_requests import session_directory, submit
 from workbench.manuscript_preview import (
     build_manuscript_preview, discover_paper_projects, export_merged_manuscript,
@@ -123,7 +124,14 @@ _INSTRUCTIONS = (
     "Do not resubmit a running job. Reuse session_id and pass the current revision as expected_revision for "
     "background continuation, retry and gate decisions. Require explicit permission to send memory_project "
     "to model nodes. "
+    "For routine delegations use compact_result=true to keep full output without replaying the entire "
+    "workflow, trace and history. Omit it on get_session if those details are needed. "
     "Keep session_id to continue the same finished session with continue_session and fresh user_input. "
+    "For the same task switching workflows or agents, keep its thread_id if present. Otherwise pass the "
+    "previous completed result's reuse_ref unchanged as run_flow.reuse_from, with the same workdir and "
+    "project_id, even for inline workflows. Send only the new request and changes. Do not paste prior "
+    "transcripts. For unrelated tasks, blind reviews, or ambiguous lineage omit reuse_from and thread_id. "
+    "Never infer a task from the directory, model, or recency alone. Check context_reuse for delivery. "
     "Use resume_flow for a pending human checkpoint with the user's decision. "
     "If preview_core_truncated is true, review the full preview from get_session before approval. "
     "In paper_iterative_revision_flow, when paused at gate_author_decision with comparisons or a revision preview "
@@ -167,7 +175,9 @@ TOOLS = {
         _tool(
             "run_flow",
             "Start a saved Workbench flow, a project binding, or an inline V3 workflow. "
-            "Pass an existing thread_id to share conversation context across clients and workflows.",
+            "Pass an existing thread_id to share conversation context across clients and workflows. "
+            "When switching flows on the same task without a thread, pass the prior completed reuse_ref "
+            "as reuse_from and send just the new task delta. Omit for a fresh or uncertain task.",
             {"flow_id": STRING, "flow_ref": {"type": ["string", "object"]},
              "input": STRING, "user_input": STRING, "workdir": STRING, "project_id": STRING,
              "model_overrides": OVERRIDES, "thread_id": STRING, "harness": _HARNESS},
@@ -352,9 +362,24 @@ _BACKGROUND = {"type": "boolean", "default": False, "description":
 _MEMORY_PROJECT = {"type": "string", "description":
                    "Only if explicitly requested, include up to 5 confirmed items from this exact history "
                    "project as reference for compatible V3 model nodes in this turn. Never authorizes actions."}
-for _name in _WORKFLOW_CALLS:
+for _name in (*_WORKFLOW_CALLS, "get_session"):
     _props = TOOLS[_name]["inputSchema"]["properties"]
+    _props["compact_result"] = {
+        "type": "boolean", "default": False,
+        "description": "Prefer true for routine delegation. Completed results retain full output and reuse_ref, "
+                       "omitting repeated detail such as workflow, history and trace. Other states are unchanged.",
+    }
+    if _name == "get_session":
+        continue
     _props.update(background=_BACKGROUND, harness=_HARNESS)
+    if _name == "run_flow":
+        _props["reuse_from"] = {
+            "type": "object", "additionalProperties": False, "required": ["session_id", "revision"],
+            "properties": {"session_id": STRING, "revision": {"type": "integer", "minimum": 0}},
+            "description": "Same task only. Copy reuse_ref from the previous completed Workbench session. "
+                           "Uses compact results and file-change hints across harnesses, never old approvals. "
+                           "Keep project_id and workdir. Mutually exclusive with thread_id.",
+        }
     if _name != "run_flow":
         _props["expected_revision"] = {"type": "integer", "description":
                                        "For a background action use revision returned by get_session."}
@@ -922,6 +947,8 @@ class GlobalMCPServer:
         _validate(args, TOOLS[name]["inputSchema"], "tool arguments")
         try:
             payload = self._invoke(name, args)
+            if (name in _WORKFLOW_CALLS or name == "get_session") and args.get("compact_result"):
+                payload = compact_result(payload)
             is_error = False
         except SessionExecutionError as exc:
             payload = exc.as_payload()

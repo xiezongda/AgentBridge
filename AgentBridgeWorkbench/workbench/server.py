@@ -13,12 +13,12 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .adapters import AdapterRegistry
 from . import task_control
 from .setup_api import LocalSetup
-from .network_recovery import describe_settings, save_settings
+from .network_recovery import describe_settings, load_settings as load_network_settings, save_settings
 from .executor import WorkflowExecutor
 from .graph import validate_workflow
 from .history_api import history_path, read_history
 from .workflow_requests import submit
-from .models import environment_info, redact_model_card
+from .models import cli_path_info, environment_info, redact_model_card
 from .registry_sync import SharedRegistryBridge
 from .session_runtime import SessionRuntime
 from .storage import ConflictError, WorkbenchStore, require_legacy_conversation_workflow
@@ -189,7 +189,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _catalog(self, parts, *, kind, create, get, update, delete, list_records):
         def public_record(record):
-            return redact_model_card(record) if kind == "models" else self._template_groups(record)
+            if kind != "models":
+                return self._template_groups(record)
+            result = redact_model_card(record)
+            if info := cli_path_info(record):
+                result["cli_path"] = info
+            return result
 
         method = self.command
         if not parts:
@@ -642,12 +647,15 @@ class _Handler(BaseHTTPRequestHandler):
             return self._cross_origin_error()
         if parts and parts[0] == "tasks":
             return self._tasks(parts[1:])
+        if parts == ["network-recovery", "summary"] and read_request:
+            # Loading a flow or viewing tasks needs the saved limits, not a live proxy check.
+            return self._json({**load_network_settings(store), "heartbeat_timeout_s": self.server.clients.timeout})
         if parts == ["network-recovery"] and method in {"GET", "HEAD", "PUT"}:
             if method == "PUT":
                 if self.headers.get_content_type() != "application/json":
                     return self._json({"error": "重连设置需要 JSON。"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
                 save_settings(store, self._read_json())
-            return self._json(describe_settings(store))
+            return self._json({**describe_settings(store), "heartbeat_timeout_s": self.server.clients.timeout})
         if parts and parts[0] == "registry":
             return self._shared_registry(parts[1:])
         if parts and parts[0] == "v3":

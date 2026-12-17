@@ -130,6 +130,21 @@ class BackgroundFlowTests(unittest.TestCase):
         self.assertEqual((done["status"], calls), ("completed", ["offline"]))
         self.assertIn("Finished offline", str(done["output"]))
 
+    def test_linked_worker_uses_pinned_result_and_exits_without_an_extra_model_call(self):
+        flow, _, release, calls = self.provider()
+        release.set()
+        common = {"flow_ref": flow, "workdir": str(self.db.parent), "background": True}
+        source = self.settled(submit(self.runtime, "start", {
+            **common, "user_input": "initial", "harness": "First client",
+        }))
+        result = self.settled(submit(self.runtime, "start", {
+            **common, "user_input": "follow up", "harness": "Another client", "reuse_from": source["reuse_ref"],
+        }))
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["context_reuse"]["harness"], "First client")
+        self.assertEqual(result["context_reuse"]["nodes"][0]["entries"], 2)
+        self.assertEqual(calls, ["offline", "offline"])
+
     def test_default_http_runtime_accepts_background_submission(self):
         with create_server(self.db, port=0, registry_path=self.registry.path) as server:
             receipt = submit(server.runtime, "start", {

@@ -45,8 +45,19 @@ export function useElapsedClock(active) {
   const [, setNow] = useState(0)
   useEffect(() => {
     if (!active) return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    let timer
+    function sync() {
+      window.clearInterval(timer)
+      if (document.hidden) return
+      setNow(Date.now())
+      timer = window.setInterval(() => setNow(Date.now()), 1000)
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    return () => {
+      document.removeEventListener('visibilitychange', sync)
+      window.clearInterval(timer)
+    }
   }, [active])
   return Date.now()
 }

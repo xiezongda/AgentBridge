@@ -113,7 +113,7 @@ export function FlowCatalog({ flows, groups, catalogError, onRefresh, selectedId
     } finally { setGroupBusy(false) }
   }
 
-  return <section className="v3-card flow-catalog" aria-label="流程分组" aria-busy={groupBusy}>
+  return <section id="flow-catalog" className="v3-card flow-catalog" aria-label="流程分组" aria-busy={groupBusy}>
     <div className="flow-group-header">
       <div className="v3-actions flow-groups" role="group" aria-label="按分组筛选">
         <button type="button" className="secondary-button" aria-pressed={!selectedGroup && !showUngrouped}

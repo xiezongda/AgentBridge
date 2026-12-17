@@ -1,0 +1,52 @@
+/* Interaction feedback. Page animations end at the natural layout, including fixed menus. */
+:root { --ab-travel: 7px; --ab-enter: 210ms; }
+:root[data-motion=fade] { --ab-travel: 0px; --ab-enter: 165ms; }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--ab-muted) 36%, transparent) transparent; }
+button, select, summary, label:has(> input[type=checkbox]) { -webkit-tap-highlight-color: transparent; }
+button { transition: color 130ms, background-color 150ms, border-color 150ms, scale 160ms var(--ab-ease); }
+button:enabled:active:not(.react-flow__controls-button) { scale: var(--ab-press, .972); transition-duration: 70ms; }
+button.icon-button:enabled:active { scale: var(--ab-icon-press, .91); }
+input, textarea, select { transition: border-color 150ms, background-color 150ms; }
+select:enabled, summary { cursor: pointer; }
+input:not([type=checkbox],[type=radio]):enabled:hover, textarea:enabled:hover, select:enabled:hover { border-color: var(--ab-accent-line); }
+input:disabled, select:disabled, textarea:disabled { opacity: .7; }
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline-offset: 1px; }
+:is(input,textarea,select)[aria-invalid=true] { border-color: var(--ab-bad); }
+:where(.app-main > section, .guide-detail, .library-form-title, .inspector-fields, .history-reader,
+  .setup-content, .task-detail, .pc-body, .editor-settings:not([hidden]), .turn-trace[open] > .trace-content) {
+  animation: ab-enter var(--ab-enter) var(--ab-ease);
+}
+@keyframes ab-enter { from { opacity: .35; translate: 0 var(--ab-travel); } }
+@keyframes ab-sheet { from { opacity: .35; translate: 0 calc(2 * var(--ab-travel)); } }
+@keyframes ab-fade { from { opacity: 0; } }
+:where(.dialog-backdrop,.toast,.run-flow-list:popover-open) { animation: ab-fade 150ms ease-out; }
+.rail-drawer::backdrop, .appearance-sheet::backdrop, .recovery-dialog::backdrop { background: var(--ab-overlay); animation: ab-fade 150ms ease-out; }
+.app-main > section:has(.dialog-backdrop) { translate: none !important; }
+.dialog, .appearance-sheet[open], .recovery-dialog[open] { animation: ab-sheet 225ms var(--ab-ease); }
+:root[data-motion=fade] .rail-drawer[open] { animation-name: ab-fade; }
+:root[data-motion=fade] .rail-navigation::before { transition-property: opacity; }
+:root[data-motion=off] { --ab-press: 1; --ab-icon-press: 1; --ab-lift: 0px; --ab-nudge: 0px; }
+:root[data-motion=off] *, :root[data-motion=off] *::before, :root[data-motion=off] *::after,
+:root[data-motion=off] dialog::backdrop {
+  transition: none !important; animation: none !important; scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { --ab-press: 1; --ab-icon-press: 1; --ab-lift: 0px; --ab-nudge: 0px; }
+  *, *::before, *::after, dialog::backdrop { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
+}
+@media (forced-colors: none) {
+  /* Keep native focus, keyboard, form submission and disabled semantics for binary settings. */
+  :is(.history-toggle,.flow-monitor-toggle,.setup-check,.recovery-enable) input[type=checkbox] {
+    appearance: none; display: inline-grid; align-items: center; flex: none; width: 36px; height: 22px; margin: 0; padding: 3px;
+    border-radius: 12px; background: var(--ab-line-strong); border: 0; cursor: pointer;
+  }
+  :is(.history-toggle,.flow-monitor-toggle,.setup-check,.recovery-enable) input[type=checkbox]::before {
+    content: ""; width: 16px; height: 16px; border-radius: 50%; background: var(--ab-panel); box-shadow: 0 1px 3px #0a0f2826;
+    transition: transform 215ms cubic-bezier(.2,1.18,.44,1);
+  }
+  :is(.history-toggle,.flow-monitor-toggle,.setup-check,.recovery-enable) input[type=checkbox]:checked { background: var(--ab-accent); }
+  :is(.history-toggle,.flow-monitor-toggle,.setup-check,.recovery-enable) input[type=checkbox]:checked::before { transform: translateX(14px); }
+}
+@media (forced-colors: active) {
+  .rail [aria-current], button[aria-pressed=true], .flow-tile[data-selected=true] { outline: 2px solid Highlight; outline-offset: -2px; }
+}

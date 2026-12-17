@@ -70,6 +70,7 @@ export const api = {
   setup: (signal) => request('/api/setup', { signal }),
   saveSetup: (data) => write('/api/setup', 'POST', data),
   environment: (signal) => request('/api/environment', { signal }),
+  safetySummary: (signal) => request('/api/network-recovery/summary', { signal }),
   networkRecovery: (signal) => request('/api/network-recovery', { signal }),
   saveNetworkRecovery: (data) => write('/api/network-recovery', 'PUT', data),
   models: () => list('/api/models', 'models'),

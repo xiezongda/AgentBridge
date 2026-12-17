@@ -19,14 +19,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from test_adapter_recovery import AGY_CARD, CODEX_CARD, OPTIONS, _Process, codex_result, jsonl
+from workbench import task_control
 from workbench.adapters import AdapterRegistry
-from workbench.network_recovery import load_settings, route_scope, save_settings
+from workbench.network_recovery import guard_for, load_settings, route_scope, save_settings
 from workbench.server import create_server
 from workbench.proxy_route import RouteUnavailable
 from workbench.storage import WorkbenchStore
 
 
 UNREACHABLE = (1, "", "connection timed out")
+RECONNECT = ("stderr", "Reconnecting... 1/5 (stream disconnected)\n")
 STOPPED = (RuntimeError, ValueError, ConnectionError, TimeoutError, subprocess.TimeoutExpired)
 
 
@@ -232,50 +234,205 @@ class ProxyRecoveryTests(unittest.TestCase):
             stop.assert_called_once()
             self.probe.assert_not_called()
 
+    def live_codex(self, timeline, *, failure=None, **kwargs):
+        """Drive the actual stream monitor with one process and a deterministic clock."""
+        proc = _Process("", stall=True)
+        registry = AdapterRegistry(store=self.store)
+        events = iter([
+            *timeline,
+            *(("stdout", line) for line in codex_result().splitlines(keepends=True)),
+            ("stdout", None), ("stderr", None),
+        ])
+        def get_line(timeout):
+            event = next(events)
+            if isinstance(event, (int, float)):
+                self.advance(event)
+                raise Empty
+            if event == ("stderr", None):
+                proc.returncode = 0
+            return event
+
+        trace = []
+        with (
+            patch.object(registry, "_start_cli_process", return_value=proc) as launch,
+            patch("workbench.adapters.threading.Thread"),
+            patch("workbench.adapters.Queue") as queue,
+            patch("workbench.adapters._kill_process_tree", return_value=True) as stop,
+            patch("workbench.network_recovery._LiveProbe.start", lambda worker: worker.run()),
+        ):
+            queue.return_value.get.side_effect = get_line
+            opts = {**OPTIONS, "timeout_s": 7200, "on_recovery": trace.append, **kwargs}
+            if failure:
+                with self.assertRaisesRegex(RuntimeError, failure):
+                    registry.invoke(CODEX_CARD, "prompt", **opts)
+                stop.assert_called_once()
+            else:
+                self.assertEqual(registry.invoke(CODEX_CARD, "prompt", **opts)["output_text"], "ok")
+                stop.assert_not_called()
+            launch.assert_called_once()
+        return trace
+
     def test_codex_internal_reconnects_share_the_grace_clock(self):
         self.configure(120)
+        self.probe.return_value = False
         for delay in (119, 120):
             with self.subTest(delay=delay):
-                proc = _Process("", stall=True)
-                registry = AdapterRegistry(store=self.store)
-                timeline = iter([
-                    ("stderr", "Reconnecting... 1/5 (stream disconnected)\n"), 75,
+                trace = self.live_codex([
+                    RECONNECT, 75,
                     ("stdout", jsonl({"type": "turn.started"})),
                     ("stdout", jsonl({"type": "item.completed", "item": {"type": "command_execution"}})),
                     ("stderr", "Reconnecting... 2/5 (stream disconnected)\n"), delay - 75,
-                    *(("stdout", line) for line in codex_result().splitlines(keepends=True)),
-                    ("stdout", None), ("stderr", None),
-                ])
-                def get_line(timeout):
-                    event = next(timeline)
-                    if isinstance(event, int):
-                        self.advance(event)
-                        raise Empty
-                    if event == ("stderr", None):
-                        proc.returncode = 0
-                    return event
+                ], failure="120" if delay == 120 else None)
+                self.assertEqual(sum(e["event"] == "reconnect_wait" for e in trace), 1)
+                if delay == 120:
+                    self.assertEqual(trace[-2]["reason"], "network_timeout")
+                else:
+                    self.assertEqual(trace[-2]["reason"], "model_progress")
+        self.assertTrue(self.probe.called)
 
-                with (
-                    patch.object(registry, "_start_cli_process", return_value=proc) as launch,
-                    patch("workbench.adapters.threading.Thread"),
-                    patch("workbench.adapters.Queue") as queue,
-                    patch("workbench.adapters._kill_process_tree", return_value=True) as stop,
-                ):
-                    queue.return_value.get.side_effect = get_line
-                    opts = {**OPTIONS, "timeout_s": 300}
-                    if delay == 119:
-                        result = registry.invoke(CODEX_CARD, "prompt", **opts)
-                        self.assertEqual(result["output_text"], "ok")
-                        stop.assert_not_called()
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, "120"):
-                            registry.invoke(CODEX_CARD, "prompt", **opts)
-                        stop.assert_called_once()
-                    launch.assert_called_once()
-                    self.probe.assert_not_called()
+    def test_codex_short_outage_then_long_silent_thinking_keeps_one_process(self):
+        self.configure(120)
+        self.probe.side_effect = [False, True]
+        trace = self.live_codex([450, RECONNECT, 8, 142], deadline=self.now + 1800)
+        self.assertEqual([e["event"] for e in trace],
+                         ["attempt_started", "reconnect_wait", "network_restored", "recovered"])
+        self.assertEqual((trace[2]["reason"], trace[2]["waited_s"], trace[2]["probes"]), ("tls_probe", 8, 2))
+        self.assertEqual(self.probe.call_count, 2)
+        for call in self.probe.call_args_list:
+            route, provider, timeout = call.args
+            self.assertIs(route, self.route)
+            self.assertEqual(provider, "codex_cli")
+            self.assertLessEqual(timeout, 5)
+
+    def test_codex_fallback_only_needs_reachability_and_never_probes_normal_thinking(self):
+        self.configure(120)
+        self.live_codex([600])
+        self.probe.assert_not_called()
+        warning = {"type": "error", "message": "Falling back from WebSockets to HTTPS transport"}
+        trace = self.live_codex([("stdout", jsonl({"type": "item.completed", "item": warning})), 300])
+        self.assertEqual(trace[-2]["reason"], "tls_probe")
+        self.probe.assert_called_once()
+
+    def test_live_probe_does_not_grant_another_window_without_recovery(self):
+        self.configure(120)
+        self.probe.side_effect = [True, False, False]
+        trace = self.live_codex([RECONNECT, 200, RECONNECT, 99, RECONNECT, 21], failure="120")
+        self.assertEqual(sum(e["event"] == "network_restored" for e in trace), 1)
+        self.assertEqual(sum(e["event"] == "reconnect_wait" for e in trace), 2)
+        self.assertEqual(trace[-2]["reason"], "network_timeout")
+
+    def test_live_recovery_rechecks_route_before_accepting_success(self):
+        def changed(*args, **kwargs):
+            self.snapshot.return_value = SimpleNamespace(proxy_url=self.route.proxy_url, automatic=False, node="other")
+            return True
+
+        self.probe.side_effect = changed
+        trace = self.live_codex([RECONNECT], failure="节点已改变")
+        self.assertNotIn("network_restored", [e["event"] for e in trace])
+
+    def test_live_probe_never_replaces_proxy_and_task_guards_after_success(self):
+        def disconnected(*args, **kwargs):
+            # Accept the post-probe check, then turn the proxy off while still awaiting the model.
+            self.snapshot.side_effect = [self.route, RouteUnavailable("代理已关闭")]
+            return True
+
+        self.probe.side_effect = disconnected
+        trace = self.live_codex([RECONNECT, 2], failure="代理已关闭")
+        self.assertEqual(trace[2]["reason"], "tls_probe")
+
+    def test_live_zero_and_late_probes_cannot_open_the_gate(self):
+        self.configure(0)
+        self.live_codex([RECONNECT], failure="不等待")
+        self.probe.assert_not_called()
+        self.configure(2)
+
+        def late(*args, **kwargs):
+            self.assertLessEqual(args[2], 2)
+            self.advance(2)
+            return True
+
+        self.probe.side_effect = late
+        self.live_codex([RECONNECT], failure="上限 2 秒")
+
+    def test_an_older_handshake_cannot_clear_a_new_disconnect(self):
+        self.configure(120)
+        invocation = SimpleNamespace(provider="codex_cli", require_time=lambda: 600, emit=Mock())
+        guard = guard_for(self.store, invocation)
+        guard.disconnected()
+        started = self.now
+        stale = Mock(reachable=True)
+        guard.live_probe = stale
+        self.advance(119)
+        guard.disconnected()
+        stale.cancel.assert_called_once()
+        self.assertIsNone(guard.live_probe)
+        self.assertEqual(guard.gap_start, started)
+        self.advance(1)
+        with self.assertRaisesRegex(RuntimeError, "120"):
+            guard.check()
+
+    def test_parallel_network_phases_keep_outage_and_stop_priority(self):
+        record = self.store.create_v3_session({
+            "session_id": "concurrent", "status": "running", "flow_id": "fixture",
+            "workflow_snapshot": {}, "metadata": {"task_mode": "safe"},
+        })
+        runtime = SimpleNamespace(store=self.store, _recover_sessions=lambda: None)
+        def state():
+            return task_control.directory(runtime)["tasks"][0]["state"]
+
+        first, second = object(), object()
+        with task_control.running_task(self.store, record):
+            task_control.network_state(first, "network_wait")
+            task_control.network_state(second, "model_wait")
+            self.assertEqual(state(), "network_wait")
+            task_control.network_state(first, None)
+            self.assertEqual(state(), "model_wait")
+            task_control.network_state(second, None)
+            self.assertEqual(state(), "running")
+            task_control.network_state(second, "network_wait")
+            task_control.command(self.store, dict(action="stop", session_id="concurrent", revision=0))
+            task_control.network_state(second, "model_wait")
+            self.assertEqual(state(), "stopping")
+            with self.assertRaises(task_control.TaskStopped):
+                task_control.check(force=True)
+
+    def test_live_probe_does_not_extend_the_model_or_turn_deadline(self):
+        self.configure(120)
+        for field in ("timeout_s", "deadline"):
+            limit = {field: 30 if field == "timeout_s" else self.now + 30}
+            with self.subTest(limit=limit):
+                with self.assertRaises(subprocess.TimeoutExpired) as expired:
+                    self.live_codex([RECONNECT, 30], **limit)
+                self.assertEqual(expired.exception.timeout, 30)
 
 
 class RecoveryApiTests(unittest.TestCase):
+    def test_run_safety_summary_is_local_read_only_and_does_not_inspect_the_proxy(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        snapshot = self.enterContext(patch("workbench.proxy_route.snapshot"))
+        with create_server(root / "isolated.sqlite3", port=0, registry_path=root / "registry.json") as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                origin = f"http://127.0.0.1:{server.server_port}"
+                url = origin + "/api/network-recovery/summary"
+                op = build_opener(ProxyHandler({}))
+                for enabled, wait_s in ((False, 120), (True, 120), (True, 0)):
+                    settings = {"enabled": enabled, "wait_s": wait_s}
+                    save_settings(server.store, settings)
+                    with op.open(Request(url, headers={"Origin": origin}), timeout=5) as reply:
+                        self.assertEqual(json.load(reply), {**settings, "heartbeat_timeout_s": server.clients.timeout})
+                for method, site, code in (("GET", "http://invalid.example", 403), ("PUT", origin, 404)):
+                    with self.assertRaises(HTTPError) as error:
+                        op.open(Request(url, method=method, headers={"Origin": site}), timeout=5)
+                    with error.exception:
+                        self.assertEqual(error.exception.code, code)
+                self.assertEqual(load_settings(server.store), settings)
+                snapshot.assert_not_called()
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_settings_are_local_validated_and_persistent(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         database = root / "workbench.sqlite3"

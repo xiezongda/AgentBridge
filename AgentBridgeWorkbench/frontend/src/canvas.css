@@ -1,0 +1,110 @@
+.editor-page { padding-inline: 14px; }
+.editor-header { padding-inline: 4px; }
+.editor-header .page-title small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.canvas-tools { display: flex; gap: 7px; padding-bottom: 12px; align-items: center; flex-wrap: wrap; }
+.canvas-tools button {
+  display: flex; align-items: center; gap: 7px; background: var(--ab-panel); color: var(--ab-text); border: none;
+  border-radius: 22px; padding: 8px 14px; min-height: 35px; font-size: .92rem;
+}
+.canvas-tools .focus-graph { margin-left: auto; }
+.canvas-tools button.error-text { background: var(--ab-bad-surface); color: var(--ab-bad); }
+.canvas-tools button:is([aria-expanded=true],[aria-pressed=true],:hover) { background: var(--ab-accent-dim); color: var(--ab-accent-text); }
+.canvas-tools button svg:last-child:not(:first-child) { transition: transform 200ms var(--ab-ease); }
+.canvas-tools button[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.editor-settings { flex: none; max-height: 38dvh; overflow: auto; border-radius: var(--ab-radius-md); background: var(--ab-panel); margin-bottom: 12px; }
+.editor-settings .flow-monitor-card.compact { margin: 0; border: 0; }
+.editor-settings :is(.v3-flow-settings,.schedule-bar) { padding: 14px; gap: 12px; border: 0; align-items: start; }
+.editor-settings .v3-flow-settings { grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(0,1.4fr); }
+.editor-settings .v3-flow-settings > div { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.editor-settings .schedule-bar { grid-template-columns: repeat(auto-fit, minmax(min(112px,100%),1fr)); }
+.editor-settings .schedule-bar label { font-size: .85rem; }
+.editor-settings .schedule-bar :is(input,select) { min-height: 34px; }
+.editor-workspace { grid-template-columns: clamp(154px,12.5vw,200px) minmax(0,1fr) clamp(270px,22vw,340px); gap: 10px; }
+.editor-workspace :is(.palette,.inspector,.canvas) { border: 1px solid var(--ab-line-soft); border-radius: var(--ab-radius-lg); }
+.editor-workspace .canvas { overflow: hidden; border-color: var(--ab-line); }
+.editor-page[data-focus=true] .editor-workspace { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); }
+.editor-page[data-focus=true] :is(.palette,.inspector) { display: none; }
+.editor-page[data-focus=true] .canvas { grid-column: 1; grid-row: 1; }
+.panel-heading { position: sticky; top: 0; z-index: 1; min-height: 48px; border-bottom-color: var(--ab-line-soft); background: var(--ab-panel); }
+.panel-heading h2 { font-size: 1rem; }
+.palette-list { gap: 3px; }
+.palette-action, .palette-card { background: transparent; border: 0; padding: 10px 8px; border-radius: 13px; }
+.palette-action { font-size: .91rem; }
+.palette-action:hover, .palette-card:hover { background: var(--ab-raised); }
+.palette-action[data-node-kind] > svg:first-child, .node-index button svg:first-child {
+  background: color-mix(in srgb,var(--ab-node-color) 11%,var(--ab-panel)); color: var(--ab-node-color);
+  width: 28px; height: 28px; padding: 6px; border-radius: 10px;
+}
+.palette-card small { font-size: .76rem; }
+.node-index { display: grid; grid-template-columns: minmax(0,1fr); gap: 2px; padding: 0 8px 12px; }
+.node-index button { display: flex; gap: 10px; align-items: center; min-height: 51px; text-align: left; background: transparent; border: 0; padding: 8px; border-radius: 14px; }
+.node-index button:hover { background: var(--ab-field); }
+.node-index span { min-width: 0; display: grid; flex: 1; gap: 3px; }
+.node-index strong { font-weight: 550; font-size: .94rem; }
+.node-index :is(strong,small) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node-index button svg:last-child { color: var(--ab-muted); }
+.inspector-fields { gap: 12px; grid-template-columns: minmax(0,1fr); }
+.inspector-fields label { color: var(--ab-text); font-size: .9rem; }
+.inspector-fields :is(input:not([type=checkbox]),textarea,select) { font-size: .91rem; border-color: var(--ab-line-soft); min-height: 36px; }
+.inspector-fields .muted { font-size: .82rem; line-height: 1.55; }
+.inspector-fields .form-pair { grid-template-columns: minmax(0,1fr); }
+.inspector-fields .history-toggle { cursor: pointer; flex-direction: row-reverse; justify-content: space-between; padding-block: 4px; }
+.setting-caption { display: flex; align-items: center; gap: 8px; padding-top: 14px; border-top: 1px solid var(--ab-line-soft); font-size: .95rem; color: var(--ab-accent-text); }
+.inspector .panel-heading h2 { flex: 1; margin-left: 8px; }
+.inspector .setting-caption:first-child { border: 0; padding: 0; }
+.history-count { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .2s var(--ab-ease), opacity .16s; }
+.history-count > label { min-height: 0; overflow: hidden; padding-inline: 3px; }
+.history-count input:focus-visible { outline-offset: -2px; }
+.history-count[inert] { grid-template-rows: 0fr; opacity: 0; }
+.canvas .flow-node { border: 1px solid var(--ab-line); border-radius: 17px; box-shadow: 0 3px 9px #15225513; }
+.canvas .flow-node.selected { border-color: var(--ab-accent); box-shadow: 0 0 0 2px var(--ab-accent), 0 0 0 6px var(--ab-accent-glow); }
+.canvas .flow-node-head { border-radius: 16px 16px 0 0; padding: 9px 11px; border-bottom: none; }
+.canvas .flow-node-content { padding-inline: 11px; }
+.canvas .flow-handle { background: var(--ab-node-color); box-shadow: none; width: 12px; height: 12px; }
+.canvas .flow-node-badge { border: none; padding: 2px 6px; }
+.canvas .react-flow__minimap { width: clamp(108px,11vw,158px); height: auto; }
+.canvas .react-flow__minimap svg { width: 100%; height: auto; display: block; }
+.canvas .react-flow__controls { border-radius: 14px; }
+.canvas .react-flow__controls-button { width: 31px; height: 31px; }
+.canvas-status { background: transparent; border: 0; font-size: .84rem; }
+.canvas-status button { background: transparent; border: 0; }
+@media (max-width: 1170px) {
+  .editor-settings .v3-flow-settings > div { grid-template-columns: minmax(0,1fr); }
+  .editor-workspace { grid-template-columns: 137px minmax(0,1fr) 254px; }
+  .editor-tools .secondary-button span { display: none; }
+  .editor-tools .secondary-button { padding-inline: 11px; }
+  .palette-action, .palette-card { padding-inline: 5px; gap: 5px; }
+}
+@media (max-width: 980px) {
+  .editor-workspace { grid-template-columns: 125px minmax(0,1fr); grid-template-rows: minmax(220px,1fr) auto; overflow-y: auto; }
+  .editor-page .inspector { grid-column: 1 / -1; max-height: 28dvh; }
+  .editor-page[data-selected=false] .inspector { max-height: 135px; }
+  .editor-page[data-selected=false] .inspector .panel-empty { display: none; }
+  .node-index { display: flex; overflow-x: auto; }
+  .node-index button { flex: 0 0 165px; min-width: 0; }
+  .editor-tools { gap: 5px; }
+  .editor-settings .v3-flow-settings { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .editor-settings .v3-flow-settings > div { grid-column: 1 / -1; grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 600px) {
+  .editor-page { padding-inline: 8px; }
+  .editor-tools { flex-basis: 100%; justify-content: flex-start; gap: 4px; flex-wrap: nowrap; overflow: auto; }
+  .editor-tools button { flex: none; }
+  .editor-tools .secondary-button { min-width: 36px; padding-inline: 8px; }
+  .editor-tools .primary-button { margin-left: auto; }
+  .canvas-tools { gap: 4px; padding-bottom: 8px; }
+  .canvas-tools button { font-size: .82rem; gap: 4px; padding-inline: 7px; }
+  .canvas-tools button > svg:last-child:not(:first-child) { display: none; }
+  .editor-settings .v3-flow-settings { grid-template-columns: minmax(0,1fr); }
+  .editor-workspace { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(182px,1fr) auto; gap: 6px; }
+  .editor-workspace .canvas { grid-column: 1; grid-row: 2; }
+  .editor-workspace .palette { display: flex; align-items: center; grid-row: 1; overflow-x: auto; }
+  .palette .panel-heading { position: static; border: 0; flex: none; padding-inline: 5px 0; }
+  .palette .panel-heading h2, .palette-section-heading, .palette-action svg:last-child { display: none; }
+  .palette-list { display: flex; white-space: nowrap; padding: 4px; }
+  .palette-card, .palette-action { flex: none; padding: 5px; }
+  .palette-card > span:nth-child(2) { max-width: 108px; }
+  .canvas-status { padding: 6px 3px; font-size: .74rem; }
+  .canvas .react-flow__minimap { width: 80px; }
+  .canvas .react-flow__controls { flex-direction: row; margin: 8px; }
+}

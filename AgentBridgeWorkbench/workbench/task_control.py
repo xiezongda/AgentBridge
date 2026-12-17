@@ -166,10 +166,15 @@ def boundary():
     return control.boundary() if control else 0.0
 
 
-def network_wait(waiting):
+# Preserve the existing task_controls column: 0 normal, 1 waiting for
+# connectivity, 2 service reachable while the original CLI is still working.
+_NETWORK_PHASES = (None, "network_wait", "model_wait")
+
+
+def network_state(owner, phase):
     control = _task.get()
     if control:
-        control.network_wait(waiting)
+        control.network_state(owner, phase)
 
 
 def delay(seconds):
@@ -193,6 +198,7 @@ class RunControl:
         self.cancelled = False
         self.next_read = 0.0
         self.lock = threading.RLock()
+        self.network_phases = {}
 
     def stop(self, reason, *, cancelled=False):
         self.reason = reason
@@ -240,12 +246,26 @@ class RunControl:
             time.sleep(POLL_S)
         return time.monotonic() - start
 
-    def network_wait(self, waiting):
-        with self.store._lock, self.store._conn:
-            self.store._conn.execute(
-                "UPDATE task_controls SET network_wait=? WHERE session_id=? AND revision=?",
-                (int(waiting), *self.id),
-            )
+    def network_state(self, owner, phase):
+        # Parallel nodes share this control. A successful probe in one node
+        # must not hide another node's outage or change pause/stop ownership.
+        with self.lock:
+            code = _NETWORK_PHASES.index(phase)
+            if self.network_phases.get(owner, 0) == code:
+                return
+            if phase is None:
+                self.network_phases.pop(owner, None)
+            else:
+                self.network_phases[owner] = code
+            value = min(self.network_phases.values(), default=0)
+            try:
+                with self.store._lock, self.store._conn:
+                    self.store._conn.execute(
+                        "UPDATE task_controls SET network_wait=? WHERE session_id=? AND revision=?",
+                        (value, *self.id),
+                    )
+            except sqlite3.Error:
+                self.stop("无法更新任务网络状态，执行已中断。")
 
 
 def command(store, data):
@@ -304,8 +324,9 @@ def directory(runtime):
     for row in rows:
         item = dict(row)
         state = item["state"]
-        if item.pop("network_wait") and state == "running":
-            item["state"] = "network_wait"
+        phase = item.pop("network_wait")
+        if phase in (1, 2) and state == "running":
+            item["state"] = _NETWORK_PHASES[phase]
         failed = item.pop("failed_node")
         item.update(
             mode=item["mode"] or "legacy", background=bool(item["background"]),

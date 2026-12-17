@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Archive, Check, FolderGit2, GitBranch, GitMerge, RefreshCw, ScanSearch } from 'lucide-react'
 import { api } from './api.js'
+import { TaskReceipt } from './TaskReuse.jsx'
 import './projects.css'
 
 export const modes = { read: '共享只读', write: '独占写入', worktree: '独立工作树' }
@@ -79,7 +80,8 @@ export function Preflight({ payload, disabled, projectId, onRefresh }) {
         <p>{tool.name} · {({ live: '真实', demo: '演示' })[tool.mode] ?? tool.mode} · {tool.side_effect}</p>
         {tool.command && <><small>{tool.mode === 'demo' ? '仅演示，不会执行以下命令' : '实际执行命令'}</small><pre>{tool.command}</pre></>}
       </div>)}
-      {[['references', '本轮引用'], ['thread_context', '共享会话摘要']].map(([field, label]) => preview[field]?.length > 0 &&
+      <TaskReceipt value={preview.context_reuse} preview />
+      {[['references', '本轮引用'], ['thread_context', preview.context_reuse ? '任务摘要预览' : '共享会话摘要']].map(([field, label]) => preview[field]?.length > 0 &&
         <details className="pc-details" key={field}><summary>{label} · {preview[field].length} 条</summary>
           <pre>{preview[field].join('\n\n')}</pre></details>)}
     </>}

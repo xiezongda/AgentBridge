@@ -199,5 +199,6 @@ def preview_run(runtime, project, workflow, overrides, metadata, *, session=None
         warnings.append("这里只展示本轮候选背景。模型节点可禁用上下文，节点预算不足时会按顺序省略后面的引用。")
     return runtime._safe(dict(workspace=workspace, project_id=metadata.get("project_id"), workdir=workspace.get("workdir"),
                               models=models, tools=selected, warnings=list(dict.fromkeys(warnings)),
+                              **({"context_reuse": metadata["reuse"]} if metadata.get("reuse") else {}),
                               references=metadata.get("memory_references", []),
                               thread_context=metadata.get("thread_context") or metadata.get("continuation_context", [])))

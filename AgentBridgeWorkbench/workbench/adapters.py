@@ -26,8 +26,8 @@ from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, Proxy
 
 from . import task_control
 
-from .models import _validate_base_url
-from .network_recovery import ROUTE_CHECK_S, guard_for
+from .models import _validate_base_url, cli_path_mode, resolve_cli_executable
+from .network_recovery import NetworkRecoveryTimeout, ROUTE_CHECK_S, guard_for
 from .telemetry import normalize_usage
 
 
@@ -863,8 +863,28 @@ class _WindowsJob:
             self.handle = None
 
 
-def _start_process(argv, **options):
-    proc = subprocess.Popen(argv, **options, **_process_group_options())
+def _start_process(argv, *, model_cli=False, **options):
+    # Only a failed Popen permits a second launch. A CLI that started may
+    # already have written to the project or consumed a model request.
+    try:
+        proc = subprocess.Popen(argv, **options, **_process_group_options())
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        if not model_cli:
+            raise  # Other subprocesses (e.g. project verification) keep their own errors.
+        if options.get("cwd") and not os.path.isdir(options["cwd"]):
+            raise FileNotFoundError("CLI 工作目录不存在，请检查项目绑定或工作目录。") from exc
+        if cli_path_mode("codex_cli", argv[0]) != "desktop" or argv[1:2] != ["exec"]:
+            raise FileNotFoundError("无法启动 CLI 程序。请在模型库检查可执行文件，"
+                                    "或清空路径后保存以自动查找。") from exc
+        # The client may have updated between resolution and CreateProcess.
+        replacement = resolve_cli_executable("codex_cli", argv[0], launching=True)
+        if replacement == argv[0]:
+            raise
+        task_control.check(force=True)
+        try:
+            proc = subprocess.Popen([replacement, *argv[1:]], **options, **_process_group_options())
+        except (FileNotFoundError, NotADirectoryError) as retry:
+            raise FileNotFoundError("Codex 桌面端路径再次失效。请在更新完成后重新检测。") from retry
     if os.name == "nt":
         proc._workbench_job = _WindowsJob.attach(proc)
         if task_control.active() and proc._workbench_job is None:
@@ -1405,7 +1425,7 @@ class AdapterRegistry:
             if guard:
                 options["env"] = guard.environment()
             task_control.check(force=True)
-            proc = _start_process(argv, **options)
+            proc = _start_process(argv, model_cli=True, **options)
             self._active_cli_processes.add(proc)
             return proc
 
@@ -1548,6 +1568,8 @@ class AdapterRegistry:
             _kill_process_tree(proc, time.monotonic() + _PROCESS_CLEANUP_S)
             raise
         finally:
+            if invocation.guard:
+                invocation.guard.cancel_probe()
             self._release_cli_process(proc)
 
     def _monitor_codex(self, proc, executable, input_text, invocation, cleanup_start):
@@ -1591,11 +1613,13 @@ class AdapterRegistry:
             if reason == "terminal" or (name == "stdout" and report is not None and reason is None):
                 terminal_error = True
                 reconnect_since = None
-            if reason in ("reconnect", "network") and not result_seen and not terminal_error and reconnect_since is None:
-                reconnect_since = time.monotonic()
+            if reason in ("reconnect", "network") and not result_seen and not terminal_error:
                 if guard:
+                    # The guard owns the outage clock, including subsequent outages
+                    # after a successful probe but before the next model token.
                     guard.disconnected()
-                else:
+                elif reconnect_since is None:
+                    reconnect_since = time.monotonic()
                     invocation.recovering = True
                     invocation.emit("reconnect_wait", reason=reason)
             if event_type in {"thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed"} and report is None:
@@ -1688,6 +1712,8 @@ class AdapterRegistry:
                     "".join(streams["stdout"]),
                 )
                 raise exc
+            if guard and exit_time is None:
+                guard.poll_live_recovery()
             try:
                 accept_line(*lines.get(timeout=min(0.1, remaining)))
             except Empty:
@@ -1699,6 +1725,9 @@ class AdapterRegistry:
         max_attempts=None, before_attempt=None, truncate_prompt=True,
     ):
         """Keep truncate_prompt compatible with callers and always send the complete prompt."""
+        if card.get("provider") in ("codex_cli", "agy_cli"):
+            executable = resolve_cli_executable(card["provider"], card.get("executable"), launching=True)
+            card = {**card, "executable": executable}
         invocation = _Invocation(card, timeout_s, deadline, max_attempts, before_attempt, on_usage, on_recovery)
         workdir = workdir if workdir is not None else card.get("workdir")
         if workdir and os.fspath(workdir) != ".":
@@ -1722,11 +1751,16 @@ class AdapterRegistry:
             exc.usage = invocation.usage()
             exc.recovery = {"attempts": invocation.attempt, "status": "failed"}
             reason = getattr(exc, "reason", None)
-            if not isinstance(exc, (_HttpAttemptError, _CodexStalledError)):
+            if isinstance(exc, NetworkRecoveryTimeout):
+                reason = "network_timeout"
+            elif not isinstance(exc, (_HttpAttemptError, _CodexStalledError)):
                 reason = "deadline" if isinstance(exc, subprocess.TimeoutExpired) or not invocation.remaining() else "provider_error"
             invocation.can_retry(reason)
             invocation.emit("exhausted")
             raise
+        finally:
+            if invocation.guard:
+                invocation.guard.close()
 
     def _invoke_agy(self, card, prompt, effort, sandbox_mode, workdir, node_id, conversation_id, invocation):
         note = _agy_prompt_note(card)

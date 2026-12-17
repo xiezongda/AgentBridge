@@ -49,6 +49,7 @@
 .task-heading h2 { font-size: var(--ab-font-md); }
 .task-heading .trace-state { flex: 0 0 auto; max-width: 45%; }
 .task-heading .trace-state:is(.pausing, .paused, .network_wait) { color: var(--ab-warn); border-color: var(--ab-warn-line); background: var(--ab-warn-surface); }
+.task-heading .trace-state.model_wait { color: var(--ab-accent-text); border-color: var(--ab-accent-line); background: var(--ab-accent-dim); }
 .task-heading .trace-state.stopping { color: var(--ab-bad); border-color: var(--ab-bad-line); }
 .task-detail { display: grid; align-content: start; gap: var(--ab-space-4); padding: var(--ab-space-5); }
 .task-detail dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--ab-space-2) var(--ab-space-5); margin: 0; line-height: 1.55; }

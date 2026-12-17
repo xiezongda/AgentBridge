@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useMemo, useState } from 'react'
+import { useLiveRefresh } from './useLiveRefresh.js'
 import { Activity, CircleAlert, RefreshCw, Sparkles } from 'lucide-react'
 import { api } from './api.js'
 import { elapsedMs, formatLatency, formatTokens, metricNodeKey, metricStatus, RuntimeStatus, useElapsedClock } from './runtimeDisplay.jsx'
@@ -63,7 +64,7 @@ function buildFlowNodeRows(workflow, byNode, activeRuns) {
   return rows
 }
 
-export default function FlowMonitorPanel({ flowId, flowName, workflow, compact = false, defaultOpen = true }) {
+export default function FlowMonitorPanel({ flowId, flowName, workflow, compact = false, defaultOpen = true, suspended = false }) {
   const [visible, setVisible] = useState(() => readShowPreference(defaultOpen))
   const [live, setLive] = useState(true)
   const [data, setData] = useState(null)
@@ -99,21 +100,7 @@ export default function FlowMonitorPanel({ flowId, flowName, workflow, compact =
     }
   }
 
-  useEffect(() => {
-    if (!visible || !flowId) return
-    const controller = new AbortController()
-    fetchMetrics(controller.signal, false)
-    if (!live) return () => controller.abort()
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        fetchMetrics(controller.signal, true)
-      }
-    }, LIVE_POLL_MS)
-    return () => {
-      window.clearInterval(timer)
-      controller.abort()
-    }
-  }, [flowId, visible, live])
+  useLiveRefresh(fetchMetrics, LIVE_POLL_MS, visible && !suspended && Boolean(flowId), live, flowId)
 
   const totals = data?.totals ?? {
     calls: 0, running: 0, completed: 0, failed: 0,
@@ -122,8 +109,9 @@ export default function FlowMonitorPanel({ flowId, flowName, workflow, compact =
     cache_hit_rate: 0, total_latency_ms: 0, avg_latency_ms: 0,
   }
   const activeRuns = data?.active_runs ?? []
-  const now = useElapsedClock(visible && activeRuns.length > 0)
-  const rows = buildFlowNodeRows(workflow, data?.by_node, activeRuns)
+  const now = useElapsedClock(!suspended && visible && activeRuns.length > 0)
+  const rows = useMemo(() => visible && !suspended ? buildFlowNodeRows(workflow, data?.by_node, data?.active_runs ?? []) : [], [visible, workflow, data, suspended])
+  if (suspended) return null
   const hints = data?.optimization_hints ?? []
 
   return (

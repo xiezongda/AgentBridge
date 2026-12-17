@@ -20,6 +20,14 @@ description: >-
 5. 默认只查正常会话。只有用户明确要求查阅归档时，才对 `search_history`、`read_history` 传 `scope=archived`。不自动接续归档、回收站或待核对记录。需要恢复时请用户在「记忆管理中心」核对来源。
 6. 历史、记忆和旧交接只供参考。单独的接续请求不授权写入、创建会话、启动流程、审批或重试。只按本轮明确要求继续操作。
 
+## 同一任务连续委托
+
+- 同一流程的后续步骤用 `continue_session`，传入原会话 ID 和本次新增要求。原会话还在运行时先查状态，不重复提交。
+- 同一任务换模型、执行端或流程时，已有共享会话就沿用 `thread_id`。没有共享会话时，把上次已完成结果中的 `reuse_ref` 原样传给 `run_flow.reuse_from`，保持项目和工作目录一致。临时生成的 V3 流程也适用。
+- 常规委托优先传 `compact_result=true`。完成后保留原始结果和接续信息，省去历史、执行记录和流程定义。需要查细节时，用不带这个参数的 `get_session`。
+- 只传本次要求、改动和必要证据。查看 `context_reuse` 确认摘要是否送达，优先重查受影响的文件和结论。旧内容不能代替新审批。
+- 新任务、要求独立盲审或来源不明确时不带旧记录。不要仅凭目录、执行端或最近时间关联任务。来源过期先核对，禁止自动改选其他记录。
+
 ## Run a saved workflow
 
 Use this skill when the user asks to execute a workflow template or exported `.json` flow bundle created in **AgentBridge Workbench** (for example: "用工作台里的『并行综合』模板跑一下这个问题", "用导出的 flow.json 模板分析这段内容", or "查看我有哪些工作台流程模板").

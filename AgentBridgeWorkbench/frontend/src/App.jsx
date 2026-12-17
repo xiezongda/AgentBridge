@@ -1,26 +1,55 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { lazy, memo, useCallback, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Activity, Brain, FolderKanban, ArrowRight, ArrowUp, BookOpen, ChevronRight, CircleAlert, GitBranch, History, LibraryBig, ListChecks, LoaderCircle,
-  MessageSquare, Network, Pencil, Plus, RotateCcw, Settings2, Sparkles, Terminal, Trash2,
+  Menu, MessageSquare, Network, PanelLeftClose, PanelLeftOpen, X, Pencil, Plus, RotateCcw, Settings2, Sparkles, Terminal, Trash2,
 } from 'lucide-react'
 import { api } from './api.js'
 import BrandMark from './BrandMark.jsx'
 import ThemeToggle, { useTheme } from './ThemeToggle.jsx'
-import FlowEditor, { editorDraft } from './FlowEditor.jsx'
+import { editorDraft } from './editorDraft.js'
 import ModelLibrary from './ModelLibrary.jsx'
+import { SafetyButton, SafetyProvider } from './RunSafety.jsx'
 import { elapsedMs, formatLatency, RuntimeStatus, runtimeStatus, useElapsedClock } from './runtimeDisplay.jsx'
-import { registryCards } from './v3Options.jsx'
 import './styles.css'
+import './navigation.css'
+import './panels.css'
+import './models.css'
+import './chat.css'
+import './motion.css'
 
-const RegistryPanel = lazy(() => import('./RegistryPanel.jsx'))
-const V3Sessions = lazy(() => import('./V3Sessions.jsx'))
-const ProjectCenter = lazy(() => import('./ProjectCenter.jsx'))
-const TaskCenter = lazy(() => import('./TaskCenter.jsx'))
-const MemoryCenter = lazy(() => import('./MemoryCenter.jsx'))
-const HistoryLibrary = lazy(() => import('./HistoryLibrary.jsx'))
-const UsageMonitor = lazy(() => import('./UsageMonitor.jsx'))
-const GuidePanel = lazy(() => import('./GuidePanel.jsx'))
-const SetupWizard = lazy(() => import('./SetupWizard.jsx'))
+// Fetch only the UI chunk when the user approaches a destination. Data loads on mount.
+const routes = {
+  registry: () => import('./RegistryPanel.jsx'),
+  'v3-sessions': () => import('./V3Sessions.jsx'),
+  projects: () => import('./ProjectCenter.jsx'),
+  tasks: () => import('./TaskCenter.jsx'),
+  memory: () => import('./MemoryCenter.jsx'),
+  history: () => import('./HistoryLibrary.jsx'),
+  monitor: () => import('./UsageMonitor.jsx'),
+  guide: () => import('./GuidePanel.jsx'),
+  setup: () => import('./SetupWizard.jsx'),
+  editor: () => import('./FlowEditor.jsx'),
+}
+const RegistryPanel = lazy(routes.registry)
+const V3Sessions = lazy(routes['v3-sessions'])
+const ProjectCenter = lazy(routes.projects)
+const TaskCenter = lazy(routes.tasks)
+const MemoryCenter = lazy(routes.memory)
+const HistoryLibrary = lazy(routes.history)
+const UsageMonitor = lazy(routes.monitor)
+const GuidePanel = lazy(routes.guide)
+const SetupWizard = lazy(routes.setup)
+const FlowEditor = lazy(routes.editor)
+
+function warmPage(key) {
+  return () => routes[key]?.().catch(() => {}) // A speculative request must not prevent a retry.
+}
+
+const linkPages = ['history', 'tasks', 'projects', 'memory', 'guide']
+function linkedPage() {
+  const page = window.location.hash.slice(1)
+  return linkPages.includes(page) ? page : null
+}
 
 const templateDescriptions = {
   direct_sol: '用 Sol 单模型对话。',
@@ -29,38 +58,91 @@ const templateDescriptions = {
   blank: '从输入与输出节点开始搭建。',
 }
 
+const narrowScreen = window.matchMedia('(max-width: 760px)')
+function subscribeLayout(change) {
+  narrowScreen.addEventListener('change', change)
+  return () => narrowScreen.removeEventListener('change', change)
+}
+
 function Rail({ activeId, rooms, page, health, theme, onSelect, onNew, onLibrary, onRegistry, onV3, onProjects, onTasks, onHistory, onMemory, onMonitor, onGuide }) {
-  return (
-    <aside className="rail">
-      <div className="brand"><BrandMark className="brand-mark" /><div><strong>AgentBridge</strong><small>WORKBENCH</small></div></div>
-      <button className="new-chat" onClick={onNew}><Plus size={17} />新建对话</button>
+  const narrow = useSyncExternalStore(subscribeLayout, () => narrowScreen.matches)
+  const drawer = useRef(null)
+  const [folded, setFolded] = useState(false)
+  const compact = !narrow && folded
+  const nav = [
+    ['library', '模型库', LibraryBig, onLibrary],
+    ['registry', '模型总开关 & MCP', Settings2, onRegistry],
+    ['projects', '项目中心', FolderKanban, onProjects],
+    ['v3-sessions', '流程库', GitBranch, onV3],
+    ['tasks', '后台任务中心', ListChecks, onTasks],
+    ['safety'],
+    ['history', '历史检索', History, onHistory],
+    ['memory', '记忆管理中心', Brain, onMemory],
+    ['monitor', '消耗监控', Activity, onMonitor],
+    ['guide', '快速上手 & 案例', BookOpen, onGuide],
+  ]
+  const destination = page === 'v3-editor' ? 'v3-sessions' : page === 'setup' ? 'guide' : page
+  const index = nav.findIndex(([id]) => id === destination)
+  const toggleLabel = narrow ? '关闭导航' : compact ? '展开侧栏' : '收起侧栏'
+  const Toggle = narrow ? X : compact ? PanelLeftOpen : PanelLeftClose
+  const status = health === 'online' ? '本地服务已连接' : health === 'offline' ? '本地服务未连接' : '正在连接本地服务'
+  const closeDrawer = () => drawer.current?.close()
+  const rail = (
+    <aside className="rail" data-compact={compact} aria-label="工作台侧栏"
+      onClickCapture={event => { if (event.target.closest('.room-button, .new-chat')) closeDrawer() }}>
+      <div className="brand">
+        <BrandMark className="brand-mark" size={36} /><div><strong>AgentBridge</strong><small>WORKBENCH</small></div>
+        <button type="button" className="icon-button" title={toggleLabel} aria-label={toggleLabel}
+          onClick={() => narrow ? closeDrawer() : setFolded(value => !value)}><Toggle size={18} /></button>
+      </div>
+      <button className="new-chat" title="新建对话" aria-label="新建对话" onClick={onNew}><Plus size={19} /><span>新建对话</span></button>
       <nav className="room-list" aria-label="对话列表">
         <h2>对话</h2>
-        {rooms.map((room) => <button className={`room-button ${room.id === activeId && page === 'chat' ? 'active' : ''}`} aria-current={room.id === activeId && page === 'chat' ? 'page' : undefined} key={room.id} onClick={() => onSelect(room.id)}><MessageSquare size={15} /><span>{room.title}</span></button>)}
+        {rooms.map((room) => {
+          const active = room.id === activeId && (page === 'chat' || page === 'editor')
+          return <button className={active ? 'room-button active' : 'room-button'} aria-current={active ? 'page' : undefined}
+            title={room.title} aria-label={room.title} key={room.id} onClick={() => onSelect(room.id)}>
+            <MessageSquare size={16} /><span>{room.title}</span>
+          </button>
+        })}
         {!rooms.length && <small className="rail-empty">暂无对话</small>}
       </nav>
       <div className="rail-bottom">
-        <nav className="rail-navigation" aria-label="工作台导航">
-          <button className={`room-button ${page === 'library' ? 'active' : ''}`} aria-current={page === 'library' ? 'page' : undefined} onClick={onLibrary}><LibraryBig size={16} /><span>模型库</span></button>
-          <button className={`room-button ${page === 'registry' ? 'active' : ''}`} aria-current={page === 'registry' ? 'page' : undefined} title="模型总开关 &amp; MCP" onClick={onRegistry}><Settings2 size={16} /><span>模型总开关 &amp; MCP</span></button>
-          <button className={`room-button ${page === 'projects' ? 'active' : ''}`} aria-current={page === 'projects' ? 'page' : undefined} title="项目中心" onClick={onProjects}><FolderKanban size={16} /><span>项目中心</span></button>
-          <button className={`room-button ${page.startsWith('v3-') ? 'active' : ''}`} aria-current={page.startsWith('v3-') ? 'page' : undefined} title="流程库" onClick={onV3}><GitBranch size={16} /><span>流程库</span></button>
-          <button className={`room-button ${page === 'tasks' ? 'active' : ''}`} aria-current={page === 'tasks' ? 'page' : undefined} title="后台任务中心" onClick={onTasks}><ListChecks size={16} /><span>后台任务中心</span></button>
-          <button className={`room-button ${page === 'history' ? 'active' : ''}`} aria-current={page === 'history' ? 'page' : undefined} title="历史检索" onClick={onHistory}><History size={16} /><span>历史检索</span></button>
-          <button className={`room-button ${page === 'memory' ? 'active' : ''}`} aria-current={page === 'memory' ? 'page' : undefined} title="记忆管理中心" onClick={onMemory}><Brain size={16} /><span>记忆管理中心</span></button>
-          <button className={`room-button ${page === 'monitor' ? 'active' : ''}`} aria-current={page === 'monitor' ? 'page' : undefined} title="消耗监控" onClick={onMonitor}><Activity size={16} /><span>消耗监控</span></button>
-          <button className={`room-button ${['guide', 'setup'].includes(page) ? 'active' : ''}`} aria-current={['guide', 'setup'].includes(page) ? 'page' : undefined} title="快速上手 &amp; 案例" onClick={onGuide}><BookOpen size={16} /><span>快速上手 &amp; 案例</span></button>
+        <nav className="rail-navigation" aria-label="工作台导航" style={{ '--nav-index': Math.max(0, index) }} data-active={index >= 0}>
+          {nav.map(([id, label, Icon, action], position) => id === 'safety'
+            ? <SafetyButton key={id} className="room-button rail-safety" />
+            : <button key={id} className={position === index ? 'room-button active' : 'room-button'}
+              aria-current={position === index ? 'page' : undefined} title={label} aria-label={label}
+              onPointerEnter={warmPage(id)} onFocus={warmPage(id)} onClick={action}>
+              <Icon size={17} /><span>{label}</span>
+            </button>)}
         </nav>
-        <ThemeToggle preference={theme.preference} onChange={theme.changeTheme} />
-        <div className="connection"><span className={`indicator ${health}`} />{health === 'online' ? '本地服务已连接' : health === 'offline' ? '本地服务未连接' : '正在连接本地服务'}</div>
+        <ThemeToggle preference={theme.preference} onChange={theme.changeTheme} compact={compact} />
+        <div className="connection" title={status}><span className={`indicator ${health}`} />{status}</div>
       </div>
     </aside>
   )
+  if (!narrow) return rail
+  return <>
+    <div className="mobile-bar">
+      <button type="button" className="icon-button" onClick={() => drawer.current.showModal()} aria-label="打开导航" aria-haspopup="dialog"><Menu size={20} /></button>
+      <BrandMark size={24} /><strong>AgentBridge</strong>
+      <button type="button" className="icon-button" onClick={onNew} aria-label="新建对话" aria-haspopup="dialog"><Plus size={21} /></button>
+    </div>
+    <dialog className="rail-drawer" ref={drawer} aria-label="工作台导航" onClick={e => { if (e.target === drawer.current) closeDrawer() }}>
+      {rail}
+    </dialog>
+  </>
 }
 
 function FlowChips({ workflow, models }) {
   const cards = new Map(models.map((card) => [card.id, card]))
-  return <div className="flow-chips" aria-label="当前流程">{(workflow?.nodes ?? []).map((node) => <span className={`flow-chip ${node.type}`} key={node.id}>{node.type === 'model' && <Sparkles size={12} />}{cards.get(node.config?.model_card_id)?.name ?? node.label ?? node.id}</span>)}</div>
+  return <div className="flow-chips" aria-label="当前流程">
+    {(workflow?.nodes ?? []).map(node => <span key={node.id} className={`flow-chip ${node.type}`}>
+      {node.type === 'model' && <Sparkles size={12} />}
+      {cards.get(node.config?.model_card_id)?.name ?? node.label ?? node.id}
+    </span>)}
+  </div>
 }
 
 const traceWorkspaceLabels = {
@@ -87,7 +169,7 @@ function TraceWorkspace({ settings }) {
   )
 }
 
-function TurnTrace({ turn, restoring, restore }) {
+const TurnTrace = memo(function TurnTrace({ turn, restoring, restore }) {
   const runs = Array.isArray(turn.node_runs) ? turn.node_runs : Object.values(turn.node_runs ?? {})
   const running = turn.status === 'running' || runs.some((run) => run.status === 'running'
     || (run.attempt_log ?? (Array.isArray(run.attempts) ? run.attempts : [])).some((attempt) => attempt.status === 'running'))
@@ -117,23 +199,53 @@ function TurnTrace({ turn, restoring, restore }) {
       </div>
     </details>
   )
-}
+})
 
-function Chat({ room, models, pending, restoring, onEdit, onLibrary, onRename, onDelete, restore, onSend }) {
-  const [message, setMessage] = useState('')
-  const bottom = useRef(null)
-  const turns = room.turns ?? []
-  const now = useElapsedClock(Boolean(pending))
-
-  useEffect(() => { bottom.current?.scrollIntoView({ block: 'end' }) }, [turns.length, pending])
-
+function Composer({ drafts, roomId, pending, onSend }) {
+  // Keep unsent text in memory only. Typing must never reconcile the transcript.
+  const [message, setMessage] = useState(() => drafts.current.get(roomId) ?? '')
+  function change(text) {
+    if (text) drafts.current.set(roomId, text)
+    else drafts.current.delete(roomId)
+    setMessage(text)
+  }
   async function submit(event) {
     event.preventDefault()
     if (!message.trim() || pending) return
     const sent = message
-    setMessage('')
-    if (!await onSend(sent)) setMessage((draft) => draft || sent)
+    change('')
+    await onSend(sent)
   }
+  useEffect(() => {
+    if (!pending) setMessage(drafts.current.get(roomId) ?? '')
+  }, [drafts, pending, roomId])
+  return (
+    <div className="composer-shell">
+      <form className="composer" onSubmit={submit}>
+        <textarea aria-label="消息" rows="2" placeholder="输入消息…" value={message} onChange={(event) => change(event.target.value)} onKeyDown={(event) => {
+          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form.requestSubmit() }
+        }} />
+        <button className="primary-button send-button" title="发送消息" aria-label="发送消息" disabled={!message.trim() || Boolean(pending)}><ArrowUp size={19} /></button>
+      </form>
+      <div className="composer-hint"><kbd>Enter</kbd> 发送 <span>·</span> <kbd>Shift + Enter</kbd> 换行</div>
+    </div>
+  )
+}
+
+function PendingTurn({ pending }) {
+  const now = useElapsedClock(true)
+  return <article className="turn">
+    <div className="user-message"><span>你</span><div>{pending.message}</div></div>
+    <div className="run-pending"><LoaderCircle size={17} className="spinning" /><RuntimeStatus status="running" />
+      <span>已耗时 {formatLatency(elapsedMs('running', null, pending.startedAt, now))}</span>
+    </div>
+  </article>
+}
+
+function Chat({ room, models, drafts, pending, restoring, onEdit, onLibrary, onRename, onDelete, restore, onSend }) {
+  const bottom = useRef(null)
+  const turns = room.turns ?? []
+  useEffect(() => { bottom.current?.scrollIntoView({ block: 'end' }) }, [turns.length, pending])
 
   return (
     <section className="chat-page">
@@ -141,13 +253,13 @@ function Chat({ room, models, pending, restoring, onEdit, onLibrary, onRename, o
         <div className="page-title"><h1>{room.title}</h1><small>流程 v{room.workflow_version}</small></div>
         <button className="icon-button" title="重命名对话" onClick={onRename}><Pencil size={16} /></button>
         <button className="icon-button danger" title="删除对话" onClick={onDelete}><Trash2 size={16} /></button>
-        <button className="secondary-button" onClick={onEdit}><GitBranch size={16} />编辑流程</button>
+        <button className="secondary-button" onPointerEnter={warmPage('editor')} onFocus={warmPage('editor')} onClick={onEdit}><GitBranch size={16} />编辑流程</button>
         <button className="secondary-button" onClick={onLibrary}><LibraryBig size={16} />模型库</button>
       </header>
       <div className="chat-flow"><span><GitBranch size={14} />当前流程</span><FlowChips workflow={room.workflow} models={models} /></div>
       <div className="timeline" aria-live="polite">
         <div className="timeline-inner">
-          {!turns.length && !pending && <div className="empty-chat"><div className="feature-icon"><MessageSquare size={27} /></div><h2>开始对话</h2><p>发送一条消息，运行当前流程。</p></div>}
+          {!turns.length && !pending && <div className="empty-chat"><BridgeArt /><h2>开始对话</h2><p>发送一条消息，运行当前流程。</p></div>}
           {turns.map((turn) => (
             <article key={turn.id} className="turn">
               <div className="user-message"><span>你</span><div>{turn.user_message}</div></div>
@@ -160,21 +272,38 @@ function Chat({ room, models, pending, restoring, onEdit, onLibrary, onRename, o
               </div></div>
             </article>
           ))}
-          {pending && <article className="turn"><div className="user-message"><span>你</span><div>{pending.message}</div></div><div className="run-pending"><LoaderCircle size={17} className="spinning" /><RuntimeStatus status="running" /><span>已耗时 {formatLatency(elapsedMs('running', null, pending.startedAt, now))}</span></div></article>}
+          {pending && <PendingTurn pending={pending} />}
           <div ref={bottom} />
         </div>
       </div>
-      <div className="composer-shell">
-        <form className="composer" onSubmit={submit}>
-          <textarea aria-label="消息" rows="2" placeholder="输入消息…" value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form.requestSubmit() }
-          }} />
-          <button className="primary-button send-button" title="发送消息" aria-label="发送消息" disabled={!message.trim() || Boolean(pending)}><ArrowUp size={19} /></button>
-        </form>
-        <div className="composer-hint">Enter 发送 <span>·</span> Shift + Enter 换行</div>
-      </div>
+      <Composer roomId={room.id} drafts={drafts} pending={pending} onSend={onSend} />
     </section>
   )
+}
+
+function BridgeArt() {
+  return <svg className="bridge-art" aria-hidden="true" viewBox="0 0 264 112" fill="none">
+    <g stroke="currentColor" strokeLinecap="round">
+      <path d="M26 79 H238 M57 79 a75 75 0 0 1 150 0" strokeWidth="1.6" opacity=".19" strokeDasharray="3 6"/>
+      <path d="M57 79 Q132 -23 207 79 M57 79 H207" strokeWidth="3" opacity=".54"/>
+      <path d="M93 45v34m77-34v34" strokeWidth="2" opacity=".28"/>
+      <path d="M33 26v10m-5-5h10M228 14v12m-6-6h12" strokeWidth="2.6" opacity=".65"/>
+    </g>
+    <g fill="var(--ab-panel)" stroke="var(--ab-accent-line)">
+      <rect x="36" y="58" width="42" height="42" rx="15"/>
+      <rect x="186" y="58" width="42" height="42" rx="15"/>
+    </g>
+    <rect x="98" y="22" width="68" height="68" rx="24" fill="var(--ab-accent-solid)" />
+    <path className="bridge-glyph" d="M112 61a20 20 0 0 1 40 0H112" stroke="currentColor" strokeLinecap="round" strokeWidth="4.5" />
+    {[114,126,138,150].map(x => <circle key={x} cx={x} cy="72" r="2.3" fill="var(--ab-on-accent)" />)}
+    <MessageSquare x={47} y={69} size={20} />
+    <Sparkles x={197} y={69} size={20} />
+  </svg>
+}
+
+function TemplateIcon({ id }) {
+  const Icon = { direct_sol: MessageSquare, draft_review: Pencil, parallel_synth: Network }[id] ?? GitBranch
+  return <Icon size={18} />
 }
 
 function Welcome({ templates, onNew, onLibrary }) {
@@ -183,12 +312,12 @@ function Welcome({ templates, onNew, onLibrary }) {
     <section className="welcome-page">
       <header className="page-header"><div className="page-title"><h1>工作台</h1></div><button className="secondary-button" onClick={onLibrary}><LibraryBig size={16} />模型库</button></header>
       <div className="welcome-content">
-        <div className="feature-icon"><Network size={31} strokeWidth={1.6} /></div>
+        <BridgeArt />
         <h2>多模型工作台</h2>
         <p>选择一个流程，开始对话。</p>
         {featured.length > 0 && <div className="starter-grid">{featured.map((template) => (
-          <button key={template.id} className="starter-card" onClick={() => onNew(template.id)}>
-            <div><GitBranch size={16} /><ArrowRight size={15} /></div>
+          <button key={template.id} data-template={template.id} className="starter-card" onClick={() => onNew(template.id)}>
+            <div><TemplateIcon id={template.id} /><ArrowRight size={16} /></div>
             <strong>{template.name}</strong>
             <small>{templateDescriptions[template.id] ?? template.description}</small>
           </button>
@@ -201,7 +330,8 @@ function Welcome({ templates, onNew, onLibrary }) {
 
 function RoomDialog({ mode, templates, initial, onClose, onSave }) {
   const [title, setTitle] = useState(initial.title ?? '')
-  const [template, setTemplate] = useState(initial.template ?? templates.find((item) => item.id === 'direct_sol')?.id ?? templates[0]?.id ?? '')
+  const [choice, setTemplate] = useState(initial.template)
+  const template = choice ?? templates.find((item) => item.id === 'direct_sol')?.id ?? templates[0]?.id ?? ''
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const creating = mode === 'new'
@@ -214,7 +344,7 @@ function RoomDialog({ mode, templates, initial, onClose, onSave }) {
     finally { setBusy(false) }
   }
   return (
-    <div className="dialog-backdrop" onClick={busy ? undefined : onClose}>
+    <div className="dialog-backdrop" onClick={busy ? undefined : onClose} onKeyDown={e => { if (e.key === 'Escape' && !busy) onClose() }}>
       <form className="dialog" role="dialog" aria-modal="true" aria-label={creating ? '新建对话' : '重命名对话'} onSubmit={submit} onClick={(event) => event.stopPropagation()}>
         <h2>{creating ? '新建对话' : '重命名对话'}</h2>
         <label>对话名称<input autoFocus required={!creating} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="新对话" /></label>
@@ -237,13 +367,14 @@ export default function App() {
   const [registryId, setRegistryId] = useState('')
   const [projectEntry, setProjectEntry] = useState({})
   const [historyFilter, setHistoryFilter] = useState('')
-  const [page, setPage] = useState(() => ['#history', '#tasks', '#projects', '#memory'].includes(window.location.hash) ? window.location.hash.slice(1) : 'chat')
+  const [page, setPage] = useState(() => linkedPage() ?? 'chat')
+  const [guideTopic, setGuideTopic] = useState('demo')
   const [libraryReturn, setLibraryReturn] = useState('chat')
   const [firstSetup, setFirstSetup] = useState(null)
   const [workflow, setWorkflow] = useState(null)
   const [workflowVersion, setWorkflowVersion] = useState(null)
   const [v3Draft, setV3Draft] = useState(null)
-  const [v3Models, setV3Models] = useState([])
+  const drafts = useRef(new Map())
   const [v3Entry, setV3Entry] = useState({})
   const [dialog, setDialog] = useState(null)
   const [pending, setPending] = useState({})
@@ -254,17 +385,18 @@ export default function App() {
 
   useEffect(() => {
     function followHash() {
-      if (['#history', '#tasks', '#projects', '#memory'].includes(window.location.hash)) setPage(window.location.hash.slice(1))
-      else setPage(current => ['history', 'tasks', 'projects', 'memory'].includes(current) ? 'chat' : current)
+      if (window.location.hash === '#safety') return
+      const linked = linkedPage()
+      setPage(current => linked ?? (linkPages.includes(current) ? 'chat' : current))
     }
     window.addEventListener('hashchange', followHash)
     return () => window.removeEventListener('hashchange', followHash)
   }, [])
 
   useEffect(() => {
-    if (['history', 'tasks', 'projects', 'memory'].includes(page)) {
+    if (linkPages.includes(page)) {
       window.history.replaceState(window.history.state, '', '#' + page)
-    } else if (['#history', '#tasks', '#projects', '#memory'].includes(window.location.hash)) {
+    } else if (linkedPage()) {
       window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search)
     }
   }, [page])
@@ -313,13 +445,19 @@ export default function App() {
   useEffect(() => {
     let disposed = false
     api.health().then(() => { if (!disposed) setHealth('online') }).catch(() => { if (!disposed) setHealth('offline') })
-    Promise.all([api.models(), api.templates(), api.conversations()]).then(([cards, presets, conversations]) => {
+    const report = error => { if (!disposed) setNotice({ text: error.message, error: true }) }
+    api.models().then(cards => { if (!disposed) setModels(cards) }).catch(report)
+    api.templates().then(presets => { if (!disposed) setTemplates(presets) }).catch(report)
+    api.conversations().then(conversations => {
       if (disposed) return
-      setModels(cards)
-      setTemplates(presets)
-      setRooms(conversations)
-      setActiveId((current) => current ?? conversations[0]?.id ?? null)
-    }).catch((error) => { if (!disposed) setNotice({ text: error.message, error: true }) })
+      // A conversation created before the initial list arrives is already more recent.
+      setRooms(current => {
+        if (!current.length) return conversations
+        const known = new Set(current.map(item => item.id))
+        return [...current, ...conversations.filter(item => !known.has(item.id))]
+      })
+      setActiveId(current => current ?? conversations[0]?.id ?? null)
+    }).catch(report)
     return () => { disposed = true }
   }, [])
 
@@ -331,15 +469,6 @@ export default function App() {
     })
     return () => controller.abort()
   }, [activeId])
-
-  useEffect(() => {
-    if (page !== 'v3-editor') return
-    const controller = new AbortController()
-    api.registry(controller.signal).then((snapshot) => setV3Models(registryCards(snapshot))).catch((error) => {
-      if (!controller.signal.aborted) setNotice({ text: error.message, error: true })
-    })
-    return () => controller.abort()
-  }, [page])
 
   async function refreshModels() {
     const records = await api.models()
@@ -495,8 +624,11 @@ export default function App() {
         return { ...current, [id]: { ...record, turns: [...turns, turn] } }
       })
       return true
-    } catch (error) { setNotice({ text: error.message, error: true }); return false }
-    finally {
+    } catch (error) {
+      if (!drafts.current.has(id)) drafts.current.set(id, message)
+      setNotice({ text: error.message, error: true })
+      return false
+    } finally {
       setPending((current) => {
         const next = { ...current }
         delete next[id]
@@ -505,7 +637,7 @@ export default function App() {
     }
   }
 
-  async function restoreWorkflow(turnId) {
+  const restoreWorkflow = useCallback(async turnId => {
     setRestoring(true)
     setNotice(null)
     try {
@@ -514,12 +646,13 @@ export default function App() {
       setNotice({ text: `已恢复为流程 v${restored.workflow_version}` })
     } catch (error) { setNotice({ text: error.message, error: true }) }
     finally { setRestoring(false) }
-  }
+  }, [room?.id])
 
   async function deleteRoom() {
     if (!window.confirm(`删除对话“${room.title}”及其执行记录？`)) return
     try {
       await api.deleteConversation(room.id)
+      drafts.current.delete(room.id)
       const next = rooms.filter((item) => item.id !== room.id)
       setRooms(next)
       setDetails((current) => {
@@ -532,14 +665,29 @@ export default function App() {
   }
 
   const openNew = (template) => setDialog({ mode: 'new', template })
+  function navigateFromGuide(target, entry) {
+    setNotice(null)
+    switch (target) {
+      case 'setup': return openSetup()
+      case 'models': return openLibrary()
+      case 'registry': return openRegistry()
+      case 'flows': return openV3Sessions({ ...entry, fromGuide: true })
+      case 'new': return openNew(entry)
+      case 'projects': return openProjects()
+      case 'history': return openHistory()
+      case 'usage': return setPage('monitor')
+      case 'tasks': case 'memory': return setPage(target)
+    }
+  }
   return (
-    <div className="app-shell">
+    <SafetyProvider page={page} onFlows={openV3Sessions}><div className="app-shell">
       <Rail rooms={rooms} activeId={activeId} page={page} health={health} theme={theme} onSelect={selectRoom} onNew={() => openNew()} onLibrary={openLibrary}
         onRegistry={openRegistry} onV3={() => openV3Sessions()} onTasks={() => { setPage('tasks'); setNotice(null) }}
         onHistory={() => openHistory()} onMemory={() => { setPage('memory'); setNotice(null) }} onProjects={() => openProjects()}
         onMonitor={() => { setPage('monitor'); setNotice(null) }} onGuide={() => { setPage('guide'); setNotice(null) }} />
-      <main className="app-main">
+      <main className="app-main" data-page={page}>
         {notice && <div className={`toast ${notice.error ? 'error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.error ? <CircleAlert size={16} /> : <Terminal size={16} />}<span>{notice.text}</span><button className="icon-button" aria-label="关闭通知" onClick={() => setNotice(null)}>×</button></div>}
+        <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开流程画布…</div>}>
         {page === 'library' ? <ModelLibrary models={models} refresh={refreshModels} onBack={() => setPage(libraryReturn)} />
           : page === 'registry' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开共享注册表…</div>}>
             <RegistryPanel key={registryId} initialProject={registryId} onBack={() => registryId ? openProjects({ projectId: registryId }) : setPage('chat')} refreshModels={refreshModels} />
@@ -563,28 +711,29 @@ export default function App() {
             <SetupWizard initial={firstSetup} onClose={closeSetup} onDone={finishSetup} />
           </Suspense>
           : page === 'guide' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开案例…</div>}>
-            <GuidePanel onMemory={() => setPage('memory')} onSetup={openSetup} onRegistry={openRegistry} onFlows={openV3Sessions} onNew={openNew} />
+            <GuidePanel topic={guideTopic} changeTopic={setGuideTopic} templates={templates} navigate={navigateFromGuide} />
           </Suspense>
           : page === 'v3-sessions' ? <Suspense fallback={<div className="loading-room panel-loading" role="status">正在打开流程库…</div>}>
-            <V3Sessions onProjects={openProjects} draft={v3Draft} entry={v3Entry} onOpen={openV3} onRenameDraft={syncRenamedV3Draft} onBack={() => setPage('chat')} />
+            <V3Sessions onProjects={openProjects} draft={v3Draft} entry={v3Entry} onOpen={openV3} onRenameDraft={syncRenamedV3Draft} onBack={() => setPage(v3Entry.fromGuide ? 'guide' : 'chat')} />
           </Suspense>
-          : page === 'v3-editor' && v3Draft ? <FlowEditor key="v3-editor" colorMode={theme.colorMode} flowId={v3Draft.templateId} workflow={v3Draft.workflow} setWorkflow={editV3Workflow} models={v3Models}
+          : page === 'v3-editor' && v3Draft ? <FlowEditor key="v3-editor" colorMode={theme.colorMode} flowId={v3Draft.templateId} workflow={v3Draft.workflow} setWorkflow={editV3Workflow} onError={(text) => setNotice({ text, error: true })}
             onSave={saveV3Workflow} onSaveAs={saveAsNewV3Workflow} saving={saving} onBack={() => openV3Sessions()} onLibrary={openLibrary}
             groupIds={v3Draft.groupIds} onGroupsChange={editV3Groups}
             openV3={openV3} onRun={() => openV3Sessions({ preferDraft: true, target: 'run-flow' })} />
           : page === 'editor' && room && workflow ? <FlowEditor key="legacy-editor" colorMode={theme.colorMode} conversation={room} workflow={workflow} setWorkflow={setWorkflow} models={models} templates={templates}
             refreshTemplates={refreshTemplates} onSave={saveWorkflow} saving={saving} onBack={() => setPage('chat')} onLibrary={openLibrary}
             openV3={openV3} onError={(text) => setNotice({ text, error: true })} />
-          : room ? <Chat key={room.id} room={room} models={models} pending={pending[room.id]} restoring={restoring} restore={restoreWorkflow}
+          : room ? <Chat key={room.id} drafts={drafts} room={room} models={models} pending={pending[room.id]} restoring={restoring} restore={restoreWorkflow}
             onEdit={openEditor} onLibrary={openLibrary} onSend={sendMessage} onRename={() => setDialog({ mode: 'rename', title: room.title, id: room.id })} onDelete={deleteRoom} />
           : activeId ? <div className="loading-room panel-loading" role="status"><LoaderCircle size={20} className="spinning" />正在加载对话</div>
           : <Welcome templates={templates} onNew={openNew} onLibrary={openLibrary} />}
+        </Suspense>
       </main>
       {dialog && <RoomDialog mode={dialog.mode} initial={dialog} templates={templates} onClose={() => setDialog(null)} onSave={async (data) => {
         const record = dialog.mode === 'new' ? await api.createConversation(data) : await api.updateConversation(dialog.id, data)
         remember(record)
         selectRoom(record.id)
       }} />}
-    </div>
+    </div></SafetyProvider>
   )
 }

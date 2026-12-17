@@ -54,13 +54,14 @@ def packet_links(packet, store=None):
 
 
 def run_links(store, meta):
-    refs = [*meta.get("thread_sources", []), *meta.get("memory_sources", [])]
+    refs = [*meta.get("thread_sources", []), *meta.get("memory_sources", []), *meta.get("reuse_sources", [])]
     if "thread_sources" not in meta and meta.get("thread_context"):
         legacy = {"sources": meta["thread_context"]}
         if meta.get("thread_id") and any(s.startswith("交接 ") for s in meta["thread_context"]):
             legacy["citations"] = [{"thread_id": meta["thread_id"]}]
         refs.extend(packet_links(legacy, store))
-    return refs
+    # Linked handoffs can inherit the same citation through more than one path.
+    return list({(r.get("cid"), r.get("line"), r.get("snapshot")): r for r in refs}.values())
 
 
 def eligible(store, links):

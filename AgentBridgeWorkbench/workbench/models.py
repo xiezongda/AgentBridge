@@ -4,7 +4,9 @@ from copy import deepcopy
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
+import stat
 from urllib.parse import urlsplit
 
 
@@ -205,21 +207,111 @@ def _existing_file(path):
         return None
 
 
-def _newest_glob(root, pattern):
+def _codex_desktop_bin():
+    local = os.environ.get("LOCALAPPDATA")
+    if not local and os.name == "nt":
+        local = str(Path.home() / "AppData" / "Local")
+    if local and Path(local).is_absolute() and not local.startswith(("\\\\", "//")):
+        return Path(local) / "OpenAI" / "Codex" / "bin"
+    return None
+
+
+def _is_desktop_path(path, root):
+    # Only the current user's versioned Desktop install can be relocated.
+    # A custom codex.exe, npm shim or another user's install stays pinned.
+    return (root is not None and path.parent.parent == root
+            and path.name.casefold() == "codex.exe"
+            and re.fullmatch(r"[0-9a-fA-F]{16,64}", path.parent.name) is not None)
+
+
+def _desktop_stat(path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError("Linked Desktop path")
+    return info
+
+
+def _desktop_file(path):
+    """Return the mtime of a regular Desktop executable, without following links."""
     try:
-        base = Path(root)
-        if not base.is_dir():
-            return None
-        matches = [p for p in base.glob(pattern) if p.is_file()]
-        if not matches:
-            return None
-        matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        return str(matches[0])
-    except OSError:
+        _desktop_stat(path.parent.parent)
+        _desktop_stat(path.parent)
+        info = _desktop_stat(path)
+        if stat.S_ISREG(info.st_mode) and info.st_size:
+            return info.st_mtime_ns
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _find_desktop_codex(*, launching=False):
+    root = _codex_desktop_bin()
+    if root is None:
         return None
+    # A different codex on PATH (e.g. npm) must not take over a Desktop-bound card.
+    for hint in (os.environ.get("CODEX_CLI_PATH", "").strip(), shutil.which("codex")):
+        if hint and _is_desktop_path(Path(hint), root) and _desktop_file(Path(hint)) is not None:
+            return str(hint)
+    try:
+        _desktop_stat(root)
+        candidates = []
+        for folder in root.iterdir():
+            path = folder / "codex.exe"
+            if _is_desktop_path(path, root) and (mtime := _desktop_file(path)) is not None:
+                candidates.append((mtime, str(path)))
+        if candidates:
+            return max(candidates)[1]
+    except OSError:
+        pass
+    if launching:
+        raise FileNotFoundError("未找到 Codex 桌面端的 codex.exe。请确认客户端更新已完成，"
+                                "再在模型库重新检测。未改用其他安装。")
+    return None
 
 
-def detect_cli_executable(provider):
+def cli_path_mode(provider, executable):
+    if provider not in _CLI_COMMANDS:
+        return None
+    if not executable or executable == _CLI_COMMANDS[provider]:
+        return "auto"
+    if provider == "codex_cli" and _is_desktop_path(Path(executable), _codex_desktop_bin()):
+        return "desktop"
+    return "fixed"
+
+
+def resolve_cli_executable(provider, executable=None, *, launching=False):
+    """Resolve at use time without changing a card, role, model or stored registry."""
+    mode = cli_path_mode(provider, executable)
+    if mode == "auto":
+        return detect_cli_executable(provider, launching=launching) or _CLI_COMMANDS[provider]
+    if mode == "desktop" and _desktop_file(Path(executable)) is None:
+        return _find_desktop_codex(launching=launching) or executable
+    return executable
+
+
+def cli_path_info(card):
+    """Local-only status for the model library. Never runs a CLI."""
+    provider, saved = card.get("provider"), card.get("executable")
+    mode = cli_path_mode(provider, saved)
+    if mode is None:
+        return None
+    executable = resolve_cli_executable(provider, saved)
+    if mode == "desktop":
+        available = _desktop_file(Path(executable)) is not None
+    elif str(executable).startswith(("\\\\", "//")):
+        # Do not probe a network share simply by opening the model list.
+        available = None
+    elif mode == "auto" and executable == _CLI_COMMANDS[provider]:
+        available = False
+    elif os.path.dirname(executable):
+        available = bool(_existing_file(executable))
+    else:
+        available = bool(shutil.which(executable))
+    return {"mode": mode, "path": executable, "available": available,
+            "relocated": mode == "desktop" and executable != saved}
+
+
+def detect_cli_executable(provider, *, launching=False):
     """Find a CLI via env override, PATH, or standard cross-platform install locations."""
     command = _CLI_COMMANDS.get(provider)
     if not command:
@@ -228,12 +320,16 @@ def detect_cli_executable(provider):
     env_var = _CLI_ENV_VARS.get(provider)
     env_value = os.environ.get(env_var, "").strip() if env_var else ""
     if env_value:
+        if cli_path_mode(provider, env_value) == "desktop":
+            return _find_desktop_codex(launching=launching)
         resolved = _existing_file(env_value) or shutil.which(env_value)
         if resolved:
             return resolved
 
     found = shutil.which(command)
     if found:
+        if cli_path_mode(provider, found) == "desktop":
+            return _find_desktop_codex(launching=launching)
         return found
 
     home = Path.home()
@@ -241,10 +337,8 @@ def detect_cli_executable(provider):
     roaming_app = os.environ.get("APPDATA")
 
     if provider == "codex_cli":
-        if local_app:
-            desktop_bin = _newest_glob(Path(local_app) / "OpenAI" / "Codex" / "bin", "*/codex.exe")
-            if desktop_bin:
-                return desktop_bin
+        if desktop_bin := _find_desktop_codex():
+            return desktop_bin
         candidates = [
             *(
                 (Path(roaming_app) / "npm" / "codex.cmd", Path(roaming_app) / "npm" / "codex.exe")
@@ -346,6 +440,7 @@ def normalize_model_card(card, *, changes=None):
         raise ValueError("Model card must be an object")
     record = deepcopy({**card, **changes})
     record.pop("has_api_key", None)
+    record.pop("cli_path", None)
     if changes.get("api_key") is None and "api_key" in card:
         record["api_key"] = card["api_key"]
     for field, alias, default in (
@@ -367,8 +462,8 @@ def normalize_model_card(card, *, changes=None):
     executable = record.get("executable")
     if provider in _CLI_COMMANDS:
         if executable is None:
-            command = _CLI_COMMANDS[provider]
-            executable = detect_cli_executable(provider) or command
+            # Keep automatic discovery portable when the card is persisted.
+            executable = _CLI_COMMANDS[provider]
         record["executable"] = require_text(executable, "executable")
     else:
         record["base_url"] = _validate_base_url(record.get("base_url"))

@@ -1111,6 +1111,14 @@ class WorkbenchStore:
                 "metadata_json, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (record["session_id"], _V3_SESSION_TABLE_VERSION, *self._v3_session_values(record)),
             )
+            # INSERT has acquired the SQLite writer lock. Validate the pinned
+            # source in the same transaction before publishing a worker claim.
+            link = record["metadata"].get("reuse")
+            if link and link["kind"] == "linked" and not self._conn.execute(
+                "SELECT 1 FROM v3_sessions WHERE session_id=? AND revision=? AND status='completed'",
+                (link["session_id"], link["revision"]),
+            ).fetchone():
+                raise ConflictError("复用来源已变化，请重新核对原会话。")
             self._sync_task_control(record, 0)
             return self.get_v3_session(record["session_id"])
 

@@ -211,6 +211,7 @@ export function V3NodeFields({ node, workflow, models, registry, update, rename 
     <label>节点名称<input value={node.label ?? ''} onChange={(event) => rename(event.target.value)} /></label>
     <small className="v3-path" title={node.id}>ID {node.id}</small>
     {node.type === 'model' && <>
+      <h3 className="setting-caption"><Sparkles size={15} />模型与推理</h3>
       <RoleInput value={config.role} listId="v3-role-options" optional={Boolean(fixedCard)}
         onChange={(value) => update('role', value || undefined)} />
       <label>固定模型卡片<select value={fixedCard ?? ''} onChange={(event) => update('card_id', event.target.value || undefined)}>
@@ -221,6 +222,7 @@ export function V3NodeFields({ node, workflow, models, registry, update, rename 
         <EffortOptions current={config.effort_override} />
       </select><small className="muted">{source ? `生效值 ${effort ?? '提供方默认'} · ${effortSources[source]}` : '请选择模型卡或绑定角色。'}</small>
       {config.role && !config.effort_override && <small className="muted">角色绑定留空时，使用最终模型卡的默认推理等级。</small>}</label>
+      <h3 className="setting-caption"><FolderCog size={15} />执行设置</h3>
       <label>单次模型超时 (s)<input type="number" min="1" step="1" value={config.timeout_s_override ?? ''}
         placeholder={card?.timeout_s == null ? '继承模型卡' : `继承模型卡 · ${card.timeout_s} 秒`}
         onChange={(event) => update('timeout_s_override', event.target.value === '' ? undefined : Number(event.target.value))} /></label>

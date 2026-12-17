@@ -38,7 +38,7 @@ def fixture(tab, server):
         {...common, session_id:'ended', flow_name:'中断的任务', status:'interrupted', error_message:'发起页面已关闭',
           can_retry:true, failed_node:{node_id:'check'}}
       ]
-      window.mock = {controls:[], confirmations:[], requests:[], pulses:[], disconnects:[], allow:false}
+      window.mock = {tasks, controls:[], confirmations:[], requests:[], pulses:[], disconnects:[], allow:false}
       Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text => {mock.copied=text}}})
       window.confirm = text => { mock.confirmations.push(text); return mock.allow }
       const original = window.fetch.bind(window)
@@ -92,6 +92,12 @@ def control_test(tab):
     tab.until("location.hash === '#tasks' && document.querySelector('.task-detail .trace-state.running')")
     assert tab.js("Array.from(document.querySelectorAll('.task-filters strong'), e => e.textContent)") == ["2", "2", "1"]
     assert tab.js("document.querySelector('.task-detail').textContent.includes('45 秒')")
+    assert tab.js("document.querySelector('.independent-alert').innerText.includes('1 个独立后台任务')")
+    tab.click('.independent-alert')
+    tab.until("document.querySelector('.task-detail').textContent.includes('run-2')")
+    assert not tab.js('mock.controls.length || mock.requests.length')
+    tab.click('.task-row:first-child')
+    tab.until("document.querySelector('.task-detail').textContent.includes('run-1')")
     tab.click('.task-links [aria-label="复制接管指令"]')
     tab.until("mock.copied?.includes('get_session')")
     assert json.loads(tab.js("mock.copied").split("\n", 1)[1]) == {"session_id": "run-1"}
@@ -116,7 +122,14 @@ def control_test(tab):
     tab.until("document.querySelector('.task-detail .trace-state.network_wait')?.offsetWidth > 0")
     assert tab.js("document.querySelector('.task-detail').textContent.includes('独立后台')")
     assert not tab.js("Boolean(document.querySelector('[data-action=pause]'))")
+    assert tab.js("document.querySelector('.task-detail .trace-state.network_wait').textContent") == "网络重连中"
     capture(tab, "mobile")
+    tab.js("mock.tasks[1].state = 'model_wait'")
+    tab.click('[aria-label="刷新任务"]')
+    tab.until("document.querySelector('.task-detail .trace-state.model_wait')?.textContent === '等待模型响应'")
+    assert tab.js("document.querySelector('.task-detail [role=status]').textContent.includes('没有重发请求')")
+    assert tab.js("document.querySelector('.task-detail [data-action=stop]') && mock.requests.length === 0")
+    capture(tab, "model-wait")
     tab.click("[data-action=stop_all]")
     tab.until("document.querySelector('[data-action=stop_all]').disabled && mock.controls.at(-1).action === 'stop_all'")
     assert tab.js("mock.controls.at(-1)") == {"action": "stop_all"}
@@ -157,7 +170,10 @@ def session_test(tab):
     tab.click(".task-links .primary-button")
     tab.until("document.querySelector('#session-detail .v3-gate-actions')")
     assert tab.js("document.querySelector('#session-detail .v3-path').textContent") == "gate"
-    assert not tab.js("document.querySelector('#session-detail .v3-background input').checked")
+    assert tab.js("document.querySelector('#session-mode input[value=safe]').checked")
+    tab.click("#session-mode input[value=independent]")
+    assert tab.js("document.querySelector('#run-mode input[value=safe]').checked")
+    tab.click("#session-mode input[value=safe]")
     second = safe_request(tab, GATE_BUTTON, "/api/sessions/gate/resume", 2)
     tab.js("mock.finish()")
     tab.until("document.querySelector('#session-detail .v3-next-turn textarea:enabled')")
@@ -167,8 +183,9 @@ def session_test(tab):
     third = safe_request(tab, ".v3-next-turn .primary-button", "/api/sessions/done/continue", 3)
     tab.js("mock.finish()")
     tab.until("document.querySelector('.v3-next-turn textarea')?.value === ''")
-    assert not tab.js("document.querySelector('#run-flow .v3-background input').checked")
-    tab.click("#run-flow .v3-background input")
+    assert not tab.js("document.querySelector('#run-flow .v3-background input[value=independent]').checked")
+    tab.click("#run-flow .v3-background input[value=independent]")
+    assert tab.js("document.querySelector('#session-mode input[value=safe]').checked")
     tab.until("document.querySelector('#run-flow .v3-background').textContent.includes('仍会运行')")
     tab.click(START)
     tab.until("mock.requests.length === 4")
@@ -176,7 +193,7 @@ def session_test(tab):
     assert req["background"] and "client_token" not in req
     tab.js("mock.finish()")
     tab.until("!document.querySelector('#run-flow .primary-button').disabled")
-    assert not tab.js("document.querySelector('#run-flow .v3-background input').checked")
+    assert not tab.js("document.querySelector('#run-flow .v3-background input[value=independent]').checked")
     fourth = safe_request(tab, START, "/api/sessions", 5)
     assert len({first, second, third, fourth}) == 4
     tab.click(NAV)

@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
+import { useLiveRefresh } from './useLiveRefresh.js'
 import { Activity, ArrowLeft, CircleAlert, LoaderCircle, RefreshCw, Sparkles, Trash2 } from 'lucide-react'
 import { api } from './api.js'
 import {
@@ -24,7 +25,7 @@ export default function UsageMonitor({ onBack, onFlows }) {
     try {
       const [metrics, flowList] = await Promise.all([
         api.usageMetrics({ flowId: nextFlow || undefined, cardId: nextCard || undefined }, signal),
-        api.v3Flows().catch(() => []),
+        api.v3Flows(signal).catch(() => []),
       ])
       if (signal?.aborted) return false
       setData(metrics)
@@ -39,20 +40,7 @@ export default function UsageMonitor({ onBack, onFlows }) {
     }
   }
 
-  useEffect(() => {
-    const controller = new AbortController()
-    load(controller.signal, flowId, cardId, false)
-    if (!live) return () => controller.abort()
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        load(controller.signal, flowId, cardId, true)
-      }
-    }, 2500)
-    return () => {
-      window.clearInterval(timer)
-      controller.abort()
-    }
-  }, [flowId, cardId, live])
+  useLiveRefresh((signal, silent) => load(signal, flowId, cardId, silent), 2500, true, live, JSON.stringify([flowId, cardId]))
 
   async function clearAll() {
     if (!window.confirm('清空全部历史节点消耗监控记录？（不会删除流程和会话记录）')) return

@@ -14,6 +14,10 @@ def submit(runtime, operation, data, *, session_id=None, preview=False):
         if operation not in {"start", "continue"} or "memory_project" in data or not isinstance(data["context_selection"], dict):
             raise ValueError("本轮上下文需单独选择，仅支持新建和继续。")
         kwargs["context_selection"] = data["context_selection"]
+    if "reuse_from" in data:
+        if operation != "start" or not isinstance(data["reuse_from"], dict):
+            raise ValueError("reuse_from 仅适用于新委托，请传入已完成会话的 reuse_ref。")
+        kwargs["reuse_from"] = data["reuse_from"]
     if "memory_project" in data:
         if operation not in {"start", "continue"}:
             raise ValueError("仅在新的一轮可以选择项目记忆。")
@@ -21,6 +25,10 @@ def submit(runtime, operation, data, *, session_id=None, preview=False):
     if operation != "start":
         kwargs["session_id"] = session_id if session_id is not None else data["session_id"]
     if operation == "start":
+        if "require_offline_demo" in data:
+            if type(data["require_offline_demo"]) is not bool:
+                raise ValueError("require_offline_demo must be a boolean")
+            kwargs["require_offline_demo"] = data["require_offline_demo"]
         kwargs.update(flow_ref=data.get("flow_ref", data.get("flow_id", data.get("workflow"))),
                       user_input=data.get("user_input", data.get("input", "")),
                       project_id=data.get("project_id"), workdir=data.get("workdir"), thread_id=data.get("thread_id"))

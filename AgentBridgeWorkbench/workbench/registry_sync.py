@@ -12,7 +12,7 @@ from tempfile import NamedTemporaryFile
 import time
 from urllib.parse import urlsplit
 
-from .models import EFFORTS, PROVIDERS, detect_cli_executable
+from .models import EFFORTS, PROVIDERS, resolve_cli_executable
 
 
 _CLI_COMMANDS = {"agy_cli": "agy", "codex_cli": "codex"}
@@ -404,9 +404,8 @@ def _display_card(card, redactor):
 
 def _resolved_card(card):
     record = card.copy()
-    command = _CLI_COMMANDS.get(record["provider"])
-    if command and not record.get("executable"):
-        record["executable"] = detect_cli_executable(record["provider"]) or command
+    if record["provider"] in _CLI_COMMANDS:
+        record["executable"] = resolve_cli_executable(record["provider"], record.get("executable"))
     return record
 
 
@@ -619,7 +618,10 @@ class SharedRegistryBridge:
         for card in state["cards"]:
             card_id = card["id"]
             current = store.get_model_card(card_id)
-            record = _resolved_card(card)
+            # Persist the configured source, not today's version directory.
+            record = card.copy()
+            if record["provider"] in _CLI_COMMANDS:
+                record.setdefault("executable", None)
             if record.get("default_effort") not in EFFORTS:
                 record["default_effort"] = current["effort"] if current is not None else "high"
             if _credential_placeholder(record.get("api_key")):

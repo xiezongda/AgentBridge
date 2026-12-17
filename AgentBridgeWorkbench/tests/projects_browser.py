@@ -121,11 +121,11 @@ def exercise(tab, server, folder, flow):
     button(tab, "在工作台接续")
     tab.until("document.querySelector('#run-flow .v3-thread-entries') || document.querySelector('#run-flow .v3-data')")
     field(tab, "用户输入", "不应带入其他项目", scope="#run-flow")
-    tab.click("#run-flow .v3-background input")
+    tab.click("#run-flow .v3-background input[value=independent]")
     field(tab, "使用项目绑定", "reading", select=True, scope="#run-flow")
     assert tab.js("""(() => {
         const f = document.querySelector('#run-flow')
-        return !f.querySelector('textarea').value && !f.querySelector('.v3-background input').checked
+        return !f.querySelector('textarea').value && !f.querySelector('.v3-background input[value=independent]').checked
             && !f.querySelector('.v3-data') && !f.innerText.includes('团队排班日期')
             && f.querySelector('input[readonly]').value === %s
     })()""" % json.dumps(str(other)))
